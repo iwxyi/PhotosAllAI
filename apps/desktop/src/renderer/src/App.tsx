@@ -357,17 +357,6 @@ type ViewerLayout = { leftWidth: number; rightWidth: number; filmstripHeight: nu
 const VIEWER_LAYOUT_KEY = 'photoallisai.viewer-layout.v1';
 const VIEWER_LAYOUT_CHANGE_EVENT = 'photoallisai-viewer-layout-change';
 const DEFAULT_VIEWER_LAYOUT: ViewerLayout = { leftWidth: 224, rightWidth: 300, filmstripHeight: 160 };
-const INSPECTOR_TAB_KEY = 'photoallisai.inspector-tab.v1';
-type InspectorTab = 'ai' | 'agent' | 'details';
-function useInspectorTab(): [InspectorTab, (tab: InspectorTab) => void] {
-  const [tab, setTab] = useState<InspectorTab>(() => {
-    const saved = window.localStorage.getItem(INSPECTOR_TAB_KEY);
-    return saved === 'agent' ? 'agent' : saved === 'details' || saved === 'info' || saved === 'versions' ? 'details' : 'ai';
-  });
-  const update = useCallback((next: InspectorTab) => { setTab(next); window.localStorage.setItem(INSPECTOR_TAB_KEY, next); }, []);
-  return [tab, update];
-}
-
 function clamp(value: number, minimum: number, maximum: number): number {
   return Math.min(maximum, Math.max(minimum, value));
 }
@@ -1013,17 +1002,21 @@ function AppTabs({
   openTabs,
   onChange,
   onClose,
-  onOpen
+  onOpen,
+  onReorder
 }: {
   active: WorkspaceTab;
   openTabs: WorkspaceTab[];
   onChange: (id: WorkspaceTab) => void;
   onClose: (id: WorkspaceTab) => void;
   onOpen: (id: WorkspaceTab) => void;
+  onReorder: (source: WorkspaceTab, index: number) => void;
 }) {
   useLocale();
   const localizedTabs = tabs.map((tab) => ({ ...tab, label: t(tab.id) }));
   const [menuOpen, setMenuOpen] = useState(false);
+  const [draggedTab, setDraggedTab] = useState<WorkspaceTab | null>(null);
+  const [dropIndex, setDropIndex] = useState<number | null>(null);
   const closedTabs = localizedTabs.filter((tab) => !openTabs.includes(tab.id));
   useEffect(() => {
     if (!menuOpen) return;
@@ -1039,8 +1032,17 @@ function AppTabs({
     };
   }, [menuOpen]);
   return (
-    <div className="tab-strip" role="tablist" aria-label="工作区">
-      {openTabs.map((tabId) => {
+    <div className="tab-strip" role="tablist" aria-label="工作区" onDragOver={(event) => {
+      if (!draggedTab || !event.dataTransfer.types.includes('application/x-photoallisai-workspace-tab')) return;
+      event.preventDefault();
+      const tabElement = (event.target as Element).closest('.workspace-tab');
+      if (tabElement) return;
+      const first = event.currentTarget.querySelector('.workspace-tab');
+      const index = first && event.clientX < first.getBoundingClientRect().left ? 0 : openTabs.length;
+      setDropIndex(index);
+      onReorder(draggedTab, index);
+    }} onDrop={(event) => { if (draggedTab) event.preventDefault(); setDraggedTab(null); setDropIndex(null); }} onDragLeave={(event) => { if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setDropIndex(null); }}>
+      {openTabs.map((tabId, index) => {
         const tab = tabId.startsWith('task:')
           ? { id: tabId, label: `${taskLabels[tabId.split(':')[1] as PersistedTask['kind']] ?? '任务'} · ${tabId.split(':').at(-1)?.slice(0, 6)}`, icon: Clock3 }
           : localizedTabs.find((item) => item.id === (tabId === 'workflow' ? 'batch' : tabId));
@@ -1049,14 +1051,40 @@ function AppTabs({
         return (
           <div
             key={tab.id}
-            className={`workspace-tab${active === tab.id ? ' is-active' : ''}${tab.id !== 'library' ? ' has-close' : ''}`}
+            className={`workspace-tab${active === tab.id ? ' is-active' : ''}${tab.id !== 'library' ? ' has-close' : ''}${draggedTab === tab.id ? ' is-dragging' : ''}${dropIndex === index && draggedTab !== tab.id ? ' is-drop-before' : ''}`}
+            draggable
+            onDragStart={(event) => {
+              setDraggedTab(tab.id);
+              event.dataTransfer.effectAllowed = 'move';
+              event.dataTransfer.setData('application/x-photoallisai-workspace-tab', tab.id);
+            }}
+            onDragEnd={() => { setDraggedTab(null); setDropIndex(null); }}
+            onDragOver={(event) => {
+              if (!draggedTab || !event.dataTransfer.types.includes('application/x-photoallisai-workspace-tab')) return;
+              event.preventDefault();
+              event.stopPropagation();
+              const bounds = event.currentTarget.getBoundingClientRect();
+              const insertion = index + (event.clientX >= bounds.left + bounds.width / 2 ? 1 : 0);
+              setDropIndex(insertion);
+              onReorder(draggedTab, insertion);
+            }}
+            onDrop={(event) => {
+              const source = event.dataTransfer.getData('application/x-photoallisai-workspace-tab') as WorkspaceTab;
+              if (!source) return;
+              event.preventDefault();
+              event.stopPropagation();
+              const bounds = event.currentTarget.getBoundingClientRect();
+              onReorder(source, index + (event.clientX >= bounds.left + bounds.width / 2 ? 1 : 0));
+              setDraggedTab(null);
+              setDropIndex(null);
+            }}
           >
             <button className="tab-main" role="tab" aria-selected={active === tab.id} type="button" tabIndex={active === tab.id ? 0 : -1} onClick={() => onChange(tab.id)}><Icon size={14} /><span>{tab.label}</span></button>
             {tab.id !== 'library' && <button className="tab-close" type="button" aria-label={`关闭${tab.label}标签页`} onClick={(event) => { event.stopPropagation(); onClose(tab.id); }}><X size={12} /></button>}
           </div>
         );
       })}
-      <div className="new-tab-control">
+      <div className={`new-tab-control${dropIndex === openTabs.length && draggedTab ? ' is-drop-after' : ''}`}>
         <IconButton label="打开工作区" disabled={closedTabs.length === 0} onClick={() => setMenuOpen((value) => !value)}><Plus size={15} /></IconButton>
         {menuOpen && <div className="new-tab-menu" role="menu">{closedTabs.map((tab) => { const Icon = tab.icon; return <button key={tab.id} type="button" role="menuitem" onClick={() => { onOpen(tab.id); setMenuOpen(false); }}><Icon size={14} /><span>{tab.label}</span></button>; })}</div>}
       </div>
@@ -1064,7 +1092,7 @@ function AppTabs({
   );
 }
 
-function AppHeader({ active, openTabs, onChange, onClose, onOpen, onImport, search, onSearchChange }: { active: WorkspaceTab; openTabs: WorkspaceTab[]; onChange: (id: WorkspaceTab) => void; onClose: (id: WorkspaceTab) => void; onOpen: (id: WorkspaceTab) => void; onImport: () => void; search: string; onSearchChange: (value: string) => void }) {
+function AppHeader({ active, openTabs, onChange, onClose, onOpen, onReorder, onImport, search, onSearchChange }: { active: WorkspaceTab; openTabs: WorkspaceTab[]; onChange: (id: WorkspaceTab) => void; onClose: (id: WorkspaceTab) => void; onOpen: (id: WorkspaceTab) => void; onReorder: (source: WorkspaceTab, index: number) => void; onImport: () => void; search: string; onSearchChange: (value: string) => void }) {
   const searchRef = useRef<HTMLInputElement>(null);
   useEffect(() => {
     const focusSearch = (event: KeyboardEvent) => {
@@ -1083,7 +1111,7 @@ function AppHeader({ active, openTabs, onChange, onClose, onOpen, onImport, sear
         <Aperture size={18} strokeWidth={1.7} />
         <span>PhotoAllIsAI</span>
       </div>
-      <AppTabs active={active} openTabs={openTabs} onChange={onChange} onClose={onClose} onOpen={onOpen} />
+      <AppTabs active={active} openTabs={openTabs} onChange={onChange} onClose={onClose} onOpen={onOpen} onReorder={onReorder} />
       <div className="header-actions">
         <label className="search-trigger">
           <Search size={14} />
@@ -5574,6 +5602,64 @@ function ShortcutSettingsPanel(): React.JSX.Element {
 }
 
 type SettingsSection = 'theme' | 'appearance' | 'models' | 'workflow' | 'transfer' | 'storage' | 'shortcuts' | 'advanced';
+type DockPanelId = 'navigation' | 'ai' | 'agent' | 'details';
+type DockGroups = { left: DockPanelId[]; right: DockPanelId[]; activeLeft: DockPanelId; activeRight: DockPanelId };
+type WorkspaceLayoutNode = { kind: 'leaf'; tab: WorkspaceTab } | { kind: 'split'; orientation: 'vertical' | 'horizontal'; ratio: number; first: WorkspaceLayoutNode; second: WorkspaceLayoutNode };
+type WorkspaceSplit = { tab: WorkspaceTab; orientation: 'vertical' | 'horizontal'; side: 'before' | 'after'; ratio: number };
+const dockPanelInfo: Record<DockPanelId, { label: string; icon: typeof Folder }> = {
+  navigation: { label: '图库', icon: LibraryBig },
+  ai: { label: 'AI', icon: Bot },
+  agent: { label: 'Agent', icon: Sparkles },
+  details: { label: '详情', icon: Info }
+};
+const defaultDockGroups: DockGroups = { left: ['navigation'], right: ['details', 'ai', 'agent'], activeLeft: 'navigation', activeRight: 'details' };
+
+function readDockGroups(): DockGroups {
+  try {
+    const saved = JSON.parse(window.localStorage.getItem('photoallisai.dock-groups.v1') ?? 'null') as Partial<DockGroups> | null;
+    const valid = (items: unknown): DockPanelId[] => Array.isArray(items) ? [...new Set(items.filter((item): item is DockPanelId => item === 'navigation' || item === 'ai' || item === 'agent' || item === 'details'))] : [];
+    const left = valid(saved?.left);
+    const right = valid(saved?.right);
+    const assigned = new Set([...left, ...right]);
+    for (const panel of ['navigation', 'ai', 'agent', 'details'] as const) if (!assigned.has(panel)) (panel === 'navigation' ? left : right).push(panel);
+    return { left, right, activeLeft: left.includes(saved?.activeLeft as DockPanelId) ? saved!.activeLeft! : left[0]!, activeRight: right.includes(saved?.activeRight as DockPanelId) ? saved!.activeRight! : right[0]! };
+  } catch { return structuredClone(defaultDockGroups); }
+}
+
+function DockTabs({ side, panels, active, onActivate, onDropPanel, onHidePanel, onAddPanel }: {
+  side: 'left' | 'right'; panels: DockPanelId[]; active: DockPanelId;
+  onActivate: (panel: DockPanelId) => void;
+  onDropPanel: (panel: DockPanelId, side: 'left' | 'right', target: DockPanelId | null) => void;
+  onHidePanel: (panel: DockPanelId) => void;
+  onAddPanel: (panel: DockPanelId, side: 'left' | 'right') => void;
+}): React.JSX.Element {
+  const [addOpen, setAddOpen] = useState(false);
+  const [draggedPanel, setDraggedPanel] = useState<DockPanelId | null>(null);
+  const [dropTarget, setDropTarget] = useState<DockPanelId | 'empty' | null>(null);
+  const [contextMenu, setContextMenu] = useState<{ panel: DockPanelId; x: number; y: number } | null>(null);
+  useEffect(() => {
+    if (!contextMenu) return;
+    const close = () => setContextMenu(null);
+    window.addEventListener('pointerdown', close);
+    window.addEventListener('keydown', close);
+    return () => { window.removeEventListener('pointerdown', close); window.removeEventListener('keydown', close); };
+  }, [contextMenu]);
+  const hidden = (['navigation', 'ai', 'agent', 'details'] as const).filter((panel) => !panels.includes(panel));
+  return <div className={`dock-tabbar${draggedPanel ? ' is-dragging' : ''}${dropTarget === 'empty' ? ' is-drop-target' : ''}`} onDragOver={(event) => { if (event.dataTransfer.types.includes('application/x-photoallisai-dock-panel')) { event.preventDefault(); setDropTarget('empty'); } }} onDragLeave={(event) => { if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setDropTarget(null); }} onContextMenu={(event) => { if ((event.target as Element).closest('.dock-tab')) event.preventDefault(); }} onDrop={(event) => {
+    const panel = event.dataTransfer.getData('application/x-photoallisai-dock-panel') as DockPanelId;
+    if (panel) { event.preventDefault(); onDropPanel(panel, side, null); }
+    setDraggedPanel(null); setDropTarget(null);
+  }}>
+    {panels.map((panel) => {
+      const { label, icon: Icon } = dockPanelInfo[panel];
+      return <div key={panel} className={`dock-tab${panel === active ? ' is-active' : ''}${draggedPanel === panel ? ' is-dragging' : ''}${dropTarget === panel ? ' is-drop-before' : ''}`} draggable onDragStart={(event) => { setDraggedPanel(panel); event.dataTransfer.effectAllowed = 'move'; event.dataTransfer.setData('application/x-photoallisai-dock-panel', panel); }} onDragEnd={() => { setDraggedPanel(null); setDropTarget(null); }} onDragOver={(event) => { if (event.dataTransfer.types.includes('application/x-photoallisai-dock-panel')) { event.preventDefault(); event.stopPropagation(); setDropTarget(panel); } }} onDrop={(event) => { const dragged = event.dataTransfer.getData('application/x-photoallisai-dock-panel') as DockPanelId; if (dragged) { event.preventDefault(); event.stopPropagation(); onDropPanel(dragged, side, panel); } setDraggedPanel(null); setDropTarget(null); }} onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); setContextMenu({ panel, x: event.clientX, y: event.clientY }); }}>
+        <button type="button" className="dock-tab-main" aria-pressed={panel === active} onClick={() => onActivate(panel)}><Icon size={13} /><span>{label}</span></button>
+      </div>;
+    })}
+    <div className="dock-tab-add-wrap"><button className="dock-tab-add" type="button" title="添加面板" aria-label="添加面板" aria-expanded={addOpen} onClick={() => setAddOpen((value) => !value)}><Plus size={13} /></button>{addOpen && <div className="dock-tab-add-menu" role="menu">{hidden.map((panel) => { const { label, icon: Icon } = dockPanelInfo[panel]; return <button key={panel} role="menuitem" type="button" onClick={() => { onAddPanel(panel, side); setAddOpen(false); }}><Icon size={13} />{label}</button>; })}</div>}</div>
+    {contextMenu && <div className="dock-context-menu" role="menu" style={{ left: Math.min(contextMenu.x, Math.max(8, window.innerWidth - 168)), top: Math.min(contextMenu.y, Math.max(8, window.innerHeight - 48)) }} onPointerDown={(event) => event.stopPropagation()}><button type="button" role="menuitem" onClick={() => { onHidePanel(contextMenu.panel); setContextMenu(null); }}>关闭“{dockPanelInfo[contextMenu.panel].label}”</button></div>}
+  </div>;
+}
 
 function SettingsPage({ onExportPresetsChange, settingsSection, onSettingsSectionChange }: {
   onExportPresetsChange: (presets: ExportPreset[]) => void;
@@ -6918,22 +7004,82 @@ export function App(): React.JSX.Element {
   const [globalTasks, setGlobalTasks] = useState<PersistedTask[]>([]);
   const [globalTaskCounts, setGlobalTaskCounts] = useState<Pick<TaskPage, 'activeCount' | 'queuedCount' | 'failedCount' | 'pausedCount'>>({ activeCount: 0, queuedCount: 0, failedCount: 0, pausedCount: 0 });
   const [taskDrawerOpen, setTaskDrawerOpen] = useState(false);
-  const [dockLayout, setDockLayout] = useState(() => {
-    try {
-      const saved = JSON.parse(window.localStorage.getItem('photoallisai.dock-layout.v1') ?? '') as { agentOpen?: boolean; collapsed?: boolean; order?: string[]; split?: number };
-      return { agentOpen: saved.agentOpen ?? false, collapsed: saved.collapsed ?? false, order: saved.order?.filter((item) => item === 'agent' || item === 'details') ?? ['agent', 'details'], split: clamp(saved.split ?? 44, 28, 68) };
-    } catch { return { agentOpen: false, collapsed: false, order: ['agent', 'details'], split: 44 }; }
+  const [dockGroups, setDockGroups] = useState<DockGroups>(readDockGroups);
+  useEffect(() => {
+    try { window.localStorage.setItem('photoallisai.dock-groups.v1', JSON.stringify(dockGroups)); } catch { /* Keep the in-memory dock layout. */ }
+  }, [dockGroups]);
+  const activateDockPanel = (side: 'left' | 'right', panel: DockPanelId) => setDockGroups((current) => ({ ...current, [side === 'left' ? 'activeLeft' : 'activeRight']: panel }));
+  const moveDockPanel = (panel: DockPanelId, side: 'left' | 'right', target: DockPanelId | null) => setDockGroups((current) => {
+    const sourceSide = current.left.includes(panel) ? 'left' : 'right';
+    if (sourceSide === side && target === panel) return current;
+    const next = { ...current, left: [...current.left], right: [...current.right] };
+    const source = next[sourceSide];
+    const sourceIndex = source.indexOf(panel);
+    if (sourceIndex >= 0) source.splice(sourceIndex, 1);
+    const destination = next[side];
+    const targetIndex = target ? destination.indexOf(target) : -1;
+    destination.splice(targetIndex >= 0 ? targetIndex : destination.length, 0, panel);
+    if (sourceSide === 'left' && next.activeLeft === panel) next.activeLeft = next.left[0] ?? 'navigation';
+    if (sourceSide === 'right' && next.activeRight === panel) next.activeRight = next.right[0] ?? 'ai';
+    if (side === 'left') next.activeLeft = panel;
+    else next.activeRight = panel;
+    return next;
   });
-  const [dockTab, setDockTab] = useInspectorTab();
-  const saveDockLayout = (next: typeof dockLayout) => {
-    setDockLayout(next);
-    try { window.localStorage.setItem('photoallisai.dock-layout.v1', JSON.stringify(next)); } catch { /* in-memory layout remains available */ }
-  };
-  const setAgentDockOpen = (open: boolean) => saveDockLayout({ ...dockLayout, agentOpen: open, collapsed: false });
+  const hideDockPanel = (panel: DockPanelId) => setDockGroups((current) => {
+    const side = current.left.includes(panel) ? 'left' : 'right';
+    const items = current[side];
+    if (items.length <= 1) return current;
+    const nextItems = items.filter((item) => item !== panel);
+    return { ...current, [side]: nextItems, [side === 'left' ? 'activeLeft' : 'activeRight']: current[side === 'left' ? 'activeLeft' : 'activeRight'] === panel ? nextItems[0]! : current[side === 'left' ? 'activeLeft' : 'activeRight'] };
+  });
+  const addDockPanel = (panel: DockPanelId, side: 'left' | 'right') => setDockGroups((current) => {
+    const other = side === 'left' ? 'right' : 'left';
+    return { ...current, [other]: current[other].filter((item) => item !== panel), [side]: [...current[side].filter((item) => item !== panel), panel], [side === 'left' ? 'activeLeft' : 'activeRight']: panel };
+  });
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('library');
   const [openTabs, setOpenTabs] = useState<WorkspaceTab[]>(['library']);
+  const [workspaceLayout, setWorkspaceLayout] = useState<WorkspaceLayoutNode>(() => {
+    try {
+      const saved = JSON.parse(window.localStorage.getItem('photoallisai.workspace-layout.v2') ?? 'null') as WorkspaceLayoutNode | null;
+      const validate = (node: unknown): WorkspaceLayoutNode | null => {
+        if (!node || typeof node !== 'object') return null;
+        const value = node as Partial<WorkspaceLayoutNode>;
+        if (value.kind === 'leaf' && typeof value.tab === 'string') return { kind: 'leaf', tab: value.tab as WorkspaceTab };
+        if (value.kind === 'split' && (value.orientation === 'vertical' || value.orientation === 'horizontal')) {
+          const first = validate(value.first); const second = validate(value.second);
+          if (first && second) return { kind: 'split', orientation: value.orientation, ratio: clamp(Number(value.ratio) || 50, 25, 75), first, second };
+        }
+        return null;
+      };
+      const migrated = JSON.parse(window.localStorage.getItem('photoallisai.workspace-split.v1') ?? 'null') as WorkspaceSplit | null;
+      if (migrated && typeof migrated.tab === 'string' && (migrated.orientation === 'vertical' || migrated.orientation === 'horizontal')) {
+        const first: WorkspaceLayoutNode = { kind: 'leaf', tab: migrated.side === 'before' ? migrated.tab : 'library' };
+        const second: WorkspaceLayoutNode = { kind: 'leaf', tab: migrated.side === 'before' ? 'library' : migrated.tab };
+        return { kind: 'split', orientation: migrated.orientation, ratio: clamp(Number(migrated.ratio) || 50, 25, 75), first, second };
+      }
+      return validate(saved) ?? { kind: 'leaf', tab: 'library' };
+    } catch { return { kind: 'leaf', tab: 'library' }; }
+  });
+  const [workspaceDropTarget, setWorkspaceDropTarget] = useState<{ tab: WorkspaceTab; edge: 'left' | 'right' | 'top' | 'bottom' | 'center' } | null>(null);
+  useEffect(() => {
+    const timeout = window.setTimeout(() => {
+      try {
+        window.localStorage.setItem('photoallisai.workspace-layout.v2', JSON.stringify(workspaceLayout));
+      } catch { /* Keep the in-memory split layout. */ }
+    }, 180);
+    return () => window.clearTimeout(timeout);
+  }, [workspaceLayout]);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('models');
   const [sessionReady, setSessionReady] = useState(false);
+  useEffect(() => {
+    if (!sessionReady) return;
+    const validTabs = new Set(openTabs);
+    const prune = (node: WorkspaceLayoutNode): WorkspaceLayoutNode | null => node.kind === 'leaf' ? (validTabs.has(node.tab) ? node : null) : (() => { const first = prune(node.first); const second = prune(node.second); return first && second ? { ...node, first, second } : first ?? second; })();
+    setWorkspaceLayout((current) => {
+      const next = prune(current) ?? { kind: 'leaf', tab: activeTab };
+      return next.kind === 'leaf' && openTabs.includes(activeTab) ? { kind: 'leaf', tab: activeTab } : next;
+    });
+  }, [openTabs, sessionReady, activeTab]);
   const [catalogPhotos, setCatalogPhotos] = useState<Photo[]>([]);
   const [catalogPhotoFolderIds, setCatalogPhotoFolderIds] = useState<string[]>([]);
   const [catalogDataScope, setCatalogDataScope] = useState('');
@@ -7465,10 +7611,27 @@ export function App(): React.JSX.Element {
     setActiveTab(tab);
   }, []);
 
+  const reorderWorkspaceTabs = useCallback((source: WorkspaceTab, targetIndex: number) => {
+    setOpenTabs((current) => {
+      const from = current.indexOf(source);
+      if (from < 0) return current;
+      const next = [...current];
+      next.splice(from, 1);
+      const adjusted = Math.max(0, Math.min(targetIndex > from ? targetIndex - 1 : targetIndex, next.length));
+      if (adjusted === from) return current;
+      next.splice(adjusted, 0, source);
+      return next;
+    });
+  }, []);
+
   const closeWorkspaceTab = useCallback((tab: WorkspaceTab) => {
     if (tab === 'library') return;
     setOpenTabs((current) => current.filter((item) => item !== tab));
     setActiveTab((current) => current === tab ? 'library' : current);
+    setWorkspaceLayout((current) => {
+      const remove = (node: WorkspaceLayoutNode): WorkspaceLayoutNode | null => node.kind === 'leaf' ? (node.tab === tab ? null : node) : (() => { const first = remove(node.first); const second = remove(node.second); return first && second ? { ...node, first, second } : first ?? second; })();
+      return remove(current) ?? { kind: 'leaf', tab: 'library' };
+    });
     if (tab === 'settings') setSettingsSection('models');
   }, []);
 
@@ -7783,7 +7946,7 @@ export function App(): React.JSX.Element {
     onOpenTaskCenter: () => openWorkspaceTab('tasks'),
     onOpenTemplates: () => openWorkspaceTab('templates'),
     onAddAssetsToWorkflow: (ids) => { addAssetsToWorkflow(ids); openWorkspaceTab('batch'); },
-    onAddAssetsToAgent: (ids) => { addAssetsToWorkflow(ids); setAgentDockOpen(true); },
+    onAddAssetsToAgent: (ids) => { addAssetsToWorkflow(ids); addDockPanel('agent', 'right'); setPanelVisibility((current) => ({ ...current, right: true })); },
     onAddAssetsToBatch: (ids) => { addAssetsToWorkflow(ids); openWorkspaceTab('batch'); }
   };
   const openViewer = async (assetId: string, assetIds?: string[], options: ViewerOpenOptions = {}) => {
@@ -7905,6 +8068,109 @@ export function App(): React.JSX.Element {
     }
   };
 
+  const navigationPanel = <Sidebar folders={catalogFolders} albums={catalogAlbums} smartCollections={catalogSmartCollections} totalCount={catalogTotal} selectedFolderId={selectedFolderId} selectedFolderIds={selectedFolderIds} selectedAlbumId={selectedAlbumId} selectedSmartCollection={selectedSmartCollection} allPhotosSelected={!selectedFolderId && !selectedAlbumId && !selectedSmartCollection && !selectedTagId && !favoriteOnly && !searchDraft.trim() && photoFilters.mediaType === 'all' && !photoFilters.minimumRating && photoFilters.flags.length === 0 && photoFilters.colors.length === 0} tags={catalogTags} selectedTagId={selectedTagId} navigationLoading={navigationLoading} onSelectFolder={workspaceProps.onSelectFolder} onSelectFolders={workspaceProps.onSelectFolders} onSelectAlbum={workspaceProps.onSelectAlbum} onSelectSmartCollection={workspaceProps.onSelectSmartCollection} onSelectAllPhotos={() => { workspaceProps.onSelectFolder(null); setSelectedTagId(null); setFavoriteOnly(false); setSearchDraft(''); setSearchQuery(''); setPhotoFilters((current) => ({ ...current, mediaType: 'all', minimumRating: null, flags: [], colors: [] })); }} onRefreshAlbums={refreshCatalog} onImportFolders={importFolders} onRelinkFolder={relinkFolder} onSynchronizeFolder={synchronizeFolder} onSyncXmp={syncFolderXmp} onRevealFolder={revealFolder} onUnregisterFolder={unregisterFromNavigation} onTrashFolders={trashFoldersFromNavigation} onMoveFolder={moveFolder} onDropAssets={dropAssetsFromNavigation} onImportExternalMedia={async (paths, folderId) => importExternalMedia(paths, folderId)} onSelectTag={setSelectedTagId} isDemo={isDemo} />;
+  const renderDockPanel = (panel: DockPanelId) => {
+    if (panel === 'navigation') return navigationPanel;
+    if (panel === 'agent') return <AgentDockPanel selectedIds={contextSelectedIds} photos={contextPhotos} onOpenResult={(result, results, assetIds) => { void openViewer(result.assetId, assetIds, { resultId: result.id, results }); }} onOpenAsset={(assetId, assetIds) => { void openViewer(assetId, assetIds); }} onClose={() => hideDockPanel('agent')} onCollapse={() => setPanelVisibility((current) => ({ ...current, [dockGroups.left.includes('agent') ? 'left' : 'right']: false }))} onMove={() => moveDockPanel('agent', 'right', 'details')} />;
+    if (panel === 'details') return (catalogReady || viewerPhoto || quickPhoto) && globalFocusPhoto ? <GlobalDetailsPanel photo={globalFocusPhoto} displayedFile={viewerPhoto && viewerDisplayedFile && (viewerDisplayedFile.kind === 'result' ? viewerDisplayedFile.result.assetId === viewerPhoto.id : viewerDisplayedFile.photo.id === viewerPhoto.id || viewerPhoto.workflow?.members.some((member) => member.asset.id === viewerDisplayedFile.photo.id)) ? viewerDisplayedFile : undefined} /> : null;
+    return <GlobalAiPanel onOpenBatch={() => openWorkspaceTab('batch')} photo={globalFocusPhoto} selectedIds={contextSelectedIds} isDemo={isDemo} workspaceTab={activeTab} onOpenTemplates={() => openWorkspaceTab('templates')} onAddAssetsToWorkflow={addAssetsToWorkflow} onAddAssetsAsReferences={addAssetsAsReferences} currentWorkflowItemId={currentWorkflowItemId && (workflowAssetIds.includes(currentWorkflowItemId) || workflowPromptItems.some((item) => item.id === currentWorkflowItemId)) ? currentWorkflowItemId : null} referenceNotice={referenceNotice} workflowAssetIds={workflowAssetIds} tasks={globalTasks} workflowRules={workflowRules} onWorkflowRulesChange={setWorkflowRules} workflowTemplateId={workflowTemplateId} onWorkflowTemplateChange={setWorkflowTemplateId} />;
+  };
+  const renderWorkspaceTab = (tab: WorkspaceTab): React.ReactNode => {
+    if (tab === 'library') return !catalogReady
+      ? <main className="workspace-loading" role="status"><LoaderCircle size={14} className="loading-spinner" /><span>正在读取图库</span></main>
+      : catalogLoadError ? <main className="workspace-loading" role="alert"><span>图库读取失败：{catalogLoadError}</span><button type="button" className="primary-action compact" onClick={() => void refreshCatalog()}>重试</button></main>
+        : <LibraryWorkspace {...workspaceProps} />;
+    if (tab === 'batch' || tab === 'workflow') return <AiWorkflowPage photos={availablePhotos} focusId={sharedSelection.focusId} workflowAssetIds={workflowAssetIds} workflowAssetMeta={workflowAssetMeta} tasks={globalTasks} globalRules={workflowRules} onGlobalRulesChange={setWorkflowRules} selectedPromptTemplates={selectedPromptTemplates} onSelectedPromptTemplatesChange={setSelectedPromptTemplates} templateId={workflowTemplateId} outputFolderId={selectedFolderIds.length <= 1 ? selectedFolderId : null} outputFolderName={catalogFolders.find((folder) => folder.id === selectedFolderId)?.name ?? '当前文件夹'} enablePromptItems={tab === 'batch'} referenceAssetIds={workflowReferenceAssetIds} onReferenceAssetIdsChange={setWorkflowReferenceAssetIds} promptItems={workflowPromptItems} onPromptItemsChange={setWorkflowPromptItems} currentWorkflowItemId={currentWorkflowItemId} onCurrentWorkflowItemChange={setCurrentWorkflowItemId} onRemoveAsset={removeWorkflowAsset} onMoveAsset={moveWorkflowAsset} onClearAssets={() => { setWorkflowAssetIds([]); setWorkflowAssetMeta({}); }} onOpenTasks={() => openWorkspaceTab('tasks')} onOpenViewer={(assetId, assetIds, options) => void openViewer(assetId, assetIds, options)} onFocusAsset={(id) => setSharedSelection((current) => ({ ...current, focusId: id }))} />;
+    if (tab === 'settings') return <SettingsPage onExportPresetsChange={setExportPresets} settingsSection={settingsSection} onSettingsSectionChange={setSettingsSection} />;
+    if (tab === 'templates') return <TemplatePage />;
+    return <TaskCenterPage onCatalogChanged={refreshCatalog} onOpenViewer={(assetId, assetIds, options) => void openViewer(assetId, assetIds, options)} photos={availablePhotos} />;
+  };
+  const updateWorkspaceNode = (node: WorkspaceLayoutNode, path: number[], update: (split: Extract<WorkspaceLayoutNode, { kind: 'split' }>) => WorkspaceLayoutNode): WorkspaceLayoutNode => {
+    if (path.length === 0) return node.kind === 'split' ? update(node) : node;
+    if (node.kind !== 'split') return node;
+    const [head, ...tail] = path;
+    return head === 0 ? { ...node, first: updateWorkspaceNode(node.first, tail, update) } : { ...node, second: updateWorkspaceNode(node.second, tail, update) };
+  };
+  const resizeWorkspaceSplit = (event: React.PointerEvent<HTMLDivElement>, path: number[], orientation: 'vertical' | 'horizontal') => {
+    if (event.button !== 0) return;
+    const container = event.currentTarget.parentElement;
+    if (!container) return;
+    event.preventDefault();
+    const bounds = container.getBoundingClientRect();
+    const update = (pointer: PointerEvent) => {
+      const position = orientation === 'vertical' ? pointer.clientX - bounds.left : pointer.clientY - bounds.top;
+      const size = orientation === 'vertical' ? bounds.width : bounds.height;
+      const ratio = clamp(position / Math.max(1, size) * 100, 25, 75);
+      setWorkspaceLayout((current) => updateWorkspaceNode(current, path, (split) => ({ ...split, ratio })));
+    };
+    const finish = () => {
+      window.removeEventListener('pointermove', update);
+      document.documentElement.classList.remove(orientation === 'vertical' ? 'is-resizing-columns' : 'is-resizing-rows');
+    };
+    document.documentElement.classList.add(orientation === 'vertical' ? 'is-resizing-columns' : 'is-resizing-rows');
+    window.addEventListener('pointermove', update);
+    window.addEventListener('pointerup', finish, { once: true });
+    window.addEventListener('pointercancel', finish, { once: true });
+  };
+  const splitWorkspaceLeaf = (node: WorkspaceLayoutNode, target: WorkspaceTab, dragged: WorkspaceTab, orientation: 'vertical' | 'horizontal', side: 'before' | 'after'): WorkspaceLayoutNode => {
+    if (node.kind === 'leaf') {
+      if (node.tab !== target) return node;
+      const draggedNode: WorkspaceLayoutNode = { kind: 'leaf', tab: dragged };
+      return side === 'before' ? { kind: 'split', orientation, ratio: 50, first: draggedNode, second: node } : { kind: 'split', orientation, ratio: 50, first: node, second: draggedNode };
+    }
+    return { ...node, first: splitWorkspaceLeaf(node.first, target, dragged, orientation, side), second: splitWorkspaceLeaf(node.second, target, dragged, orientation, side) };
+  };
+  const removeWorkspaceLeaf = (node: WorkspaceLayoutNode, tab: WorkspaceTab): WorkspaceLayoutNode | null => {
+    if (node.kind === 'leaf') return node.tab === tab ? null : node;
+    const first = removeWorkspaceLeaf(node.first, tab); const second = removeWorkspaceLeaf(node.second, tab);
+    return first && second ? { ...node, first, second } : first ?? second;
+  };
+  const handleWorkspaceTabDrop = (event: React.DragEvent<HTMLElement>, targetTab: WorkspaceTab) => {
+    const tab = event.dataTransfer.getData('application/x-photoallisai-workspace-tab') as WorkspaceTab;
+    if (!tab || !openTabs.includes(tab)) { setWorkspaceDropTarget(null); return; }
+    event.preventDefault();
+    const bounds = event.currentTarget.getBoundingClientRect();
+    const x = (event.clientX - bounds.left) / Math.max(1, bounds.width);
+    const y = (event.clientY - bounds.top) / Math.max(1, bounds.height);
+    const xEdge = Math.min(x, 1 - x);
+    const yEdge = Math.min(y, 1 - y);
+    if (xEdge >= .24 && yEdge >= .24) {
+      event.preventDefault();
+      setWorkspaceDropTarget(null);
+      setWorkspaceLayout({ kind: 'leaf', tab });
+      setActiveTab(tab);
+      return;
+    }
+    let orientation: WorkspaceSplit['orientation'];
+    let side: WorkspaceSplit['side'];
+    if (Math.min(x, 1 - x) < 0.24 && Math.min(x, 1 - x) <= Math.min(y, 1 - y)) { orientation = 'vertical'; side = x < 0.5 ? 'before' : 'after'; }
+    else if (Math.min(y, 1 - y) < 0.24) { orientation = 'horizontal'; side = y < 0.5 ? 'before' : 'after'; }
+    else { setWorkspaceDropTarget(null); return; }
+    setWorkspaceDropTarget(null);
+    setWorkspaceLayout((current) => {
+      if (targetTab === tab) return current;
+      const withoutDragged = removeWorkspaceLeaf(current, tab) ?? { kind: 'leaf', tab: targetTab };
+      return splitWorkspaceLeaf(withoutDragged, targetTab, tab, orientation, side);
+    });
+  };
+  const handleWorkspaceTabDragOver = (event: React.DragEvent<HTMLElement>, targetTab: WorkspaceTab) => {
+    if (!event.dataTransfer.types.includes('application/x-photoallisai-workspace-tab')) return;
+    event.preventDefault();
+    const bounds = event.currentTarget.getBoundingClientRect();
+    const x = (event.clientX - bounds.left) / Math.max(1, bounds.width);
+    const y = (event.clientY - bounds.top) / Math.max(1, bounds.height);
+    const xEdge = Math.min(x, 1 - x);
+    const yEdge = Math.min(y, 1 - y);
+    setWorkspaceDropTarget({ tab: targetTab, edge: xEdge < .24 && xEdge <= yEdge ? x < .5 ? 'left' : 'right' : yEdge < .24 ? y < .5 ? 'top' : 'bottom' : 'center' });
+  };
+  const renderWorkspaceNode = (node: WorkspaceLayoutNode, path: number[] = []): React.ReactNode => {
+    if (node.kind === 'leaf') {
+      const isDropTarget = workspaceDropTarget?.tab === node.tab;
+      return <section className="workspace-split-pane" data-workspace-tab={node.tab} onDragOver={(event) => handleWorkspaceTabDragOver(event, node.tab)} onDragLeave={() => setWorkspaceDropTarget(null)} onDrop={(event) => handleWorkspaceTabDrop(event, node.tab)}>{isDropTarget && workspaceDropTarget && <div className={`workspace-drop-target is-${workspaceDropTarget.edge}`} aria-hidden="true"><span>{workspaceDropTarget.edge === 'center' ? '合并为标签页' : '在此分栏'}</span></div>}{renderWorkspaceTab(node.tab)}</section>;
+    }
+    return <div className={`workspace-split is-${node.orientation}`} style={node.orientation === 'vertical' ? { gridTemplateColumns: `${node.ratio}fr 5px ${100 - node.ratio}fr` } : { gridTemplateRows: `${node.ratio}fr 5px ${100 - node.ratio}fr` }}>{renderWorkspaceNode(node.first, [...path, 0])}<div className={`workspace-split-handle is-${node.orientation}`} role="separator" tabIndex={0} aria-orientation={node.orientation} aria-valuemin={25} aria-valuemax={75} aria-valuenow={node.ratio} aria-label="调整分栏比例" onPointerDown={(event) => resizeWorkspaceSplit(event, path, node.orientation)} onKeyDown={(event) => { const decrease = node.orientation === 'vertical' ? 'ArrowLeft' : 'ArrowUp'; const increase = node.orientation === 'vertical' ? 'ArrowRight' : 'ArrowDown'; if (event.key !== decrease && event.key !== increase) return; event.preventDefault(); setWorkspaceLayout((current) => updateWorkspaceNode(current, path, (split) => ({ ...split, ratio: clamp(split.ratio + (event.key === increase ? 2 : -2), 25, 75) }))); }} />{renderWorkspaceNode(node.second, [...path, 1])}</div>;
+  };
+
   return (
     <div className="app-shell" onDragOver={(event) => { if (event.dataTransfer.types.includes('Files')) { event.preventDefault(); event.dataTransfer.dropEffect = 'copy'; } }} onDrop={(event) => {
       if (activePhotoDragIds) { event.preventDefault(); finishPhotoDrag(); return; }
@@ -7914,31 +8180,26 @@ export function App(): React.JSX.Element {
       const target = event.target instanceof Element ? event.target.closest<HTMLElement>('[data-folder-id]')?.dataset.folderId ?? null : null;
       if (paths.length) void importExternalMedia(paths, target ?? selectedFolderId);
     }}>
-      <AppHeader active={activeTab} openTabs={openTabs} onChange={setActiveTab} onClose={closeWorkspaceTab} onOpen={openWorkspaceTab} onImport={() => void importFolders()} search={searchDraft} onSearchChange={setSearchDraft} />
+      <AppHeader active={activeTab} openTabs={openTabs} onChange={setActiveTab} onClose={closeWorkspaceTab} onOpen={openWorkspaceTab} onReorder={reorderWorkspaceTabs} onImport={() => void importFolders()} search={searchDraft} onSearchChange={setSearchDraft} />
       {!sessionReady ? <main className="workspace-loading" role="status"><LoaderCircle size={14} className="loading-spinner" /><span>正在恢复工作区</span></main>
         : <div className="global-workspace-shell" style={{ gridTemplateColumns: `${panelVisibility.left ? globalLayout.leftWidth : 0}px ${panelVisibility.left ? 5 : 0}px minmax(0, 1fr) ${panelVisibility.right ? 5 : 0}px ${panelVisibility.right ? globalLayout.rightWidth : 0}px` }}>
-              <div className="workspace-side-panel" hidden={!panelVisibility.left}><Sidebar folders={catalogFolders} albums={catalogAlbums} smartCollections={catalogSmartCollections} totalCount={catalogTotal} selectedFolderId={selectedFolderId} selectedFolderIds={selectedFolderIds} selectedAlbumId={selectedAlbumId} selectedSmartCollection={selectedSmartCollection} allPhotosSelected={!selectedFolderId && !selectedAlbumId && !selectedSmartCollection && !selectedTagId && !favoriteOnly && !searchDraft.trim() && photoFilters.mediaType === 'all' && !photoFilters.minimumRating && photoFilters.flags.length === 0 && photoFilters.colors.length === 0} tags={catalogTags} selectedTagId={selectedTagId} navigationLoading={navigationLoading} onSelectFolder={workspaceProps.onSelectFolder} onSelectFolders={workspaceProps.onSelectFolders} onSelectAlbum={workspaceProps.onSelectAlbum} onSelectSmartCollection={workspaceProps.onSelectSmartCollection} onSelectAllPhotos={() => { workspaceProps.onSelectFolder(null); setSelectedTagId(null); setFavoriteOnly(false); setSearchDraft(''); setSearchQuery(''); setPhotoFilters((current) => ({ ...current, mediaType: 'all', minimumRating: null, flags: [], colors: [] })); }} onRefreshAlbums={refreshCatalog} onImportFolders={importFolders} onRelinkFolder={relinkFolder} onSynchronizeFolder={synchronizeFolder} onSyncXmp={syncFolderXmp} onRevealFolder={revealFolder} onUnregisterFolder={unregisterFromNavigation} onTrashFolders={trashFoldersFromNavigation} onMoveFolder={moveFolder} onDropAssets={dropAssetsFromNavigation} onImportExternalMedia={async (paths, folderId) => importExternalMedia(paths, folderId)} onSelectTag={setSelectedTagId} isDemo={isDemo} /></div>
+              <div className="workspace-side-panel dock-panel-shell" hidden={!panelVisibility.left}>
+                <DockTabs side="left" panels={dockGroups.left} active={dockGroups.activeLeft} onActivate={(panel) => activateDockPanel('left', panel)} onDropPanel={moveDockPanel} onHidePanel={hideDockPanel} onAddPanel={addDockPanel} />
+                <div className="dock-panel-content">{(dockGroups.left.includes(dockGroups.activeLeft) ? dockGroups.activeLeft : dockGroups.left[0]) ? renderDockPanel((dockGroups.left.includes(dockGroups.activeLeft) ? dockGroups.activeLeft : dockGroups.left[0])!) : <div className="dock-empty">拖入面板，或用 + 添加</div>}</div>
+              </div>
               <div className="workspace-side-splitter" hidden={!panelVisibility.left}><PaneSplitter orientation="vertical" value={globalLayout.leftWidth} minimum={160} maximum={420} label="调整左侧目录栏宽度" onChange={(value) => setGlobalLayout('leftWidth', value)} /></div>
               <div className="workspace-page-stack">
               <div className="workspace-source-page" inert={Boolean(viewerPhoto)} aria-hidden={viewerPhoto ? true : undefined} style={viewerPhoto ? { visibility: 'hidden' } : undefined}>
-              <div className={`workspace-library-layer${activeTab === 'library' ? '' : ' is-inactive'}`} inert={activeTab !== 'library'} aria-hidden={activeTab !== 'library'}>{!catalogReady ? <main className="workspace-loading" role="status"><LoaderCircle size={14} className="loading-spinner" /><span>正在读取图库</span></main> : catalogLoadError ? <main className="workspace-loading" role="alert"><span>图库读取失败：{catalogLoadError}</span><button type="button" className="primary-action compact" onClick={() => void refreshCatalog()}>重试</button></main> : <LibraryWorkspace {...workspaceProps} />}</div>
-              {activeTab === 'library' ? null
-                : activeTab === 'batch' || activeTab === 'workflow' ? <AiWorkflowPage photos={availablePhotos} focusId={sharedSelection.focusId} workflowAssetIds={workflowAssetIds} workflowAssetMeta={workflowAssetMeta} tasks={globalTasks} globalRules={workflowRules} onGlobalRulesChange={setWorkflowRules} selectedPromptTemplates={selectedPromptTemplates} onSelectedPromptTemplatesChange={setSelectedPromptTemplates} templateId={workflowTemplateId} outputFolderId={selectedFolderIds.length <= 1 ? selectedFolderId : null} outputFolderName={catalogFolders.find((folder) => folder.id === selectedFolderId)?.name ?? '当前文件夹'} enablePromptItems={activeTab === 'batch'} referenceAssetIds={workflowReferenceAssetIds} onReferenceAssetIdsChange={setWorkflowReferenceAssetIds} promptItems={workflowPromptItems} onPromptItemsChange={setWorkflowPromptItems} currentWorkflowItemId={currentWorkflowItemId} onCurrentWorkflowItemChange={setCurrentWorkflowItemId} onRemoveAsset={removeWorkflowAsset} onMoveAsset={moveWorkflowAsset} onClearAssets={() => { setWorkflowAssetIds([]); setWorkflowAssetMeta({}); }} onOpenTasks={() => openWorkspaceTab('tasks')} onOpenViewer={(assetId, assetIds, options) => void openViewer(assetId, assetIds, options)} onFocusAsset={(id) => setSharedSelection((current) => ({ ...current, focusId: id }))} />
-                : activeTab === 'settings' ? <SettingsPage onExportPresetsChange={setExportPresets} settingsSection={settingsSection} onSettingsSectionChange={setSettingsSection} />
-                  : activeTab === 'tasks' ? <TaskCenterPage onCatalogChanged={refreshCatalog} onOpenViewer={(assetId, assetIds, options) => void openViewer(assetId, assetIds, options)} photos={availablePhotos} />
-                    : <TemplatePage />}
+              <div className="workspace-tab-page">{renderWorkspaceNode(workspaceLayout)}</div>
               </div>
               {viewerPhoto && <InlinePhotoViewer workspace={workspaceProps} photo={viewerPhoto} items={viewerPhotos} onPhotoChange={(photo) => { setViewerPhoto(photo); setViewerResultId(undefined); }} onClose={closeViewer} resultId={viewerResultId} options={viewerOptions} onSelectResult={selectViewerResult} onRemoveResult={removeViewerResult} onDisplayedFileChange={setViewerDisplayedFile} />}
               {quickSession && quickPhoto && <QuickPhotoViewer key={quickSession.selectedId} session={quickSession} photo={quickPhoto} onPhotoChange={setQuickPhoto} onClose={() => { quickSessionRef.current = null; setQuickSession(null); setQuickPhoto(null); }} />}
               {viewerPreloading && <div className="viewer-preload-indicator" role="status"><LoaderCircle size={14} className="loading-spinner" />正在准备预览</div>}
               </div>
               <div className="workspace-side-splitter" hidden={!panelVisibility.right}><PaneSplitter orientation="vertical" value={globalLayout.rightWidth} minimum={240} maximum={520} label="调整右侧 AI 面板宽度" invert onChange={(value) => setGlobalLayout('rightWidth', value)} /></div>
-              <div hidden={!panelVisibility.right} className={`workspace-side-panel right-dock-stack${dockLayout.collapsed ? ' is-collapsed' : ''}`}>
-                <div className="inspector unified-dock">
-                  <div className="inspector-tabs"><button className={dockTab === 'ai' ? 'is-active' : ''} type="button" onClick={() => { setDockTab('ai'); setAgentDockOpen(false); }}><Bot size={14} />AI</button><button className={dockTab === 'agent' ? 'is-active' : ''} type="button" onClick={() => { setDockTab('agent'); setAgentDockOpen(true); }}><Sparkles size={14} />Agent</button><button className={dockTab === 'details' ? 'is-active' : ''} type="button" onClick={() => { setDockTab('details'); setAgentDockOpen(false); }}><Info size={14} />详情</button></div>
-                  <div className="inspector-scroll">{dockTab === 'agent' ? <AgentDockPanel selectedIds={contextSelectedIds} photos={contextPhotos} onOpenResult={(result, results, assetIds) => { void openViewer(result.assetId, assetIds, { resultId: result.id, results }); }} onOpenAsset={(assetId, assetIds) => { void openViewer(assetId, assetIds); }} onClose={() => { setDockTab('ai'); setAgentDockOpen(false); }} onCollapse={() => saveDockLayout({ ...dockLayout, collapsed: true })} onMove={() => saveDockLayout({ ...dockLayout, order: ['details', 'agent'] })} /> : dockTab === 'details' ? (catalogReady || viewerPhoto || quickPhoto) && globalFocusPhoto ? <GlobalDetailsPanel photo={globalFocusPhoto} displayedFile={viewerPhoto && viewerDisplayedFile && (viewerDisplayedFile.kind === 'result' ? viewerDisplayedFile.result.assetId === viewerPhoto.id : viewerDisplayedFile.photo.id === viewerPhoto.id || viewerPhoto.workflow?.members.some((member) => member.asset.id === viewerDisplayedFile.photo.id)) ? viewerDisplayedFile : undefined} /> : null : <GlobalAiPanel onOpenBatch={() => openWorkspaceTab('batch')} photo={globalFocusPhoto} selectedIds={contextSelectedIds} isDemo={isDemo} workspaceTab={activeTab} onOpenTemplates={() => openWorkspaceTab('templates')} onAddAssetsToWorkflow={addAssetsToWorkflow} onAddAssetsAsReferences={addAssetsAsReferences} currentWorkflowItemId={currentWorkflowItemId && (workflowAssetIds.includes(currentWorkflowItemId) || workflowPromptItems.some((item) => item.id === currentWorkflowItemId)) ? currentWorkflowItemId : null} referenceNotice={referenceNotice} workflowAssetIds={workflowAssetIds} tasks={globalTasks} workflowRules={workflowRules} onWorkflowRulesChange={setWorkflowRules} workflowTemplateId={workflowTemplateId} onWorkflowTemplateChange={setWorkflowTemplateId} />}</div>
-                </div>
-                {dockLayout.collapsed && <button className="dock-restore" type="button" onClick={() => saveDockLayout({ ...dockLayout, collapsed: false })}>展开 Dock 面板</button>}
+              <div hidden={!panelVisibility.right} className="workspace-side-panel dock-panel-shell">
+                <DockTabs side="right" panels={dockGroups.right} active={dockGroups.activeRight} onActivate={(panel) => activateDockPanel('right', panel)} onDropPanel={moveDockPanel} onHidePanel={hideDockPanel} onAddPanel={addDockPanel} />
+                <div className="dock-panel-content">{(dockGroups.right.includes(dockGroups.activeRight) ? dockGroups.activeRight : dockGroups.right[0]) ? renderDockPanel((dockGroups.right.includes(dockGroups.activeRight) ? dockGroups.activeRight : dockGroups.right[0])!) : <div className="dock-empty">拖入面板，或用 + 添加</div>}</div>
               </div>
               {navigationNotice && <div className="operation-toast global-navigation-notice" role="status">{navigationNotice}<button type="button" aria-label="关闭提示" onClick={() => setNavigationNotice('')}><X size={13} /></button></div>}
             </div>}
