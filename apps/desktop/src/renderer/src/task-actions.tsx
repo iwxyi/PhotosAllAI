@@ -16,9 +16,9 @@ export function TaskBatchButtons({ tasks, retryable: retryableOverride }: { task
   </span>;
 }
 
-export function TaskClearButton({ disabled }: { disabled: boolean }) {
-  const { busy, remove } = useContext(TaskActionsContext);
-  return <button className="quiet-button" type="button" disabled={disabled || busy} onClick={() => remove({ scope: 'all' })}><Trash2 size={13} />清空</button>;
+export function TaskClearButton({ disabled, onClear }: { disabled: boolean; onClear: () => void }) {
+  const { busy } = useContext(TaskActionsContext);
+  return <button className="quiet-button" type="button" disabled={disabled || busy} onClick={onClear}><Trash2 size={13} />清空</button>;
 }
 
 export function TaskActions({ tasks, onOpenViewer, onEditTask, children }: {

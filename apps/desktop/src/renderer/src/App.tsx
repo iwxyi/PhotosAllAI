@@ -94,6 +94,7 @@ import {
   Maximize2,
   Minimize2,
   Pause,
+  Palette,
   Plus,
   Search,
   Server,
@@ -281,11 +282,59 @@ function loadFolderAppearance(): FolderAppearance {
   }
 }
 
+const THEME_PRESETS = [
+  { id: 'darkroom-charcoal', category: '专业暗房', name: '炭黑暗房', detail: '细描边 · 图像突出', mode: 'dark', family: 'darkroom', image: 'portrait' },
+  { id: 'darkroom-graphite', category: '专业暗房', name: '石墨灰', detail: '压暗面板 · 紧凑', mode: 'dark', family: 'darkroom', image: 'street' },
+  { id: 'darkroom-gold', category: '专业暗房', name: '黑金暗房', detail: '暗金点缀 · 细描边', mode: 'dark', family: 'darkroom', image: 'city' },
+  { id: 'darkroom-cyan', category: '专业暗房', name: '冷青暗房', detail: '冷青点缀 · 深色 chrome', mode: 'dark', family: 'darkroom', image: 'coast' },
+  { id: 'whitebox-paper', category: '极简白盒', name: '纸白', detail: '大留白 · 细线', mode: 'light', family: 'whitebox', image: 'street' },
+  { id: 'whitebox-cool', category: '极简白盒', name: '冷灰', detail: '宽松 · 无阴影', mode: 'light', family: 'whitebox', image: 'city' },
+  { id: 'whitebox-warm', category: '极简白盒', name: '暖米', detail: '纸感 · 柔和边界', mode: 'light', family: 'whitebox', image: 'portrait' },
+  { id: 'whitebox-open', category: '极简白盒', name: '无边框', detail: '开放表面 · 宽松', mode: 'light', family: 'whitebox', image: 'coast' },
+  { id: 'film-fuji', category: '胶片工作室', name: '富士青', detail: '暖灰表面 · 等宽数字', mode: 'dark', family: 'film', image: 'coast' },
+  { id: 'film-kodak', category: '胶片工作室', name: '柯达暖', detail: '细边框 · 圆角 4', mode: 'light', family: 'film', image: 'mountain' },
+  { id: 'film-silver', category: '胶片工作室', name: '银盐灰', detail: '银灰层级 · 等宽数字', mode: 'dark', family: 'film', image: 'portrait' },
+  { id: 'film-faded', category: '胶片工作室', name: '过期褪色', detail: '褪色红 · 暖灰表面', mode: 'light', family: 'film', image: 'city' },
+  { id: 'east-paper', category: '东方书房', name: '宣纸', detail: '纸感 · 朱砂侧边选中', mode: 'light', family: 'east', image: 'mountain' },
+  { id: 'east-ink', category: '东方书房', name: '墨青', detail: '低对比 · 细边框', mode: 'dark', family: 'east', image: 'forest' },
+  { id: 'east-vermilion', category: '东方书房', name: '朱砂', detail: '朱砂侧边选中 · 纸感', mode: 'light', family: 'east', image: 'city' },
+  { id: 'east-bamboo', category: '东方书房', name: '竹影', detail: '竹绿点缀 · 细边框', mode: 'dark', family: 'east', image: 'forest' },
+  { id: 'muted-morandi', category: '低饱和灰调', name: '莫兰迪', detail: '低对比 · 无阴影', mode: 'light', family: 'muted', image: 'portrait' },
+  { id: 'muted-salt', category: '低饱和灰调', name: '盐系', detail: '冷灰层级 · 细图标', mode: 'light', family: 'muted', image: 'coast' },
+  { id: 'muted-latte', category: '低饱和灰调', name: '奶咖', detail: '奶咖表面 · 宽圆角', mode: 'light', family: 'muted', image: 'mountain' },
+  { id: 'muted-rose', category: '低饱和灰调', name: '雾粉', detail: '雾粉点缀 · 无阴影', mode: 'light', family: 'muted', image: 'city' },
+  { id: 'neon-cyber', category: '夜行霓虹', name: '赛博蓝紫', detail: '深底 · 蓝紫微光', mode: 'dark', family: 'neon', image: 'street' },
+  { id: 'neon-rain', category: '夜行霓虹', name: '霓虹雨', detail: '品红点缀 · 局部微光', mode: 'dark', family: 'neon', image: 'city' },
+  { id: 'neon-lamp', category: '夜行霓虹', name: '暖路灯', detail: '暖黄选中 · 深色 chrome', mode: 'dark', family: 'neon', image: 'mountain' },
+  { id: 'neon-dawn', category: '夜行霓虹', name: '冷凌晨', detail: '冷蓝点缀 · 高对比', mode: 'dark', family: 'neon', image: 'coast' },
+  { id: 'editorial-news', category: '复古编辑部', name: '旧报纸', detail: '纸感 · 衬线标题', mode: 'light', family: 'editorial', image: 'city' },
+  { id: 'editorial-hk', category: '复古编辑部', name: '港风红绿', detail: '硬边框 · 紧凑密度', mode: 'dark', family: 'editorial', image: 'street' },
+  { id: 'editorial-polaroid', category: '复古编辑部', name: '宝丽来', detail: '奶白表面 · 硬阴影', mode: 'light', family: 'editorial', image: 'portrait' },
+  { id: 'editorial-typewriter', category: '复古编辑部', name: '打字机', detail: '墨绿纸面 · 衬线标题', mode: 'dark', family: 'editorial', image: 'mountain' },
+  { id: 'future-metal', category: '未来实验室', name: '冷白金属', detail: '硬边 · 金属层级', mode: 'light', family: 'future', image: 'street' },
+  { id: 'future-glass', category: '未来实验室', name: '青紫玻璃', detail: '玻璃面板 · 柔和阴影', mode: 'dark', family: 'future', image: 'city' },
+  { id: 'future-black', category: '未来实验室', name: '极黑荧光', detail: '极黑底 · 荧光微亮', mode: 'dark', family: 'future', image: 'forest' },
+  { id: 'future-blue', category: '未来实验室', name: '单色蓝', detail: '硬边 · 高对比', mode: 'dark', family: 'future', image: 'coast' }
+] as const satisfies readonly { id: AppSettings['theme']; category: string; name: string; detail: string; mode: 'dark' | 'light'; family: string; image: string }[];
+
+const THEME_CATEGORIES = ['专业暗房', '极简白盒', '胶片工作室', '东方书房', '低饱和灰调', '夜行霓虹', '复古编辑部', '未来实验室'] as const;
+
+const LEGACY_THEME_MAP: Partial<Record<AppSettings['theme'], AppSettings['theme']>> = {
+  'studio-dark': 'darkroom-charcoal', dark: 'darkroom-charcoal',
+  'studio-light': 'whitebox-paper', light: 'whitebox-paper',
+  'ocean-dark': 'neon-dawn', 'carbon-dark': 'film-silver',
+  'porcelain-light': 'east-paper', 'rose-light': 'muted-rose', 'forest-dark': 'east-bamboo'
+};
+
 function applyTheme(theme: AppSettings['theme']): void {
-  const resolved = theme === 'system'
+  const selectedTheme = LEGACY_THEME_MAP[theme] ?? theme;
+  const preset = THEME_PRESETS.find((item) => item.id === selectedTheme);
+  const resolved = preset?.mode ?? (theme === 'system'
     ? window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
-    : theme;
+    : theme);
   document.documentElement.dataset.theme = resolved;
+  document.documentElement.dataset.skin = preset?.family ?? 'darkroom';
+  document.documentElement.dataset.themePreset = preset?.id ?? 'darkroom-charcoal';
 }
 
 function applyCatalogFileNameAlignment(centered: boolean): void {
@@ -495,6 +544,58 @@ function VideoDurationBadge({ assetId }: { assetId: string }): React.JSX.Element
     return () => { active = false; video?.removeAttribute('src'); video?.load(); };
   }, [assetId]);
   return <span ref={ref} className="catalog-video-duration" aria-label={duration === undefined ? '视频时长读取中' : `视频时长 ${formatMediaTime(duration)}`}>{duration === undefined ? '' : formatMediaTime(duration)}</span>;
+}
+
+function VideoHoverPreview({ assetId }: { assetId: string }): React.JSX.Element {
+  const [active, setActive] = useState(false);
+  const [ready, setReady] = useState(false);
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const startTimer = useRef<number | null>(null);
+  const targetRatio = useRef(0.5);
+  const targetTime = useRef<number | null>(null);
+  const seek = useCallback(() => {
+    const video = videoRef.current;
+    if (!video || !Number.isFinite(video.duration) || video.duration <= 0) return;
+    const time = Math.min(video.duration * 0.98, Math.max(0, targetRatio.current * video.duration));
+    targetTime.current = time;
+    if (!video.seeking && Math.abs(video.currentTime - time) > 0.04) video.currentTime = time;
+  }, []);
+  const updatePosition = (event: React.PointerEvent<HTMLSpanElement>) => {
+    if (event.pointerType !== 'mouse' || event.buttons !== 0) return;
+    const bounds = event.currentTarget.getBoundingClientRect();
+    if (bounds.width > 0) targetRatio.current = clamp((event.clientX - bounds.left) / bounds.width, 0, 1);
+    seek();
+  };
+  const begin = (event: React.PointerEvent<HTMLSpanElement>) => {
+    if (event.pointerType !== 'mouse' || event.buttons !== 0) return;
+    updatePosition(event);
+    if (startTimer.current !== null) window.clearTimeout(startTimer.current);
+    startTimer.current = window.setTimeout(() => {
+      startTimer.current = null;
+      setReady(false);
+      setActive(true);
+    }, 180);
+  };
+  const end = () => {
+    if (startTimer.current !== null) window.clearTimeout(startTimer.current);
+    startTimer.current = null;
+    targetTime.current = null;
+    setActive(false);
+    setReady(false);
+  };
+  useEffect(() => () => { if (startTimer.current !== null) window.clearTimeout(startTimer.current); }, []);
+  return <span className={`catalog-video-hover${ready ? ' is-ready' : ''}`} aria-label="悬浮预览视频" onPointerEnter={begin} onPointerMove={updatePosition} onPointerLeave={end}>
+    {active && <video ref={videoRef} src={`photovideo://asset/${assetId}`} muted playsInline preload="metadata" tabIndex={-1} aria-hidden="true" onLoadedMetadata={seek} onLoadedData={() => {
+      const video = videoRef.current;
+      const target = targetTime.current;
+      if (video && target !== null && !video.seeking && Math.abs(video.currentTime - target) <= 0.04) setReady(true);
+    }} onSeeked={() => {
+      const video = videoRef.current;
+      const latest = targetTime.current;
+      if (video && latest !== null && Math.abs(video.currentTime - latest) > 0.35) { seek(); return; }
+      setReady(true);
+    }} onError={end} />}
+  </span>;
 }
 
 function CatalogImageImpl({ src, previewSrc, alt = '', onAspectRatio, eager = false }: { src: string; previewSrc?: string; alt?: string; onAspectRatio?: ((ratio: number) => void) | undefined; eager?: boolean }): React.JSX.Element {
@@ -948,7 +1049,7 @@ function AppTabs({
         return (
           <div
             key={tab.id}
-            className={`workspace-tab${active === tab.id ? ' is-active' : ''}`}
+            className={`workspace-tab${active === tab.id ? ' is-active' : ''}${tab.id !== 'library' ? ' has-close' : ''}`}
           >
             <button className="tab-main" role="tab" aria-selected={active === tab.id} type="button" tabIndex={active === tab.id ? 0 : -1} onClick={() => onChange(tab.id)}><Icon size={14} /><span>{tab.label}</span></button>
             {tab.id !== 'library' && <button className="tab-close" type="button" aria-label={`关闭${tab.label}标签页`} onClick={(event) => { event.stopPropagation(); onClose(tab.id); }}><X size={12} /></button>}
@@ -1028,6 +1129,7 @@ function Sidebar({
   onMoveFolder,
   onDropAssets,
   onImportExternalMedia,
+  onSyncXmp,
   onSelectTag,
   isDemo
 }: {
@@ -1058,6 +1160,7 @@ function Sidebar({
   onMoveFolder: (sourceFolderId: string, targetFolderId: string) => Promise<CatalogFolder>;
   onDropAssets?: (folderId: string, assetIds: string[], copy: boolean) => Promise<void>;
   onImportExternalMedia: (paths: string[], folderId: string) => Promise<void>;
+  onSyncXmp: (input: { direction: 'read' | 'write'; folderIds: string[] }) => Promise<{ processed: number; updated: number; skipped: number; failed: number }>;
   onSelectTag: (tagId: string | null) => void;
   isDemo: boolean;
 }): React.JSX.Element {
@@ -1152,6 +1255,29 @@ function Sidebar({
       }
       return true;
     });
+  };
+  const syncFolderXmp = async (direction: 'read' | 'write') => {
+    if (!contextFolder || folderActionBusy) return;
+    setFolderActionBusy(true);
+    setFolderContextMenu(null);
+    try {
+      const folderIds = topLevelFolders(contextFolders).map((folder) => folder.id);
+      const report = await onSyncXmp({ direction, folderIds });
+      setFolderActionNotice(direction === 'read'
+        ? `读取完成：更新 ${report.updated} 项，跳过 ${report.skipped} 项，失败 ${report.failed} 项。`
+        : `保存完成：写入 ${report.updated} 个 RAW XMP 旁车，跳过 ${report.skipped} 项，失败 ${report.failed} 项。`);
+    } catch { setFolderActionNotice('XMP 元数据操作失败，请检查文件夹权限或磁盘连接。'); }
+    finally { setFolderActionBusy(false); }
+  };
+  const refreshFolderCache = async () => {
+    if (!contextFolder || folderActionBusy) return;
+    setFolderActionBusy(true);
+    setFolderContextMenu(null);
+    try {
+      const report = await window.desktopApi.refreshCatalogCache({ folderIds: topLevelFolders(contextFolders).map((folder) => folder.id) });
+      setFolderActionNotice(`已处理 ${report.processed} 项，失败 ${report.failed} 项。缩略图与文件尺寸等信息已重新读取。`);
+    } catch { setFolderActionNotice('更新缓存失败，请检查文件夹权限或磁盘连接。'); }
+    finally { setFolderActionBusy(false); }
   };
   const selectFolderRow = (folder: CatalogFolder, event?: { metaKey: boolean; ctrlKey: boolean; shiftKey: boolean }) => {
     const currentRoot = visibleFolders.find((item) => item.id === selectedFolderIds[0])?.rootId;
@@ -1348,14 +1474,15 @@ function Sidebar({
             </div>;
           })}
           </div>}
-          {folderContextMenu && contextFolder && <div className="folder-context-menu" role="menu" aria-label={`文件夹菜单 ${contextFolder.name}`} style={{ left: Math.min(folderContextMenu.x, Math.max(8, window.innerWidth - 224)), top: Math.min(folderContextMenu.y, Math.max(8, window.innerHeight - 286)) }} onPointerDown={(event) => event.stopPropagation()}>
+          {folderContextMenu && contextFolder && <div className={`folder-context-menu${folderContextMenu.x > window.innerWidth / 2 ? ' is-left' : ''}`} role="menu" aria-label={`文件夹菜单 ${contextFolder.name}`} style={{ left: Math.min(folderContextMenu.x, Math.max(8, window.innerWidth - 224)), top: Math.min(folderContextMenu.y, Math.max(8, window.innerHeight - 420)) }} onPointerDown={(event) => event.stopPropagation()}>
             <div className="folder-menu-title"><Folder size={14} /><span>{contextFolders.length > 1 ? `${contextFolders.length} 个文件夹` : contextFolder.name}</span></div>
             <button type="button" role="menuitem" onClick={() => { onSelectFolder(contextFolder.id); setFolderContextMenu(null); }}><GalleryHorizontalEnd size={14} /><span>在图库中显示</span></button>
             <button type="button" role="menuitem" disabled={isDemo || folderActionBusy} onClick={() => void createFolder(contextFolder.id)}><FolderPlus size={14} /><span>创建子文件夹</span></button>
             <button type="button" role="menuitem" disabled={isDemo} onClick={() => startFolderRename(contextFolder)}><FilePenLine size={14} /><span>重命名</span><MenuShortcut keys="F2" /></button>
             <button type="button" role="menuitem" disabled={isDemo || folderActionBusy} onClick={async () => { setFolderActionBusy(true); try { const revealed = await onRevealFolder(contextFolder.id); setFolderActionNotice(revealed ? '已在文件管理器中显示文件夹。' : '文件夹当前不可访问。'); } catch { setFolderActionNotice('无法打开文件管理器，请检查文件夹权限或磁盘连接。'); } finally { setFolderActionBusy(false); setFolderContextMenu(null); } }}><FolderOpen size={14} /><span>{FILE_MANAGER_LABEL}</span></button>
-            <button type="button" role="menuitem" disabled={isDemo || folderActionBusy} onClick={async () => { setFolderActionBusy(true); setFolderContextMenu(null); try { const roots = [...new Set(contextFolders.map((folder) => folder.rootId))]; const reports = await Promise.all(roots.map(onSynchronizeFolder)); setFolderActionNotice(`同步完成：新增 ${reports.reduce((sum, report) => sum + report.discovered, 0)} 张，离线 ${reports.reduce((sum, report) => sum + report.offline, 0)} 张。`); } catch { setFolderActionNotice('同步失败，请检查文件夹权限或磁盘连接。'); } finally { setFolderActionBusy(false); } }}><RefreshCw size={14} /><span>{contextFolders.length > 1 ? `同步所选 ${contextFolders.length} 个文件夹` : '同步文件夹'}</span></button>
+            <button type="button" role="menuitem" disabled={isDemo || folderActionBusy} onClick={async () => { setFolderActionBusy(true); setFolderContextMenu(null); try { const reports = []; for (const folder of topLevelFolders(contextFolders)) reports.push(await onSynchronizeFolder(folder.id)); await onRefreshAlbums(); setFolderActionNotice(`同步完成：新增 ${reports.reduce((sum, report) => sum + report.discovered, 0)} 张，离线 ${reports.reduce((sum, report) => sum + report.offline, 0)} 张。`); } catch { setFolderActionNotice('同步失败，请检查文件夹权限或磁盘连接。'); } finally { setFolderActionBusy(false); } }}><RefreshCw size={14} /><span>{contextFolders.length > 1 ? `同步所选 ${contextFolders.length} 个文件夹` : '同步文件夹'}</span></button>
             <button type="button" role="menuitem" disabled={isDemo || folderActionBusy} onClick={async () => { setFolderActionBusy(true); setFolderContextMenu(null); try { const reports = await Promise.all(topLevelFolders(contextFolders).map((folder) => window.desktopApi.clearFolderImageCache(folder.id))); setFolderActionNotice(`已清理 ${reports.reduce((sum, report) => sum + report.removedFiles, 0)} 个缩略图和预览缓存文件。重新打开图片可测试首次加载。`); } catch { setFolderActionNotice('图片缓存清理失败，请稍后重试。'); } finally { setFolderActionBusy(false); } }}><RotateCcw size={14} /><span>{contextFolders.length > 1 ? `清空所选 ${contextFolders.length} 个文件夹的图片缓存` : '清空图片缓存'}</span></button>
+            <details className="metadata-context-submenu"><summary><Tags size={14} /><span>元数据与缓存</span><ChevronRight size={13} /></summary><div className="filmstrip-submenu"><button type="button" disabled={isDemo || folderActionBusy} onClick={() => void syncFolderXmp('read')}><FolderOpen size={14} /><span>{contextFolders.length > 1 ? `从所选 ${contextFolders.length} 个文件夹读取元数据` : '从文件中读取元数据'}</span></button><button type="button" title="只写 Lightroom 支持的 RAW XMP 旁车，不修改图片文件" disabled={isDemo || folderActionBusy} onClick={() => void syncFolderXmp('write')}><Copy size={14} /><span>{contextFolders.length > 1 ? `将元数据保存到所选 ${contextFolders.length} 个文件夹` : '将元数据保存到文件'}</span></button><button type="button" disabled={isDemo || folderActionBusy} onClick={() => void refreshFolderCache()}><RefreshCw size={14} /><span>更新缩略图与元数据缓存</span></button></div></details>
             {contextHasChildren && <button type="button" role="menuitem" onClick={() => { setFolderAppearance((current) => ({ ...current, expandedIds: contextExpanded ? current.expandedIds.filter((id) => id !== contextFolder.id) : [...current.expandedIds, contextFolder.id] })); setFolderContextMenu(null); }}><ChevronRight className={contextExpanded ? 'is-expanded' : ''} size={14} /><span>{contextExpanded ? '收起子文件夹' : '展开子文件夹'}</span></button>}
             <span className="folder-menu-separator" /><button type="button" role="menuitem" disabled={isDemo || folderActionBusy} onClick={() => { void onRelinkFolder(contextFolder.id).catch((error: unknown) => setFolderActionNotice(relinkErrorMessage(error))); setFolderContextMenu(null); }}><RotateCcw size={14} /><span>{contextFolder.isRoot ? '更新关联路径…' : '重新关联子文件夹…'}</span></button>
             {contextFolder.isRoot && <button className="is-danger" type="button" role="menuitem" disabled={isDemo || folderActionBusy} onClick={() => { setFolderRemovalError(''); setFolderRemovalCandidate(contextFolder); setFolderContextMenu(null); }}><FolderMinus size={14} /><span>取消关联…</span></button>}
@@ -1416,7 +1543,7 @@ type FilmstripMenuOptions = {
 
 function FilmstripMenu({ options, onClose }: { options: FilmstripMenuOptions; onClose: () => void }): React.JSX.Element {
   const [expanded, setExpanded] = useState(false);
-  return <>
+  return <div className="filmstrip-menu-flyout" onMouseEnter={() => setExpanded(true)} onMouseLeave={() => setExpanded(false)}>
     <span className="folder-menu-separator" />
     <button type="button" role="menuitem" aria-haspopup="menu" aria-expanded={expanded} onClick={() => setExpanded((value) => !value)} onKeyDown={(event) => { if (event.key === 'ArrowRight') { event.preventDefault(); setExpanded(true); } }}><GalleryHorizontalEnd size={14} /><span>胶片带选项</span><ChevronRight className={expanded ? 'is-expanded' : ''} size={14} /></button>
     {expanded && <div className="filmstrip-submenu" role="menu" aria-label="胶片带选项" onKeyDown={(event) => { if (event.key === 'Escape' || event.key === 'ArrowLeft') { event.preventDefault(); event.stopPropagation(); setExpanded(false); } }}>
@@ -1426,7 +1553,7 @@ function FilmstripMenu({ options, onClose }: { options: FilmstripMenuOptions; on
       {(['filmstrip', 'grid'] as const).map((mode) => <button type="button" role="menuitemradio" aria-checked={options.viewMode === mode} key={mode} onClick={() => { options.onViewModeChange(mode); onClose(); }}>{mode === 'filmstrip' ? <GalleryHorizontalEnd size={14} /> : <Grid2X2 size={14} />}<span>{mode === 'filmstrip' ? '横向胶片' : '网格'}</span><MenuShortcut keys={mode === 'filmstrip' ? 'E' : 'G'} />{options.viewMode === mode && <Check size={13} />}</button>)}
       {!options.temporary && <label className="filmstrip-menu-sort">排序<select aria-label="胶片排序" value={options.sortBy} onChange={(event) => { options.onSortByChange(event.target.value as CatalogSort); onClose(); }}><option value="modifiedAt">修改时间</option><option value="fileName">文件名</option><option value="rating">评分</option></select></label>}
     </div>}
-  </>;
+  </div>;
 }
 
 type PhotoFilters = BrowseFilters & {
@@ -3174,7 +3301,7 @@ function CatalogWorkspace(props: LibraryWorkspaceProps & { onOpenPhotoContextMen
     if (props.isDemo || props.availablePhotos.length > 0) { setDimensionIndexTask(null); return; }
     let active = true;
     const refresh = () => window.desktopApi.listBackgroundFileTasks().then((tasks) => {
-      if (active) setDimensionIndexTask(tasks.find((task) => task.status === 'running' && task.label === '图片尺寸索引') ?? null);
+      if (active) setDimensionIndexTask(tasks.find((task) => ['running', 'paused'].includes(task.status) && task.label === '图片尺寸索引') ?? null);
     }).catch(() => { if (active) setDimensionIndexTask(null); });
     void refresh();
     const timer = window.setInterval(() => { void refresh(); }, 500);
@@ -3754,7 +3881,7 @@ function CatalogWorkspace(props: LibraryWorkspaceProps & { onOpenPhotoContextMen
   const selectButton = (photo: Photo) => <input className="catalog-list-select" type="checkbox" aria-label={`选择 ${photo.fileName}`} checked={selection.selectedIds.has(photo.id)} onClick={(event) => event.stopPropagation()} onChange={() => selectPhoto(photo, 'toggle')} />;
   const photoImage = (photo: Photo) => {
     const preview = previewPhoto(photo);
-    return <span className="catalog-list-thumb">{preview.thumbnailSrc || preview.src ? <CatalogImage src={preview.thumbnailSrc ?? preview.src} alt="" eager={eagerCatalogIds.has(photo.id)} /> : <Image size={18} />}{photo.liveMotionUrl && <span className="catalog-media-badge is-live" title="实况照片" aria-label="实况照片"><Sparkles size={11} /></span>}{mediaTypeForFormat(photo.format) === 'video' && <VideoDurationBadge assetId={photo.id} />}</span>;
+    return <span className="catalog-list-thumb">{preview.thumbnailSrc || preview.src ? <CatalogImage src={preview.thumbnailSrc ?? preview.src} alt="" eager={eagerCatalogIds.has(photo.id)} /> : <Image size={18} />}{mediaTypeForFormat(photo.format) === 'video' && <VideoHoverPreview assetId={photo.id} />}{photo.liveMotionUrl && <span className="catalog-media-badge is-live" title="实况照片" aria-label="实况照片"><Sparkles size={11} /></span>}{mediaTypeForFormat(photo.format) === 'video' && <VideoDurationBadge assetId={photo.id} />}</span>;
   };
   const columns = catalogColumns.filter((column) => visibleColumns.includes(column.id));
   const listStyle = { gridTemplateColumns: `24px ${columns.map((column) => column.width).join(' ')}` };
@@ -3913,8 +4040,8 @@ function CatalogWorkspace(props: LibraryWorkspaceProps & { onOpenPhotoContextMen
         </header>
         {props.availablePhotos.length === 0 ? (
           <section className="catalog-empty">
-            {dimensionIndexTask && !filtered ? <LoaderCircle className="catalog-indexing-icon" size={30} /> : props.catalogFolders.length === 0 ? <FolderOpen size={34} /> : <Search size={34} />}
-            <h2>{dimensionIndexTask && !filtered ? '正在索引照片尺寸' : filtered ? '没有匹配的照片' : props.catalogFolders.length === 0 ? '添加照片文件夹' : '此集合为空'}</h2>
+            {dimensionIndexTask && !filtered ? dimensionIndexTask.status === 'paused' ? <Pause className="catalog-indexing-icon" size={30} /> : <LoaderCircle className="catalog-indexing-icon" size={30} /> : props.catalogFolders.length === 0 ? <FolderOpen size={34} /> : <Search size={34} />}
+            <h2>{dimensionIndexTask && !filtered ? dimensionIndexTask.status === 'paused' ? '照片尺寸索引已暂停' : '正在索引照片尺寸' : filtered ? '没有匹配的照片' : props.catalogFolders.length === 0 ? '添加照片文件夹' : '此集合为空'}</h2>
             <p>{dimensionIndexTask && !filtered ? `${dimensionIndexTask.processed.toLocaleString()} / ${(dimensionIndexTask.total ?? 0).toLocaleString()} 张` : props.catalogFolders.length === 0 ? '不会复制或修改原图，只建立本地索引。' : '请选择其他目录或调整筛选条件。'}</p>
             {props.catalogFolders.length === 0 && <button className="primary-action compact" type="button" onClick={() => void props.onImportFolders()}><Plus size={14} />选择文件夹</button>}
           </section>
@@ -3968,7 +4095,7 @@ function CatalogWorkspace(props: LibraryWorkspaceProps & { onOpenPhotoContextMen
                 const preview = previewPhoto(photo);
                 const justifiedSize = justifiedSizes[photo.id];
                 return <button className={`catalog-card${selection.selectedIds.has(photo.id) ? ' is-selected' : ''}${selection.selectedIds.size > 1 && selection.selectedIds.has(photo.id) ? ' is-multi-selected' : ''}${selection.focusId === photo.id ? ' is-focused' : ''}${photo.offline ? ' is-offline' : ''}`} style={masonryWindow ? masonryLayout!.positions.get(photo.id) : viewMode === 'justified' && justifiedSize ? { width: justifiedSize.width, '--thumbnail-height': `${justifiedSize.height}px` } as React.CSSProperties : undefined} type="button" role="option" aria-selected={selection.selectedIds.has(photo.id)} aria-grabbed={selection.selectedIds.has(photo.id)} data-asset-id={photo.id} data-index-width={preview.width ?? undefined} data-index-height={preview.height ?? undefined} data-label-color={photo.labelColor ?? undefined} aria-description={photo.labelColor ? `${photoColorName(photo.labelColor)}标签` : undefined} draggable key={photo.id} onDragStart={(event) => dragDisplayed(event, photo)} onDragEnd={finishPhotoDrag} onContextMenu={(event) => props.onOpenPhotoContextMenu?.(event, photo)} onClick={(event) => selectPhoto(photo, event.shiftKey ? 'range' : event.metaKey || event.ctrlKey ? 'toggle' : 'replace')} onDoubleClick={() => { if (!selection.selectedIds.has(photo.id)) selectPhoto(photo, 'replace'); props.onOpenViewer(photo.id, orderedIds); }}>
-              <span className="catalog-card-image"><span className="raw-placeholder"><Image size={25} /><small>{photo.format}</small></span>{preview.thumbnailSrc || preview.src ? <GalleryThumbnail key={preview.thumbnailSrc ?? preview.src} src={preview.thumbnailSrc ?? preview.src} previewSrc={preview.src} eager={eagerCatalogIds.has(photo.id)} /> : null}{photo.liveMotionUrl && <span className="catalog-media-badge is-live" title="实况照片" aria-label="实况照片"><Sparkles size={12} /></span>}{mediaTypeForFormat(photo.format) === 'video' && <VideoDurationBadge assetId={photo.id} />}{selection.selectedIds.size > 1 && selection.selectedIds.has(photo.id) && <span className="selection-check"><Check size={12} /></span>}{photo.offline && <i className="offline-badge">离线</i>}</span>
+              <span className="catalog-card-image"><span className="raw-placeholder"><Image size={25} /><small>{photo.format}</small></span>{preview.thumbnailSrc || preview.src ? <GalleryThumbnail key={preview.thumbnailSrc ?? preview.src} src={preview.thumbnailSrc ?? preview.src} previewSrc={preview.src} eager={eagerCatalogIds.has(photo.id)} /> : null}{mediaTypeForFormat(photo.format) === 'video' && <VideoHoverPreview assetId={photo.id} />}{photo.liveMotionUrl && <span className="catalog-media-badge is-live" title="实况照片" aria-label="实况照片"><Sparkles size={12} /></span>}{mediaTypeForFormat(photo.format) === 'video' && <VideoDurationBadge assetId={photo.id} />}{selection.selectedIds.size > 1 && selection.selectedIds.has(photo.id) && <span className="selection-check"><Check size={12} /></span>}{photo.offline && <i className="offline-badge">离线</i>}</span>
               <span className="catalog-photo-badges"><PhotoFlag photo={photo} /></span>
               <span className="catalog-card-meta"><strong title={photo.fileName}>{photo.fileName}</strong>{photo.rating > 0 && <span className="catalog-card-rating" aria-label={`${photo.rating} 星`}>{Array.from({ length: photo.rating }, (_, index) => <Star key={index} size={10} fill="currentColor" />)}</span>}{photo.workflow && <small title={`${photo.workflow.name} · 按规则关联`}>{photo.workflow.members.length} 版本</small>}{photo.workflowConflict && <small title="多条流程规则同时匹配，已保留独立显示">规则冲突</small>}</span>
             </button>;
@@ -4184,14 +4311,30 @@ function PopulatedLibraryWorkspace(props: PopulatedLibraryWorkspaceProps): React
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (viewerActive === false) return;
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      const inViewer = view === 'viewer' && Boolean(target.closest('.library-main, .inline-photo-viewer, .quick-photo-viewer'));
+      if (inViewer && mediaTypeForFormat(selected.format) === 'video' && event.code === 'Space'
+        && !event.metaKey && !event.ctrlKey && !event.altKey
+        && target.closest('.filmstrip, .viewer-video-player')) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        if (!event.repeat) {
+          const root = target.closest('.library-main, .inline-photo-viewer, .quick-photo-viewer') ?? document;
+          const video = root.querySelector<HTMLVideoElement>('.viewer-video-player');
+          if (video?.paused) void video.play().catch(() => undefined);
+          else video?.pause();
+        }
+        return;
+      }
       const configured = loadShortcutMap();
       const previousPressed = shortcutMatches(event, configured.previousPhoto);
       const nextPressed = shortcutMatches(event, configured.nextPhoto);
       if (shortcutBlocked(event, previousPressed || nextPressed)) return;
-      const target = event.target;
-      if (!(target instanceof Element)) return;
-      const inViewer = view === 'viewer' && Boolean(target.closest('.inline-photo-viewer'));
-      if (target.closest('input, textarea, select, [contenteditable="true"]') || target.closest('video') && !inViewer || !target.closest(inViewer ? '.inline-photo-viewer' : '.filmstrip, .catalog-grid, .catalog-list-view')) return;
+      const inKeyboardScope = inViewer
+        ? Boolean(target.closest('.library-main, .inline-photo-viewer, .quick-photo-viewer'))
+        : Boolean(target.closest('.filmstrip, .catalog-grid, .catalog-list-view'));
+      if (target.closest('input, textarea, select, [contenteditable="true"]') || target.closest('video') && !inViewer || !inKeyboardScope) return;
       if (shortcutMatches(event, configured.selectAll)) {
         if (!target.closest('.filmstrip, .catalog-grid, .catalog-list-view')) return;
         event.preventDefault();
@@ -4232,9 +4375,9 @@ function PopulatedLibraryWorkspace(props: PopulatedLibraryWorkspaceProps): React
         const assetIds = selection.selectedIds.size > 0 ? [...selection.selectedIds] : [selected.id];
         void window.desktopApi.updateCatalogMetadata({ assetIds, rating: Number(event.key) });
       } else if (view === 'viewer' && (previousPressed || nextPressed)) {
-        const target = event.target;
-        if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement || (target instanceof Element && (target.closest('.filmstrip') || target.closest('[role="slider"]')))) return;
+        if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement || target.closest('[role="slider"]')) return;
         event.preventDefault();
+        event.stopImmediatePropagation();
         if (resultSequence?.length) {
           const index = resultSequence.findIndex((result) => result.id === initialResultId);
           const next = resultSequence[clamp(index + (previousPressed ? -1 : 1), 0, resultSequence.length - 1)];
@@ -4251,9 +4394,9 @@ function PopulatedLibraryWorkspace(props: PopulatedLibraryWorkspaceProps): React
         setSelection((current) => updateSelection(current, orderedIds, nextPhoto.id, event.shiftKey ? 'range' : 'replace'));
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [viewerActive, resultSequence, initialResultId, onSelectViewerResult, availablePhotos, isDemo, onRefreshCatalog, onSelectedAssetChange, orderedIds, selected.id, selection.selectedIds, setSelection, view]);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [viewerActive, resultSequence, initialResultId, onSelectViewerResult, availablePhotos, isDemo, onRefreshCatalog, onSelectedAssetChange, orderedIds, selected.id, selected.format, selection.selectedIds, setSelection, view]);
 
   useEffect(() => {
     if (isDemo) return;
@@ -4401,6 +4544,23 @@ function PopulatedLibraryWorkspace(props: PopulatedLibraryWorkspaceProps): React
     window.addEventListener('keydown', closeOnEscape);
     return () => { window.removeEventListener('pointerdown', close); window.removeEventListener('blur', close); window.removeEventListener('keydown', closeOnEscape); };
   }, [photoContextMenu]);
+
+  const syncSelectionXmp = async (direction: 'read' | 'write') => {
+    const assetIds = selection.selectedIds.size > 0 ? [...selection.selectedIds] : [selected.id];
+    try {
+      const report = await window.desktopApi.syncCatalogXmp({ direction, assetIds });
+      setOperationNotice(direction === 'read'
+        ? `读取 XMP 完成：更新 ${report.updated} 项，跳过 ${report.skipped} 项，失败 ${report.failed} 项。`
+        : `保存 XMP 完成：写入 ${report.updated} 个 RAW 旁车文件，跳过 ${report.skipped} 项，失败 ${report.failed} 项。`);
+    } catch { setOperationNotice('XMP 元数据操作失败，请检查文件权限或磁盘连接。'); }
+  };
+  const refreshSelectionCache = async () => {
+    const assetIds = selection.selectedIds.size > 0 ? [...selection.selectedIds] : [selected.id];
+    try {
+      const report = await window.desktopApi.refreshCatalogCache({ assetIds });
+      setOperationNotice(`已处理 ${report.processed} 项，失败 ${report.failed} 项。缩略图与文件尺寸等信息已重新读取。`);
+    } catch { setOperationNotice('更新缓存失败，请检查文件权限或磁盘连接。'); }
+  };
 
   const analyzeSelection = useCallback(async () => {
     const profile = visionProfiles[0];
@@ -4803,7 +4963,7 @@ function PopulatedLibraryWorkspace(props: PopulatedLibraryWorkspaceProps): React
         <PaneSplitter orientation="horizontal" value={viewerLayout.filmstripHeight} minimum={72} maximum={320} label="调整大图和胶片带高度" invert onChange={(value) => setViewerLayout('filmstripHeight', value)} />
         {props.resultSequence && props.onSelectViewerResult ? <ResultFilmstrip results={props.resultSequence} selectedId={props.initialResultId} onSelect={props.onSelectViewerResult} /> : <Filmstrip versionTarget={isDemo ? undefined : filmstripVersionTarget} rawCompanions={filmstripRawCompanions} activeGenerationResults={generationAssetId === selected.id ? currentGenerationResults : undefined} toolbarHost={viewerToolbarHost} items={availablePhotos} selected={selected} selection={selection} onSelect={selectPhoto} onSelectionChange={setSelection} onFocusPhoto={(photo) => { setSelectedId(photo.id); onSelectedAssetChange(photo.id); }} collectionName={collectionName} totalCount={totalCount} favoriteOnly={favoriteOnly} onFavoriteOnlyChange={onFavoriteOnlyChange} sortBy={sortBy} onSortByChange={onSortByChange} hasMore={hasMore} loading={loadingMore} onLoadMore={onLoadMore} onVisibleIdsChange={setFilmstripVisibleIds} onOpenContextMenu={(event, photo, options) => openPhotoContextMenu(event, photo, false, options)} />}
       </main>}
-      {photoContextMenu && <ContextMenuSurface className="folder-context-menu photo-context-menu" role="menu" aria-label={`照片菜单 ${selection.selectedIds.size} 张`} style={{ left: Math.min(photoContextMenu.x, Math.max(8, window.innerWidth - 244)), top: Math.min(photoContextMenu.y, Math.max(8, window.innerHeight - 530)) }} onPointerDown={(event) => event.stopPropagation()}>
+      {photoContextMenu && <ContextMenuSurface className={`folder-context-menu photo-context-menu${photoContextMenu.x > window.innerWidth / 2 ? ' is-left' : ''}`} role="menu" aria-label={`照片菜单 ${selection.selectedIds.size} 张`} style={{ left: Math.min(photoContextMenu.x, Math.max(8, window.innerWidth - 244)), top: Math.min(photoContextMenu.y, Math.max(8, window.innerHeight - 530)) }} onPointerDown={(event) => event.stopPropagation()}>
         {selection.selectedIds.size > 1 && <div className="folder-menu-title"><Image size={14} /><span>{selection.selectedIds.size} 张照片</span></div>}
         {!isDemo && view === 'library' && <button type="button" role="menuitem" onClick={() => { window.dispatchEvent(new Event(COPY_DISPLAYED_EVENT)); setPhotoContextMenu(null); }}><Copy size={14} /><span>复制当前显示文件</span>{!photoContextMenu.filmstrip && <MenuShortcut keys={copyShortcut} />}</button>}
         {!isDemo && view === 'library' && selection.selectedIds.size === 1 && <button type="button" role="menuitem" onClick={() => { window.dispatchEvent(new Event(COPY_IMAGE_EVENT)); setPhotoContextMenu(null); }}><Image size={14} /><span>复制图片内容</span></button>}
@@ -4814,6 +4974,7 @@ function PopulatedLibraryWorkspace(props: PopulatedLibraryWorkspaceProps): React
           const active = (selection.selectedIds.size ? [...selection.selectedIds] : [selected.id]).every((assetId) => availablePhotos.find((photo) => photo.id === assetId)?.labelColor === id);
           return <button className={active ? 'is-active' : ''} key={id} type="button" title={`${photoColorName(id)}标签${index < 4 ? ` (${index + 6})` : ''}`} aria-label={`${photoColorName(id)}标签`} aria-pressed={active} onClick={() => { void setLabelColor(id); setPhotoContextMenu(null); }}><i className={`photo-color-swatch is-${id}`} /></button>;
         })}<button type="button" aria-label="清除颜色标签" title="清除颜色标签" onClick={() => { void setLabelColor(null); setPhotoContextMenu(null); }}><X size={13} /></button></div></div>
+        {!isDemo && !photoContextMenu.resultId && <details className="metadata-context-submenu"><summary><Tags size={14} /><span>元数据与缓存</span><ChevronRight size={13} /></summary><div className="filmstrip-submenu"><button type="button" onClick={() => { void syncSelectionXmp('read'); setPhotoContextMenu(null); }}><FolderOpen size={14} /><span>从文件中读取元数据</span></button><button type="button" title="只写 Lightroom 支持的 RAW XMP 旁车，不修改图片文件" onClick={() => { void syncSelectionXmp('write'); setPhotoContextMenu(null); }}><Copy size={14} /><span>将元数据保存到文件</span></button><button type="button" onClick={() => { void refreshSelectionCache(); setPhotoContextMenu(null); }}><RefreshCw size={14} /><span>更新缩略图与元数据缓存</span></button></div></details>}
         <button type="button" role="menuitem" onClick={() => { void favoriteSelection(![...selection.selectedIds].every((id) => availablePhotos.find((photo) => photo.id === id)?.favorite)); setPhotoContextMenu(null); }}><Heart size={14} /><span>{[...selection.selectedIds].every((id) => availablePhotos.find((photo) => photo.id === id)?.favorite) ? '取消收藏' : '添加到收藏'}</span><MenuShortcut keys="B" /></button>
         <button type="button" role="menuitem" onClick={() => { setTagEditorOpen(true); setPhotoContextMenu(null); }}><Tags size={14} /><span>添加标签…</span></button>
         <span className="folder-menu-separator" />
@@ -5412,9 +5573,14 @@ function ShortcutSettingsPanel(): React.JSX.Element {
   </section>;
 }
 
-function SettingsPage({ onExportPresetsChange }: { onExportPresetsChange: (presets: ExportPreset[]) => void }): React.JSX.Element {
-  type SettingsSection = 'appearance' | 'models' | 'workflow' | 'transfer' | 'storage' | 'shortcuts' | 'advanced';
-  const [settingsSection, setSettingsSection] = useState<SettingsSection>('models');
+type SettingsSection = 'theme' | 'appearance' | 'models' | 'workflow' | 'transfer' | 'storage' | 'shortcuts' | 'advanced';
+
+function SettingsPage({ onExportPresetsChange, settingsSection, onSettingsSectionChange }: {
+  onExportPresetsChange: (presets: ExportPreset[]) => void;
+  settingsSection: SettingsSection;
+  onSettingsSectionChange: (section: SettingsSection) => void;
+}): React.JSX.Element {
+  const setSettingsSection = onSettingsSectionChange;
   const [lightroomSource, setLightroomSource] = useState<{ token: string; catalogName: string; sourceRoots: string[] } | null>(null);
   const [lightroomMappings, setLightroomMappings] = useState<LightroomMapping[]>([]);
   const [lightroomPolicy, setLightroomPolicy] = useState<'fill-empty' | 'overwrite'>('fill-empty');
@@ -5477,7 +5643,7 @@ function SettingsPage({ onExportPresetsChange }: { onExportPresetsChange: (prese
     void window.desktopApi.getDiagnosticSnapshot().then(setDiagnostics);
     void window.desktopApi.getAppSettings().then((settings) => {
       setGenerationStorageMode(settings.generationStorageMode);
-      setTheme(settings.theme);
+      setTheme(LEGACY_THEME_MAP[settings.theme] ?? settings.theme);
       setLocalePreference(settings.locale);
       setCacheMaxBytes(settings.cacheMaxBytes);
       setMergeRawPairs(settings.mergeRawPairs);
@@ -5487,7 +5653,7 @@ function SettingsPage({ onExportPresetsChange }: { onExportPresetsChange: (prese
   useEffect(() => window.desktopApi.onCatalogChanged(() => {
     void window.desktopApi.getAppSettings().then((settings) => {
       setGenerationStorageMode(settings.generationStorageMode);
-      setTheme(settings.theme);
+      setTheme(LEGACY_THEME_MAP[settings.theme] ?? settings.theme);
       setLocalePreference(settings.locale);
       setCacheMaxBytes(settings.cacheMaxBytes);
       setMergeRawPairs(settings.mergeRawPairs);
@@ -5737,6 +5903,7 @@ function SettingsPage({ onExportPresetsChange }: { onExportPresetsChange: (prese
   return (
     <div className="settings-page">
       <aside className="settings-nav">
+        <button className={settingsSection === 'theme' ? 'is-active' : ''} type="button" onClick={() => setSettingsSection('theme')} aria-current={settingsSection === 'theme' ? 'page' : undefined}><Palette size={14} />主题</button>
         <button className={settingsSection === 'appearance' ? 'is-active' : ''} type="button" onClick={() => setSettingsSection('appearance')} aria-current={settingsSection === 'appearance' ? 'page' : undefined}><SunMoon size={14} />外观</button>
         <button className={settingsSection === 'models' ? 'is-active' : ''} type="button" onClick={() => setSettingsSection('models')} aria-current={settingsSection === 'models' ? 'page' : undefined}><Bot size={14} />AI 模型</button>
         <button className={settingsSection === 'workflow' ? 'is-active' : ''} type="button" onClick={() => setSettingsSection('workflow')} aria-current={settingsSection === 'workflow' ? 'page' : undefined}><Layers3 size={14} />文件流程</button>
@@ -5747,8 +5914,11 @@ function SettingsPage({ onExportPresetsChange }: { onExportPresetsChange: (prese
       </aside>
       <main className="settings-content" ref={settingsContentRef}>
         {settingsSection === 'workflow' && <FileWorkflowEditor scope={{ folderId: null, albumId: null }} folders={[]} scopeName="全局默认流程" />}
+        {settingsSection === 'theme' && <>
+          <section className="theme-page-heading"><h1>主题</h1><button className="theme-system-option" type="button" aria-pressed={theme === 'system'} onClick={() => void saveTheme('system')}><SunMoon size={14} /><span>跟随系统外观</span>{theme === 'system' && <Check size={13} />}</button></section>
+          <div className="theme-category-list" role="radiogroup" aria-label="应用主题">{THEME_CATEGORIES.map((category) => <section className="theme-category" key={category}><header><h2>{category}</h2><span /></header><div className="theme-gallery">{THEME_PRESETS.filter((preset) => preset.category === category).map((preset) => <button className={`theme-card family-${preset.family} preset-${preset.id}${preset.mode === 'light' ? ' mode-light' : ''}${theme === preset.id ? ' is-selected' : ''}`} type="button" role="radio" aria-checked={theme === preset.id} key={preset.id} onClick={() => void saveTheme(preset.id)}><span className={`theme-preview photo-${preset.image}`} aria-hidden="true"><i /><img src={`./demo/${preset.image}.jpg`} alt="" /><i /></span><span className="theme-card-copy"><strong>{preset.name}</strong><small>{preset.detail}</small></span><span className="theme-card-check"><Check size={13} /></span></button>)}</div></section>)}</div>
+        </>}
         {settingsSection === 'appearance' && <>
-          <section className="settings-section storage-section"><div className="settings-heading"><h2>界面主题</h2></div><div className="storage-options appearance-options" aria-label="界面主题">{([['system', '跟随系统'], ['dark', '深色'], ['light', '浅色']] as const).map(([value, label]) => <label className={theme === value ? 'is-selected' : ''} key={value}><input type="radio" name="theme" checked={theme === value} onChange={() => void saveTheme(value)} /><span><strong>{label}</strong></span></label>)}</div></section>
           <section className="settings-section storage-section"><div className="settings-heading"><h2>界面语言</h2></div><div className="storage-options appearance-options" aria-label="界面语言">{([['zh-CN', '简体中文'], ['en-US', 'English']] as const).map(([value, label]) => <label className={locale === value ? 'is-selected' : ''} key={value}><input type="radio" name="locale" checked={locale === value} onChange={() => void saveLocale(value)} /><span><strong>{label}</strong></span></label>)}</div></section>
           <section className="settings-section storage-section"><div className="settings-heading"><h2>图库</h2></div><div className="storage-options appearance-options"><label className={centerFileNames ? 'is-selected' : ''}><input type="checkbox" checked={centerFileNames} onChange={(event) => saveFileNameAlignment(event.target.checked)} /><span><strong>文件名居中</strong></span></label><label className={mergeRawPairs ? 'is-selected' : ''}><input type="checkbox" checked={mergeRawPairs} onChange={(event) => void saveMergeRawPairs(event.target.checked)} /><span><strong>将 RAW 与预览图视为一张照片</strong><small>同一文件夹内同名的 JPG、HEIC 或 TIFF 与 RAW 合并显示；关闭后分别显示。</small></span></label></div></section>
           <section className="settings-section storage-section"><div className="settings-heading"><h2>看图</h2></div><div className="storage-options appearance-options"><label className={compareGeneratedParent ? 'is-selected' : ''}><input type="checkbox" aria-label="生成图对比" checked={compareGeneratedParent} onChange={(event) => saveGeneratedImageCompare(event.target.checked)} /><span><strong>生成图对比</strong><small>开启后，按住空格对比当前 AI 图所基于的生成图；关闭时对比原图。来源版本缺失时回退到原图。</small></span></label></div></section>
@@ -5956,7 +6126,6 @@ function TaskCenterPage({ onCatalogChanged, onOpenViewer: openViewer, photos: pr
   const taskItems = [...groups.map((group) => group.first), ...Object.values(membersByGroup).flatMap((page) => page.items)];
   const photos = useTaskPhotos(taskItems, providedPhotos);
   const [nextTaskCursor, setNextTaskCursor] = useState<TaskGroupPage['nextCursor']>(null);
-  const [taskTotalCount, setTaskTotalCount] = useState(0);
   const [loadingMoreTasks, setLoadingMoreTasks] = useState(false);
   const [groupCounts, setGroupCounts] = useState({ all: 0, running: 0, failed: 0, history: 0 });
   const operationHistorySignature = useRef('');
@@ -5981,7 +6150,6 @@ function TaskCenterPage({ onCatalogChanged, onOpenViewer: openViewer, photos: pr
     setGroups(page.items);
     setNextTaskCursor(page.nextCursor);
     setGroupCounts({ all: page.totalCount, running: page.runningCount, failed: page.failedCount, history: page.historyCount });
-    setTaskTotalCount(page.totalCount);
   };
   const refresh = async () => {
     const page = await fetchPage();
@@ -6048,6 +6216,29 @@ function TaskCenterPage({ onCatalogChanged, onOpenViewer: openViewer, photos: pr
       window.dispatchEvent(new CustomEvent(TASKS_CHANGED_EVENT));
       await refresh();
     } catch { setMessage('重试失败，请刷新任务后重试。'); }
+  };
+  const clearFinishedVisibleTasks = async () => {
+    try {
+      const result = await window.desktopApi.clearTaskHistory({ category: taskCategory, view: taskView });
+      const count = result.deletedTasks + result.deletedFileOperations + result.deletedBackgroundTasks;
+      if (!count) return;
+      setMessage(`已清空 ${count} 条已结束记录。`);
+      setGroupCursor(null);
+      setPreviousGroupCursors([]);
+      setMembersByGroup({});
+      setMemberCursors({});
+      const [page, operations, background] = await Promise.all([
+        window.desktopApi.listTaskGroupPage({ category: taskCategory, view: taskView, limit: 30, cursor: null }),
+        window.desktopApi.listFileOperationHistory(),
+        window.desktopApi.listBackgroundFileTasks()
+      ]);
+      applyTaskPage(page);
+      setFileOperations(operations);
+      setBackgroundFileTasks(background);
+      operationHistorySignature.current = operations.map((item) => `${item.id}:${item.status}:${item.succeeded}:${item.total}`).join('|');
+      backgroundTaskSignature.current = background.map((item) => `${item.id}:${item.status}:${item.processed}:${item.total}:${item.updatedAt}`).join('|');
+      window.dispatchEvent(new CustomEvent(TASKS_CHANGED_EVENT));
+    } catch { setMessage('清空失败，请刷新任务后重试。'); }
   };
   const changeGroupPage = async (cursor: TaskGroupPage['nextCursor'], previous: Array<TaskGroupPage['nextCursor']>) => {
     if (loadingMoreTasks) return;
@@ -6190,29 +6381,29 @@ function TaskCenterPage({ onCatalogChanged, onOpenViewer: openViewer, photos: pr
   const categoryBackground = taskCategory === 'generation' ? [] : backgroundFileTasks;
   const running = groupCounts.running
     + categoryOperations.filter((operation) => ['planned', 'executing', 'compensating', 'undoing'].includes(operation.status)).length
-    + categoryBackground.filter((task) => task.status === 'running').length;
+    + categoryBackground.filter((task) => task.status === 'running' || task.status === 'paused').length;
   const failed = groupCounts.failed + categoryOperations.filter((operation) => ['failed', 'partial', 'compensation_failed'].includes(operation.status)).length + categoryBackground.filter((task) => task.status === 'failed').length;
   const onOpenViewer: OpenTaskViewer = (assetId, assetIds, options) => openViewer(assetId, assetIds, options ?? { target: 'latest-ai' });
   const filteredOperations = categoryOperations.filter((operation) => taskView === 'all' || (taskView === 'running' ? ['planned', 'executing', 'compensating', 'undoing'].includes(operation.status)
     : taskView === 'failed' ? ['failed', 'partial', 'compensation_failed'].includes(operation.status)
       : ['completed', 'undone', 'partial', 'failed', 'compensation_failed'].includes(operation.status)));
-  const filteredBackground = categoryBackground.filter((task) => taskView === 'all' || (taskView === 'running' ? task.status === 'running' : taskView === 'failed' ? task.status === 'failed' : task.status !== 'running'));
+  const filteredBackground = categoryBackground.filter((task) => taskView === 'all' || (taskView === 'running' ? task.status === 'running' || task.status === 'paused' : taskView === 'failed' ? task.status === 'failed' : task.status === 'completed' || task.status === 'failed'));
   const timeline = [
     ...groups.map((batch) => ({ kind: 'task' as const, batch, createdAt: batch.createdAt, priority: batch.priority })),
     ...filteredOperations.map((operation) => ({ kind: 'file' as const, operation, createdAt: operation.createdAt, priority: operation.status === 'planned' ? 1 : ['executing', 'compensating', 'undoing'].includes(operation.status) ? 0 : 3 })),
-    ...filteredBackground.map((task) => ({ kind: 'background' as const, task, createdAt: task.startedAt, priority: task.status === 'running' ? 0 : 3 }))
+    ...filteredBackground.map((task) => ({ kind: 'background' as const, task, createdAt: task.startedAt, priority: task.status === 'running' ? 0 : task.status === 'paused' ? 1 : 3 }))
   ].sort((a, b) => a.priority - b.priority || b.createdAt - a.createdAt);
   const visibleTotal = groupCounts.all + categoryOperations.length + categoryBackground.length;
   const ended = groupCounts.history
     + categoryOperations.filter((operation) => ['completed', 'undone', 'partial', 'failed', 'compensation_failed'].includes(operation.status)).length
-    + categoryBackground.filter((task) => task.status !== 'running').length;
+    + categoryBackground.filter((task) => task.status === 'completed' || task.status === 'failed').length;
 
   return (
     <TaskActions tasks={taskItems} onOpenViewer={onOpenViewer} onEditTask={openPromptEditor}>
     <div className="task-center-page">
       <nav className="task-view-switch" aria-label="筛选任务">{([
         ['all', '全部', visibleTotal], ['running', '运行中', running], ['failed', '失败', failed], ['history', '已结束', ended]
-      ] as const).map(([value, label, count]) => <button type="button" key={value} aria-label={label} aria-pressed={taskView === value} onClick={() => setTaskView(value)}>{label}<span className="task-tab-count">{count}</span></button>)}<div className="task-toolbar-actions"><div className="task-category-switch" role="group" aria-label="任务分类">{([['all', '全部'], ['generation', '生成'], ['file', '文件']] as const).map(([value, label]) => <button key={value} type="button" aria-label={`${label}分类`} aria-pressed={taskCategory === value} onClick={() => setTaskCategory(value)}>{label}</button>)}</div>{(taskView === 'all' || taskView === 'failed') && <button className="quiet-button" type="button" disabled={taskCategory === 'file' || groupCounts.failed === 0} onClick={() => void retryFailedVisibleTasks()}><RotateCcw size={13} />重试</button>}<TaskClearButton disabled={taskTotalCount === 0} /></div></nav>
+      ] as const).map(([value, label, count]) => <button type="button" key={value} aria-label={label} aria-pressed={taskView === value} onClick={() => setTaskView(value)}>{label}<span className="task-tab-count">{count}</span></button>)}<div className="task-toolbar-actions"><div className="task-category-switch" role="group" aria-label="任务分类">{([['all', '全部'], ['generation', '生成'], ['file', '文件']] as const).map(([value, label]) => <button key={value} type="button" aria-label={`${label}分类`} aria-pressed={taskCategory === value} onClick={() => setTaskCategory(value)}>{label}</button>)}</div>{(taskView === 'all' || taskView === 'failed') && <button className="quiet-button" type="button" disabled={taskCategory === 'file' || groupCounts.failed === 0} onClick={() => void retryFailedVisibleTasks()}><RotateCcw size={13} />重试</button>}<TaskClearButton disabled={taskView === 'running' || (taskView === 'failed' ? failed === 0 : taskView === 'history' ? ended === 0 : visibleTotal === 0)} onClear={() => void clearFinishedVisibleTasks()} /></div></nav>
       {message && <span className="task-feedback" role="status">{message}</span>}
       {editingTaskId && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !editBusy) setEditingTaskId(null); }}><form className="rename-dialog task-prompt-editor" role="dialog" aria-modal="true" aria-labelledby="task-prompt-title" onSubmit={(event) => { event.preventDefault(); void savePrompt(); }}><header><div><span className="dialog-icon"><FilePenLine size={16} /></span><div><h2 id="task-prompt-title">编辑等待任务</h2><p>修改只作用于尚未开始的任务；同批生成数量会安全增减队尾任务。</p></div></div><IconButton label="关闭提示词编辑器" disabled={editBusy} onClick={() => setEditingTaskId(null)}><X size={15} /></IconButton></header><div className="form-grid two-columns"><label className="rename-field"><span>生成模型</span><select aria-label="任务生成模型" value={providerDraft} onChange={(event) => setProviderDraft(event.target.value)}>{generationProfiles.map((profile) => <option key={profile.id} value={profile.id}>{profile.name}</option>)}</select></label><label className="rename-field"><span>生成数量</span><input aria-label="任务生成数量" type="number" min="1" max="20" value={countDraft} onChange={(event) => setCountDraft(Number(event.target.value))} /></label></div><label className="rename-field"><span>提示词模板</span><select aria-label="任务提示词模板" value={templateDraft} disabled={!taskItems.find((item) => item.id === editingTaskId)?.payload.analysisRevisionId} onChange={(event) => void previewTaskTemplate(event.target.value)}><option value="">保留当前通用方案</option>{templates.map((template) => <option key={template.id} value={template.id}>{template.name} · V{template.version}</option>)}</select></label><label className="rename-field"><span>最终生成提示词</span><textarea autoFocus value={promptDraft} maxLength={50_000} onChange={(event) => setPromptDraft(event.target.value)} /></label><footer><span>{promptDraft.length.toLocaleString()} / 50,000</span><div><button className="quiet-button" type="button" disabled={editBusy} onClick={() => setEditingTaskId(null)}>取消</button><button className="primary-action compact" type="submit" disabled={!providerDraft || !promptDraft.trim() || countDraft < 1 || countDraft > 20 || editBusy}>{editBusy ? '保存中…' : '保存修改'}</button></div></footer></form></div>}
       <div className="task-center-scroll">
@@ -6224,10 +6415,10 @@ function TaskCenterPage({ onCatalogChanged, onOpenViewer: openViewer, photos: pr
             const task = entry.task;
             return <div className="operation-history-row" key={`background:${task.id}`}>
               <span><strong>{task.label}</strong><small>{task.error ?? (task.total === null ? `已处理 ${task.processed.toLocaleString()} 项` : `${task.processed.toLocaleString()} / ${task.total.toLocaleString()} 项`)}</small></span>
-              <span className={`operation-state state-${task.status}`}>{task.status === 'running' ? '处理中' : task.status === 'completed' ? '已完成' : '失败'}</span>
+              <span className={`operation-state state-${task.status}`}>{task.status === 'running' ? '处理中' : task.status === 'paused' ? '已暂停' : task.status === 'completed' ? '已完成' : '失败'}</span>
               <span>{task.total === null ? task.processed.toLocaleString() : `${task.processed}/${task.total}`}</span>
               <time>{new Date(task.startedAt).toLocaleString([], { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })}</time>
-              <span />
+              <span className="operation-actions">{task.label === '图片尺寸索引' && (task.status === 'running' || task.status === 'paused') && <IconButton label={task.status === 'paused' ? '继续图片尺寸索引' : '暂停图片尺寸索引'} onClick={() => void window.desktopApi.setCatalogDimensionIndexPaused(task.status !== 'paused').catch(() => setMessage('无法更改图片尺寸索引状态。'))}>{task.status === 'paused' ? <Play size={13} /> : <Pause size={13} />}</IconButton>}</span>
             </div>;
           }
           if (entry.kind === 'file') {
@@ -6741,6 +6932,7 @@ export function App(): React.JSX.Element {
   const setAgentDockOpen = (open: boolean) => saveDockLayout({ ...dockLayout, agentOpen: open, collapsed: false });
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('library');
   const [openTabs, setOpenTabs] = useState<WorkspaceTab[]>(['library']);
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>('models');
   const [sessionReady, setSessionReady] = useState(false);
   const [catalogPhotos, setCatalogPhotos] = useState<Photo[]>([]);
   const [catalogPhotoFolderIds, setCatalogPhotoFolderIds] = useState<string[]>([]);
@@ -7240,10 +7432,10 @@ export function App(): React.JSX.Element {
   };
 
   const synchronizeFolder = async (folderId: string) => {
-    const report = await window.desktopApi.synchronizeCatalogFolder(folderId);
-    await refreshCatalog();
-    return report;
+    return window.desktopApi.synchronizeCatalogFolder(folderId);
   };
+
+  const syncFolderXmp = (input: { direction: 'read' | 'write'; folderIds: string[] }) => window.desktopApi.syncCatalogXmp(input);
 
   const revealFolder = (folderId: string) => window.desktopApi.revealCatalogFolder(folderId);
 
@@ -7277,6 +7469,7 @@ export function App(): React.JSX.Element {
     if (tab === 'library') return;
     setOpenTabs((current) => current.filter((item) => item !== tab));
     setActiveTab((current) => current === tab ? 'library' : current);
+    if (tab === 'settings') setSettingsSection('models');
   }, []);
 
   useEffect(() => {
@@ -7724,14 +7917,14 @@ export function App(): React.JSX.Element {
       <AppHeader active={activeTab} openTabs={openTabs} onChange={setActiveTab} onClose={closeWorkspaceTab} onOpen={openWorkspaceTab} onImport={() => void importFolders()} search={searchDraft} onSearchChange={setSearchDraft} />
       {!sessionReady ? <main className="workspace-loading" role="status"><LoaderCircle size={14} className="loading-spinner" /><span>正在恢复工作区</span></main>
         : <div className="global-workspace-shell" style={{ gridTemplateColumns: `${panelVisibility.left ? globalLayout.leftWidth : 0}px ${panelVisibility.left ? 5 : 0}px minmax(0, 1fr) ${panelVisibility.right ? 5 : 0}px ${panelVisibility.right ? globalLayout.rightWidth : 0}px` }}>
-              <div className="workspace-side-panel" hidden={!panelVisibility.left}><Sidebar folders={catalogFolders} albums={catalogAlbums} smartCollections={catalogSmartCollections} totalCount={catalogTotal} selectedFolderId={selectedFolderId} selectedFolderIds={selectedFolderIds} selectedAlbumId={selectedAlbumId} selectedSmartCollection={selectedSmartCollection} allPhotosSelected={!selectedFolderId && !selectedAlbumId && !selectedSmartCollection && !selectedTagId && !favoriteOnly && !searchDraft.trim() && photoFilters.mediaType === 'all' && !photoFilters.minimumRating && photoFilters.flags.length === 0 && photoFilters.colors.length === 0} tags={catalogTags} selectedTagId={selectedTagId} navigationLoading={navigationLoading} onSelectFolder={workspaceProps.onSelectFolder} onSelectFolders={workspaceProps.onSelectFolders} onSelectAlbum={workspaceProps.onSelectAlbum} onSelectSmartCollection={workspaceProps.onSelectSmartCollection} onSelectAllPhotos={() => { workspaceProps.onSelectFolder(null); setSelectedTagId(null); setFavoriteOnly(false); setSearchDraft(''); setSearchQuery(''); setPhotoFilters((current) => ({ ...current, mediaType: 'all', minimumRating: null, flags: [], colors: [] })); }} onRefreshAlbums={refreshCatalog} onImportFolders={importFolders} onRelinkFolder={relinkFolder} onSynchronizeFolder={synchronizeFolder} onRevealFolder={revealFolder} onUnregisterFolder={unregisterFromNavigation} onTrashFolders={trashFoldersFromNavigation} onMoveFolder={moveFolder} onDropAssets={dropAssetsFromNavigation} onImportExternalMedia={async (paths, folderId) => importExternalMedia(paths, folderId)} onSelectTag={setSelectedTagId} isDemo={isDemo} /></div>
+              <div className="workspace-side-panel" hidden={!panelVisibility.left}><Sidebar folders={catalogFolders} albums={catalogAlbums} smartCollections={catalogSmartCollections} totalCount={catalogTotal} selectedFolderId={selectedFolderId} selectedFolderIds={selectedFolderIds} selectedAlbumId={selectedAlbumId} selectedSmartCollection={selectedSmartCollection} allPhotosSelected={!selectedFolderId && !selectedAlbumId && !selectedSmartCollection && !selectedTagId && !favoriteOnly && !searchDraft.trim() && photoFilters.mediaType === 'all' && !photoFilters.minimumRating && photoFilters.flags.length === 0 && photoFilters.colors.length === 0} tags={catalogTags} selectedTagId={selectedTagId} navigationLoading={navigationLoading} onSelectFolder={workspaceProps.onSelectFolder} onSelectFolders={workspaceProps.onSelectFolders} onSelectAlbum={workspaceProps.onSelectAlbum} onSelectSmartCollection={workspaceProps.onSelectSmartCollection} onSelectAllPhotos={() => { workspaceProps.onSelectFolder(null); setSelectedTagId(null); setFavoriteOnly(false); setSearchDraft(''); setSearchQuery(''); setPhotoFilters((current) => ({ ...current, mediaType: 'all', minimumRating: null, flags: [], colors: [] })); }} onRefreshAlbums={refreshCatalog} onImportFolders={importFolders} onRelinkFolder={relinkFolder} onSynchronizeFolder={synchronizeFolder} onSyncXmp={syncFolderXmp} onRevealFolder={revealFolder} onUnregisterFolder={unregisterFromNavigation} onTrashFolders={trashFoldersFromNavigation} onMoveFolder={moveFolder} onDropAssets={dropAssetsFromNavigation} onImportExternalMedia={async (paths, folderId) => importExternalMedia(paths, folderId)} onSelectTag={setSelectedTagId} isDemo={isDemo} /></div>
               <div className="workspace-side-splitter" hidden={!panelVisibility.left}><PaneSplitter orientation="vertical" value={globalLayout.leftWidth} minimum={160} maximum={420} label="调整左侧目录栏宽度" onChange={(value) => setGlobalLayout('leftWidth', value)} /></div>
               <div className="workspace-page-stack">
               <div className="workspace-source-page" inert={Boolean(viewerPhoto)} aria-hidden={viewerPhoto ? true : undefined} style={viewerPhoto ? { visibility: 'hidden' } : undefined}>
               <div className={`workspace-library-layer${activeTab === 'library' ? '' : ' is-inactive'}`} inert={activeTab !== 'library'} aria-hidden={activeTab !== 'library'}>{!catalogReady ? <main className="workspace-loading" role="status"><LoaderCircle size={14} className="loading-spinner" /><span>正在读取图库</span></main> : catalogLoadError ? <main className="workspace-loading" role="alert"><span>图库读取失败：{catalogLoadError}</span><button type="button" className="primary-action compact" onClick={() => void refreshCatalog()}>重试</button></main> : <LibraryWorkspace {...workspaceProps} />}</div>
               {activeTab === 'library' ? null
                 : activeTab === 'batch' || activeTab === 'workflow' ? <AiWorkflowPage photos={availablePhotos} focusId={sharedSelection.focusId} workflowAssetIds={workflowAssetIds} workflowAssetMeta={workflowAssetMeta} tasks={globalTasks} globalRules={workflowRules} onGlobalRulesChange={setWorkflowRules} selectedPromptTemplates={selectedPromptTemplates} onSelectedPromptTemplatesChange={setSelectedPromptTemplates} templateId={workflowTemplateId} outputFolderId={selectedFolderIds.length <= 1 ? selectedFolderId : null} outputFolderName={catalogFolders.find((folder) => folder.id === selectedFolderId)?.name ?? '当前文件夹'} enablePromptItems={activeTab === 'batch'} referenceAssetIds={workflowReferenceAssetIds} onReferenceAssetIdsChange={setWorkflowReferenceAssetIds} promptItems={workflowPromptItems} onPromptItemsChange={setWorkflowPromptItems} currentWorkflowItemId={currentWorkflowItemId} onCurrentWorkflowItemChange={setCurrentWorkflowItemId} onRemoveAsset={removeWorkflowAsset} onMoveAsset={moveWorkflowAsset} onClearAssets={() => { setWorkflowAssetIds([]); setWorkflowAssetMeta({}); }} onOpenTasks={() => openWorkspaceTab('tasks')} onOpenViewer={(assetId, assetIds, options) => void openViewer(assetId, assetIds, options)} onFocusAsset={(id) => setSharedSelection((current) => ({ ...current, focusId: id }))} />
-                : activeTab === 'settings' ? <SettingsPage onExportPresetsChange={setExportPresets} />
+                : activeTab === 'settings' ? <SettingsPage onExportPresetsChange={setExportPresets} settingsSection={settingsSection} onSettingsSectionChange={setSettingsSection} />
                   : activeTab === 'tasks' ? <TaskCenterPage onCatalogChanged={refreshCatalog} onOpenViewer={(assetId, assetIds, options) => void openViewer(assetId, assetIds, options)} photos={availablePhotos} />
                     : <TemplatePage />}
               </div>

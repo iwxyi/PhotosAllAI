@@ -152,7 +152,18 @@ export type LibraryRestoreResult = z.infer<typeof libraryRestoreResultSchema>;
 export const appSettingsSchema = z.object({
   generationStorageMode: z.enum(['managed', 'portable']).default('managed'),
   mergeRawPairs: z.boolean().default(true),
-  theme: z.enum(['system', 'dark', 'light']).default('system'),
+  theme: z.enum([
+    'system', 'dark', 'light',
+    'darkroom-charcoal', 'darkroom-graphite', 'darkroom-gold', 'darkroom-cyan',
+    'whitebox-paper', 'whitebox-cool', 'whitebox-warm', 'whitebox-open',
+    'film-fuji', 'film-kodak', 'film-silver', 'film-faded',
+    'east-paper', 'east-ink', 'east-vermilion', 'east-bamboo',
+    'muted-morandi', 'muted-salt', 'muted-latte', 'muted-rose',
+    'neon-cyber', 'neon-rain', 'neon-lamp', 'neon-dawn',
+    'editorial-news', 'editorial-hk', 'editorial-polaroid', 'editorial-typewriter',
+    'future-metal', 'future-glass', 'future-black', 'future-blue',
+    'studio-dark', 'studio-light', 'ocean-dark', 'carbon-dark', 'porcelain-light', 'rose-light', 'forest-dark'
+  ]).default('system'),
   locale: z.enum(['zh-CN', 'en-US']).default('zh-CN'),
   cacheMaxBytes: z.number().int().min(1024 ** 3).max(50 * 1024 ** 3).default(5 * 1024 ** 3)
 });
@@ -586,7 +597,7 @@ export const fileOperationHistoryItemSchema = z.object({
 export type FileOperationHistoryItem = z.infer<typeof fileOperationHistoryItemSchema>;
 
 export const backgroundFileTaskSchema = z.object({
-  id: z.string().uuid(), label: z.string(), status: z.enum(['running', 'completed', 'failed']),
+  id: z.string().uuid(), label: z.string(), status: z.enum(['running', 'paused', 'completed', 'failed']),
   processed: z.number().int().nonnegative(), total: z.number().int().nonnegative().nullable(),
   startedAt: z.number().nonnegative(), updatedAt: z.number().nonnegative(), error: z.string().nullable()
 });
@@ -620,6 +631,27 @@ export const updateCatalogMetadataInputSchema = z.object({
 });
 
 export type UpdateCatalogMetadataInput = z.infer<typeof updateCatalogMetadataInputSchema>;
+
+export const syncCatalogXmpInputSchema = z.object({
+  direction: z.enum(['read', 'write']),
+  assetIds: z.array(z.string().min(1)).max(10_000).optional(),
+  folderIds: z.array(z.string().min(1)).min(1).max(100).optional()
+}).refine((input) => Number(Boolean(input.assetIds?.length)) + Number(Boolean(input.folderIds?.length)) === 1, {
+  message: 'Provide either assetIds or folderIds'
+});
+export type SyncCatalogXmpInput = z.infer<typeof syncCatalogXmpInputSchema>;
+export const syncCatalogXmpReportSchema = z.object({
+  processed: z.number().int().nonnegative(), updated: z.number().int().nonnegative(),
+  skipped: z.number().int().nonnegative(), failed: z.number().int().nonnegative()
+});
+export type SyncCatalogXmpReport = z.infer<typeof syncCatalogXmpReportSchema>;
+export const refreshCatalogCacheInputSchema = z.object({
+  assetIds: z.array(z.string().min(1)).max(10_000).optional(),
+  folderIds: z.array(z.string().min(1)).min(1).max(100).optional()
+}).refine((input) => Number(Boolean(input.assetIds?.length)) + Number(Boolean(input.folderIds?.length)) === 1, {
+  message: 'Provide either assetIds or folderIds'
+});
+export type RefreshCatalogCacheInput = z.infer<typeof refreshCatalogCacheInputSchema>;
 
 export const lightroomMappingSchema = z.object({
   sourceRoot: z.string().min(1),
@@ -787,6 +819,8 @@ export const taskGroupPageInputSchema = z.object({
   cursor: z.object({ priority: z.number().int().min(0).max(3), createdAt: z.number().nonnegative(), id: z.string().min(1) }).nullable().default(null)
 });
 export type TaskGroupPageInput = z.input<typeof taskGroupPageInputSchema>;
+export const clearTaskHistoryInputSchema = taskGroupPageInputSchema.pick({ category: true, view: true });
+export type ClearTaskHistoryInput = z.input<typeof clearTaskHistoryInputSchema>;
 export const taskGroupSummarySchema = z.object({
   id: z.string(), batchId: z.string(), kind: taskKindSchema, first: persistedTaskSchema,
   memberCount: z.number().int().nonnegative(), assetCount: z.number().int().nonnegative(),
@@ -1287,6 +1321,8 @@ export interface DesktopApi {
   deleteCatalogAlbum(albumId: string): Promise<void>;
   updateCatalogAlbumAssets(input: UpdateCatalogAlbumAssetsInput): Promise<CatalogAlbum>;
   updateCatalogMetadata(input: UpdateCatalogMetadataInput): Promise<CatalogAsset[]>;
+  syncCatalogXmp(input: SyncCatalogXmpInput): Promise<SyncCatalogXmpReport>;
+  refreshCatalogCache(input: RefreshCatalogCacheInput): Promise<{ processed: number; failed: number }>;
   chooseLightroomCatalog(): Promise<{ token: string; catalogName: string; sourceRoots: string[] } | null>;
   chooseLightroomTarget(): Promise<string | null>;
   previewLightroomImport(input: { token: string } & LightroomImportOptions): Promise<LightroomImportPreview>;
@@ -1306,6 +1342,7 @@ export interface DesktopApi {
   trashCatalogAssets(input: CatalogAssetRemovalInput): Promise<CatalogAssetRemovalReport>;
   listFileOperationHistory(): Promise<FileOperationHistoryItem[]>;
   listBackgroundFileTasks(): Promise<BackgroundFileTask[]>;
+  setCatalogDimensionIndexPaused(paused: boolean): Promise<void>;
   reportUserActivity(): void;
   undoFileOperation(input: UndoFileOperationInput): Promise<UndoFileOperationReport>;
   importFolders(): Promise<CatalogSnapshot | null>;
@@ -1342,6 +1379,7 @@ export interface DesktopApi {
   enqueueTask(input: EnqueueTaskInput): Promise<PersistedTask>;
   cancelTask(taskId: string): Promise<PersistedTask>;
   deleteTasks(input: DeleteTasksInput): Promise<{ deletedIds: string[] }>;
+  clearTaskHistory(input: ClearTaskHistoryInput): Promise<{ deletedTasks: number; deletedFileOperations: number; deletedBackgroundTasks: number }>;
   actOnTaskBatch(input: TaskBatchActionInput): Promise<number>;
   pauseTask(taskId: string): Promise<PersistedTask>;
   resumeTask(taskId: string): Promise<PersistedTask>;

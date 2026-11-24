@@ -87,6 +87,10 @@ const api: DesktopApi = {
     ipcRenderer.invoke('catalog.album.assets.update.v1', input) as ReturnType<DesktopApi['updateCatalogAlbumAssets']>,
   updateCatalogMetadata: (input) =>
     ipcRenderer.invoke('catalog.metadata.update.v1', input) as ReturnType<DesktopApi['updateCatalogMetadata']>,
+  syncCatalogXmp: (input) =>
+    ipcRenderer.invoke('catalog.metadata.xmp.sync.v1', input) as ReturnType<DesktopApi['syncCatalogXmp']>,
+  refreshCatalogCache: (input) =>
+    ipcRenderer.invoke('catalog.cache.refresh.v1', input) as ReturnType<DesktopApi['refreshCatalogCache']>,
   chooseLightroomCatalog: () => ipcRenderer.invoke('lightroom.catalog.choose.v1') as ReturnType<DesktopApi['chooseLightroomCatalog']>,
   chooseLightroomTarget: () => ipcRenderer.invoke('lightroom.target.choose.v1') as ReturnType<DesktopApi['chooseLightroomTarget']>,
   previewLightroomImport: (input) => ipcRenderer.invoke('lightroom.import.preview.v1', input) as ReturnType<DesktopApi['previewLightroomImport']>,
@@ -120,6 +124,8 @@ const api: DesktopApi = {
     ipcRenderer.invoke('files.operations.list.v1') as ReturnType<DesktopApi['listFileOperationHistory']>,
   listBackgroundFileTasks: () =>
     ipcRenderer.invoke('files.background.list.v1') as ReturnType<DesktopApi['listBackgroundFileTasks']>,
+  setCatalogDimensionIndexPaused: (paused) =>
+    ipcRenderer.invoke('catalog.dimension-index.pause.v1', paused) as ReturnType<DesktopApi['setCatalogDimensionIndexPaused']>,
   reportUserActivity: () => { ipcRenderer.send('app.user-activity.v1'); },
   undoFileOperation: (input) =>
     ipcRenderer.invoke('files.operations.undo.v1', input) as ReturnType<DesktopApi['undoFileOperation']>,
@@ -164,6 +170,7 @@ const api: DesktopApi = {
   cancelTask: (taskId) =>
     ipcRenderer.invoke('tasks.cancel.v1', taskId) as ReturnType<DesktopApi['cancelTask']>,
   deleteTasks: (input) => ipcRenderer.invoke('tasks.delete.v1', input) as ReturnType<DesktopApi['deleteTasks']>,
+  clearTaskHistory: (input) => ipcRenderer.invoke('tasks.history.clear.v1', input) as ReturnType<DesktopApi['clearTaskHistory']>,
   actOnTaskBatch: (input) => ipcRenderer.invoke('tasks.batch.action.v1', input) as ReturnType<DesktopApi['actOnTaskBatch']>,
   pauseTask: (taskId) =>
     ipcRenderer.invoke('tasks.pause.v1', taskId) as ReturnType<DesktopApi['pauseTask']>,

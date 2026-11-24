@@ -170,18 +170,20 @@ export class ImageFileService {
     }
   }
 
-  async details(id: string): Promise<FileDetails> {
+  async details(id: string, force = false): Promise<FileDetails> {
     const file = this.resolve(id);
     if (!file) throw new Error('图片已从图库移除');
     const metadata = await stat(file);
     if (!metadata.isFile()) throw new Error('图片文件不可用');
     const cached = this.#detailsCache.get(file);
-    if (cached?.sizeBytes === metadata.size && cached.modifiedAt === metadata.mtimeMs) return { ...cached.details };
+    if (!force && cached?.sizeBytes === metadata.size && cached.modifiedAt === metadata.mtimeMs) return { ...cached.details };
     const result: FileDetails = { path: file, sizeBytes: metadata.size, modifiedAt: metadata.mtimeMs };
     if (identifyMediaFormat(file)?.kind === 'video') {
       try {
         this.#exiftool ??= new ExifTool({ maxProcs: 2 });
-        const tags = await this.#exiftool.read(file, { readArgs: ['-fast2'] });
+        // MP4/MOV dimensions can live after the media payload; -fast2 only scans
+        // the file head and may hide otherwise valid videos from indexed browsing.
+        const tags = await this.#exiftool.read(file);
         const width = Number(tags.ImageWidth ?? tags.ExifImageWidth);
         const height = Number(tags.ImageHeight ?? tags.ExifImageHeight);
         const rotation = Number(tags.Rotation ?? 0);

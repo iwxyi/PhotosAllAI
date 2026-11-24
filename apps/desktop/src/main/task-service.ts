@@ -54,6 +54,19 @@ const INTERRUPTED_STATUSES: TaskStatus[] = [
   'preparing', 'uploading', 'processing', 'downloading', 'saving'
 ];
 const TASK_BATCH_ID_SQL = "COALESCE(json_extract(payload_json, '$.submissionId'), json_extract(payload_json, '$.batchId'), id)";
+const terminalTaskStatusSql = "('completed', 'failed', 'canceled')";
+
+function clearableTaskWhere(category: 'all' | 'generation' | 'file', view: 'all' | 'running' | 'failed' | 'history'): string {
+  if (view === 'running') return '0';
+  const kind = category === 'generation' ? "AND tasks.kind = 'generation'" : category === 'file' ? "AND tasks.kind = 'export'" : '';
+  const batchId = (alias: string) => `COALESCE(json_extract(${alias}.payload_json, '$.submissionId'), json_extract(${alias}.payload_json, '$.batchId'), ${alias}.id)`;
+  const viewCondition = view === 'failed'
+    ? `AND EXISTS (SELECT 1 FROM tasks failed WHERE failed.kind = tasks.kind AND ${batchId('failed')} = ${batchId('tasks')} AND failed.status = 'failed')`
+    : view === 'history'
+      ? `AND NOT EXISTS (SELECT 1 FROM tasks unfinished WHERE unfinished.kind = tasks.kind AND ${batchId('unfinished')} = ${batchId('tasks')} AND unfinished.status NOT IN ${terminalTaskStatusSql})`
+      : '';
+  return `tasks.status IN ${terminalTaskStatusSql} ${kind} ${viewCondition}`;
+}
 
 export class TaskService {
   readonly #database: DatabaseSync;
@@ -580,6 +593,14 @@ export class TaskService {
       this.#database.exec('ROLLBACK');
       throw error;
     }
+  }
+
+  countClearableHistory(category: 'all' | 'generation' | 'file', view: 'all' | 'running' | 'failed' | 'history'): number {
+    return (this.#database.prepare(`SELECT COUNT(*) AS value FROM tasks WHERE ${clearableTaskWhere(category, view)}`).get() as { value: number }).value;
+  }
+
+  clearHistory(category: 'all' | 'generation' | 'file', view: 'all' | 'running' | 'failed' | 'history'): number {
+    return Number(this.#database.prepare(`DELETE FROM tasks WHERE ${clearableTaskWhere(category, view)}`).run().changes);
   }
 
   pause(taskId: string): PersistedTask {

@@ -57,7 +57,7 @@ describe('catalog watcher', () => {
     watcher.stop();
   });
 
-  it('replays a changed file when its folder becomes selected', async () => {
+  it('indexes a changed file outside the selected folder immediately', async () => {
     vi.useFakeTimers();
     let notify: (eventType?: string, filename?: string | Buffer | null) => void = () => undefined;
     const changedFile = vi.fn().mockResolvedValue(undefined);
@@ -67,11 +67,68 @@ describe('catalog watcher', () => {
       { debounceMs: 10, watchFactory: (_folder, onChange) => { notify = onChange; return new FakeWatcher(); } }
     );
     watcher.watchFolders(['/photos']);
-    watcher.setActiveFolders([]);
+    watcher.setActiveFolders([{ id: 'other', path: '/photos/other', rootPath: '/photos' }]);
     notify('change', 'child/new.jpg');
-    watcher.setActiveFolders([{ id: 'child', path: '/photos/child', rootPath: '/photos' }]);
     await vi.advanceTimersByTimeAsync(10);
     expect(changedFile).toHaveBeenCalledExactlyOnceWith('/photos', 'child/new.jpg');
+    expect(synchronizeFolder).not.toHaveBeenCalled();
+    watcher.stop();
+  });
+
+  it('imports changed XMP sidecars without starting a folder scan or media index refresh', async () => {
+    vi.useFakeTimers();
+    let notify: (eventType?: string, filename?: string | Buffer | null) => void = () => undefined;
+    const onChanged = vi.fn();
+    const onXmpChanged = vi.fn().mockResolvedValue(true);
+    const synchronizeImportedRoot = vi.fn();
+    const changedFile = vi.fn();
+    const watcher = new CatalogWatcher(
+      { synchronizeImportedRoot, synchronizeImportedFile: changedFile, synchronizeImportedDirectory },
+      { debounceMs: 10, onChanged, onXmpChanged, watchFactory: (_folder, callback) => { notify = callback; return new FakeWatcher(); } }
+    );
+    watcher.watchFolders(['/photos']);
+    notify('change', 'capture.xmp');
+    await vi.advanceTimersByTimeAsync(10);
+    expect(onXmpChanged).toHaveBeenCalledExactlyOnceWith('/photos/capture.xmp');
+    expect(changedFile).not.toHaveBeenCalled();
+    expect(synchronizeImportedRoot).not.toHaveBeenCalled();
+    expect(onChanged).toHaveBeenCalledTimes(1);
+    watcher.stop();
+  });
+
+  it('keeps a pending file event when the selected folder changes', async () => {
+    vi.useFakeTimers();
+    let notify: (eventType?: string, filename?: string | Buffer | null) => void = () => undefined;
+    const changedFile = vi.fn().mockResolvedValue(undefined);
+    const watcher = new CatalogWatcher(
+      { synchronizeFolder: vi.fn(), synchronizeImportedRoot: vi.fn(), synchronizeImportedFile: changedFile,
+        synchronizeImportedDirectory },
+      { debounceMs: 10, watchFactory: (_folder, onChange) => { notify = onChange; return new FakeWatcher(); } }
+    );
+    watcher.watchFolders(['/photos']);
+    watcher.setActiveFolders([{ id: 'first', path: '/photos/first', rootPath: '/photos' }]);
+    notify('change', 'first/new.jpg');
+    watcher.setActiveFolders([{ id: 'second', path: '/photos/second', rootPath: '/photos' }]);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(changedFile).toHaveBeenCalledExactlyOnceWith('/photos', 'first/new.jpg');
+    watcher.stop();
+  });
+
+  it('rechecks the root when a selected child directory was moved', async () => {
+    vi.useFakeTimers();
+    let notify: (eventType?: string, filename?: string | Buffer | null) => void = () => undefined;
+    const synchronizeFolder = vi.fn();
+    const synchronizeImportedRoot = vi.fn().mockResolvedValue({ discovered: 0, offline: 0 });
+    const watcher = new CatalogWatcher(
+      { synchronizeFolder, synchronizeImportedRoot, synchronizeImportedFile,
+        synchronizeImportedDirectory: vi.fn().mockResolvedValue(false) },
+      { debounceMs: 10, watchFactory: (_folder, onChange) => { notify = onChange; return new FakeWatcher(); } }
+    );
+    watcher.watchFolders(['/photos']);
+    watcher.setActiveFolders([{ id: 'child', path: '/photos/child', rootPath: '/photos' }]);
+    notify('rename', 'child');
+    await vi.advanceTimersByTimeAsync(10);
+    expect(synchronizeImportedRoot).toHaveBeenCalledExactlyOnceWith('/photos');
     expect(synchronizeFolder).not.toHaveBeenCalled();
     watcher.stop();
   });

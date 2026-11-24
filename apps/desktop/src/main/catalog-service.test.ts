@@ -900,6 +900,56 @@ describe('catalog image discovery', () => {
     } finally { catalog.close(); }
   });
 
+  it('does not retry unchanged files without readable dimensions, but retries changed files', async () => {
+    const root = await createTemporaryDirectory();
+    const photos = path.join(root, 'photos');
+    await mkdir(photos);
+    const filePath = path.join(photos, 'unknown.jpg');
+    await writeFile(filePath, 'first');
+    const catalog = new CatalogService(path.join(root, 'catalog.sqlite'), true);
+    try {
+      await catalog.importFolders([photos]);
+      const asset = catalog.listAssets()[0]!;
+      expect(catalog.listDimensionIndexCandidates(10)).toEqual([asset.id]);
+      catalog.saveExifDetails(asset.id, { path: filePath, sizeBytes: asset.sizeBytes, modifiedAt: asset.modifiedAt });
+      expect(catalog.countUnindexedDimensions()).toBe(0);
+      expect(catalog.listAssetPage({}).totalCount).toBe(0);
+      await catalog.synchronizeFolder(catalog.listFolders()[0]!.id);
+      expect(catalog.countUnindexedDimensions()).toBe(0);
+
+      await writeFile(filePath, 'a different file');
+      await catalog.synchronizeFolder(catalog.listFolders()[0]!.id);
+      expect(catalog.listDimensionIndexCandidates(10)).toEqual([asset.id]);
+      catalog.saveDimensions(asset.id, 2000, 3000);
+      expect(catalog.countUnindexedDimensions()).toBe(0);
+      expect(catalog.listAssetPage({}).items[0]).toMatchObject({ id: asset.id, width: 2000, height: 3000 });
+    } finally { catalog.close(); }
+  });
+
+  it('reindexes a previously sized file after its source changes', async () => {
+    const root = await createTemporaryDirectory();
+    const photos = path.join(root, 'photos');
+    await mkdir(photos);
+    const filePath = path.join(photos, 'portrait.jpg');
+    await writeFile(filePath, 'first');
+    const catalog = new CatalogService(path.join(root, 'catalog.sqlite'), true);
+    try {
+      await catalog.importFolders([photos]);
+      const asset = catalog.listAssets()[0]!;
+      catalog.saveDimensions(asset.id, 2000, 3000);
+      expect(catalog.countUnindexedDimensions()).toBe(0);
+      await catalog.synchronizeFolder(catalog.listFolders()[0]!.id);
+      expect(catalog.countUnindexedDimensions()).toBe(0);
+
+      await writeFile(filePath, 'replaced with different content');
+      await catalog.synchronizeFolder(catalog.listFolders()[0]!.id);
+      expect(catalog.listDimensionIndexCandidates(10)).toEqual([asset.id]);
+      expect(catalog.listAssetPage({}).totalCount).toBe(0);
+      catalog.saveDimensions(asset.id, 3000, 2000);
+      expect(catalog.listAssetPage({}).items[0]).toMatchObject({ id: asset.id, width: 3000, height: 2000 });
+    } finally { catalog.close(); }
+  });
+
   it('reports newly discovered files when another file disappears in the same reconciliation', async () => {
     const root = await createTemporaryDirectory();
     const photosDirectory = path.join(root, 'photos');
@@ -1019,6 +1069,29 @@ describe('catalog image discovery', () => {
     expect(await catalog.synchronizeImportedDirectory(canonical, 'child')).toBe(false);
     expect(await catalog.synchronizeImportedDirectory(canonical, 'moved')).toBe(false);
     catalog.close();
+  });
+
+  it('imports a newly created child directory from one watcher event', async () => {
+    const root = await createTemporaryDirectory();
+    const photos = path.join(root, 'photos');
+    await mkdir(photos);
+    const catalog = new CatalogService(path.join(root, 'catalog.sqlite'), true);
+    try {
+      await catalog.importFolders([photos]);
+      const child = path.join(photos, 'new-child');
+      await mkdir(child);
+      await writeFile(path.join(child, 'new.jpg'), 'photo');
+      const canonical = await realpath(photos);
+      expect(await catalog.synchronizeImportedDirectory(canonical, 'new-child')).toBe(true);
+      const folder = catalog.listFolders().find((item) => item.name === 'new-child');
+      expect(folder).toBeDefined();
+      const asset = catalog.listAssets().find((item) => item.fileName === 'new.jpg')!;
+      expect(asset).toBeDefined();
+      expect(catalog.countUnindexedDimensions(folder!.id)).toBe(1);
+      catalog.saveDimensions(asset.id, 2000, 3000);
+      expect(catalog.listAssetPage({ folderId: folder!.id }).items[0]?.id).toBe(asset.id);
+      expect(catalog.countUnindexedDimensions(folder!.id)).toBe(0);
+    } finally { catalog.close(); }
   });
 
   it('escalates a rename of an indexed empty directory', async () => {

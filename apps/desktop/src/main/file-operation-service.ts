@@ -95,6 +95,11 @@ const nodeFileSystem: FileSystemPort = {
 
 const RAW_EXTENSIONS = new Set(['.dng', '.cr2', '.cr3', '.nef', '.nrw', '.arw', '.raf', '.rw2', '.orf', '.pef']);
 const JPEG_EXTENSIONS = new Set(['.jpg', '.jpeg', '.heic', '.heif', '.tif', '.tiff']);
+function clearableFileOperationStatuses(view: 'all' | 'running' | 'failed' | 'history'): string {
+  if (view === 'running') return "('')";
+  return view === 'failed' ? "('failed', 'partial', 'compensation_failed')"
+    : "('completed', 'undone', 'partial', 'failed', 'compensation_failed')";
+}
 type CompanionFile = { path: string; fileName: string; bytes: number; kind: 'raw' | 'jpeg' | 'xmp'; asset: AssetLocationRow | null; owner: AssetLocationRow };
 
 export class FileOperationService {
@@ -236,6 +241,14 @@ export class FileOperationService {
       errorCode: row.error_code,
       undoable: row.undoable === 1
     }));
+  }
+
+  countClearableHistory(view: 'all' | 'running' | 'failed' | 'history'): number {
+    return (this.#database.prepare(`SELECT COUNT(*) AS value FROM file_operations WHERE status IN ${clearableFileOperationStatuses(view)}`).get() as { value: number }).value;
+  }
+
+  clearHistory(view: 'all' | 'running' | 'failed' | 'history'): number {
+    return Number(this.#database.prepare(`DELETE FROM file_operations WHERE status IN ${clearableFileOperationStatuses(view)}`).run().changes);
   }
 
   async #serialize<Result>(operation: () => Promise<Result>): Promise<Result> {

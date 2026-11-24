@@ -20,6 +20,7 @@ export class CatalogWatcher {
   readonly #debounceMs: number;
   readonly #retryMs: number;
   readonly #onChanged: () => void | Promise<void>;
+  readonly #onXmpChanged: ((filePath: string) => boolean | void | Promise<boolean | void>) | undefined;
   readonly #enabled: boolean;
   readonly #onFullScanStart: ((folder: string) => void) | undefined;
   readonly #onFullScanEnd: ((folder: string, error?: unknown) => void) | undefined;
@@ -32,7 +33,6 @@ export class CatalogWatcher {
   readonly #dirtyFolders = new Set<string>();
   readonly #dirtyFiles = new Map<string, Set<string>>();
   readonly #dirtyRenames = new Map<string, Set<string>>();
-  readonly #unselectedChanges = new Map<string, Map<string, string>>();
   readonly #pendingScopes = new Map<string, { root: string; dueAt: number }>();
   readonly #lastScopeScans = new Map<string, number>();
   #activeScopes: Map<string, Array<{ id: string; path: string }>> | null = null;
@@ -44,7 +44,7 @@ export class CatalogWatcher {
 
   constructor(
     catalog: CatalogReconciler,
-    options: { enabled?: boolean; watchFactory?: WatchFactory; debounceMs?: number; retryMs?: number; onChanged?: () => void | Promise<void>; onFullScanStart?: (folder: string) => void; onFullScanEnd?: (folder: string, error?: unknown) => void } = {}
+    options: { enabled?: boolean; watchFactory?: WatchFactory; debounceMs?: number; retryMs?: number; onChanged?: () => void | Promise<void>; onXmpChanged?: (filePath: string) => boolean | void | Promise<boolean | void>; onFullScanStart?: (folder: string) => void; onFullScanEnd?: (folder: string, error?: unknown) => void } = {}
   ) {
     this.#catalog = catalog;
     this.#enabled = options.enabled ?? true;
@@ -52,6 +52,7 @@ export class CatalogWatcher {
     this.#debounceMs = options.debounceMs ?? 750;
     this.#retryMs = options.retryMs ?? 30_000;
     this.#onChanged = options.onChanged ?? (() => undefined);
+    this.#onXmpChanged = options.onXmpChanged;
     this.#onFullScanStart = options.onFullScanStart;
     this.#onFullScanEnd = options.onFullScanEnd;
   }
@@ -67,7 +68,6 @@ export class CatalogWatcher {
       this.#dirtyFolders.delete(folder);
       this.#dirtyFiles.delete(folder);
       this.#dirtyRenames.delete(folder);
-      this.#unselectedChanges.delete(folder);
       for (const [id, pending] of this.#pendingScopes) if (pending.root === folder) this.#pendingScopes.delete(id);
     }
     this.#folders.clear();
@@ -83,20 +83,8 @@ export class CatalogWatcher {
     const next = new Map<string, Array<{ id: string; path: string }>>();
     for (const item of folders) next.set(item.rootPath, [...(next.get(item.rootPath) ?? []), { id: item.id, path: item.path }]);
     this.#activeScopes = next;
-    for (const root of this.#dirtyFolders) if (!next.has(root)) this.#dirtyFolders.delete(root);
-    for (const root of this.#dirtyFiles.keys()) if (!next.has(root)) this.#dirtyFiles.delete(root);
-    for (const root of this.#dirtyRenames.keys()) if (!next.has(root)) this.#dirtyRenames.delete(root);
     for (const [id, pending] of this.#pendingScopes) {
       if (!next.get(pending.root)?.some((scope) => scope.id === id)) this.#pendingScopes.delete(id);
-    }
-    for (const [root, changes] of this.#unselectedChanges) {
-      if (!next.has(root)) continue;
-      for (const [relative, eventType] of changes) {
-        if (!this.#matchesActiveScope(root, relative)) continue;
-        changes.delete(relative);
-        this.#scheduleWatchEvent(root, eventType, relative);
-      }
-      if (!changes.size) this.#unselectedChanges.delete(root);
     }
     if (this.#dirtyFolders.size || this.#dirtyFiles.size || this.#dirtyRenames.size || this.#pendingScopes.size) this.#scheduleReconciliation();
   }
@@ -114,7 +102,6 @@ export class CatalogWatcher {
     this.#dirtyFolders.clear();
     this.#dirtyFiles.clear();
     this.#dirtyRenames.clear();
-    this.#unselectedChanges.clear();
     this.#pendingScopes.clear();
     this.#lastScopeScans.clear();
   }
@@ -204,16 +191,7 @@ export class CatalogWatcher {
     if (!this.#active || !this.#folders.has(folder)) return;
     const relative = typeof filename === 'string' ? filename : Buffer.isBuffer(filename) ? filename.toString('utf8') : '';
     const scope = this.#activeScopes?.get(folder);
-    if (this.#activeScopes && (!scope || (relative && !this.#matchesActiveScope(folder, relative)))) {
-      if (relative && !relative.includes('\0') && !path.isAbsolute(relative)
-        && !relative.split(/[\\/]/u).some((part) => part === '..' || part === '.')) {
-        const changes = this.#unselectedChanges.get(folder) ?? new Map<string, string>();
-        if (changes.size < 128) changes.set(relative, eventType ?? 'unknown');
-        this.#unselectedChanges.set(folder, changes);
-      }
-      return;
-    }
-    if (scope && relative) {
+    if (scope && relative && this.#matchesActiveScope(folder, relative)) {
       const changedPath = path.resolve(folder, relative);
       if (scope.some((item) => item.path.startsWith(changedPath + path.sep))) {
         this.#scheduleReconciliation(folder);
@@ -284,24 +262,29 @@ export class CatalogWatcher {
         const scanStartedAt = fullScan ? performance.now() : 0;
         if (fullScan) this.#onFullScanStart?.(folder);
         const scope = this.#activeScopes?.get(folder);
-        if (this.#activeScopes && !scope) continue;
         const scan = async () => {
-          if (scope && this.#catalog.synchronizeFolder) {
+          if (scope && this.#catalog.synchronizeFolder && !(renames && [...renames].some((relative) => !this.#matchesActiveScope(folder, relative)))) {
             for (const item of scope) this.#queueScope(folder, item.id, true);
           } else await this.#catalog.synchronizeImportedRoot(folder);
         };
-        const work = fullScan ? scan() : renames?.size
+        const work: Promise<boolean> = fullScan ? scan().then(() => true) : renames?.size
           ? (async () => {
+            let mediaChanged = false;
             for (const relative of renames) {
+              if (path.extname(relative).toLowerCase() === '.xmp') continue;
               if (!await this.#catalog.synchronizeImportedDirectory(folder, relative)) {
-                await scan();
-                return;
+                await this.#catalog.synchronizeImportedRoot(folder);
+                return true;
               }
+              mediaChanged = true;
             }
-            await Promise.all([...(files ?? [])].map((file) => this.#catalog.synchronizeImportedFile(folder, file)));
+            const xmpChanges = await Promise.all([...renames].filter((relative) => path.extname(relative).toLowerCase() === '.xmp')
+              .map((file) => this.#processChangedFile(folder, file)));
+            const fileChanges = await Promise.all([...(files ?? [])].map((file) => this.#processChangedFile(folder, file)));
+            return mediaChanged || xmpChanges.some(Boolean) || fileChanges.some(Boolean);
           })()
-          : Promise.all([...(files ?? [])].map((file) => this.#catalog.synchronizeImportedFile(folder, file)));
-        await work.then(async () => { if (fullScan) this.#onFullScanEnd?.(folder); await this.#onChanged(); }).catch((error: unknown) => {
+          : Promise.all([...(files ?? [])].map((file) => this.#processChangedFile(folder, file))).then((results) => results.some(Boolean));
+        await work.then(async (changed) => { if (fullScan) this.#onFullScanEnd?.(folder); if (changed) await this.#onChanged(); }).catch((error: unknown) => {
           if (fullScan) this.#onFullScanEnd?.(folder, error);
           this.#reconciliationFailures += 1;
         }).finally(() => {
@@ -315,6 +298,14 @@ export class CatalogWatcher {
       this.#running = false;
       if (this.#active) this.#scheduleReconciliation();
     }
+  }
+
+  async #processChangedFile(folder: string, relative: string): Promise<boolean> {
+    if (path.extname(relative).toLowerCase() === '.xmp') {
+      return Boolean(await this.#onXmpChanged?.(path.resolve(folder, relative)));
+    }
+    await this.#catalog.synchronizeImportedFile(folder, relative);
+    return true;
   }
 
   #scheduleRetry(): void {

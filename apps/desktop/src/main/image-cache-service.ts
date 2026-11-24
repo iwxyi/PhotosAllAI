@@ -237,9 +237,10 @@ export class ImageCacheService {
     if (!source) return null;
 
     const specification = variants[variant];
+    const videoCacheVersion = identifyMediaFormat(source.path)?.kind === 'video' ? '-color-v2' : '';
     const cacheKey = openedSource
-      ? `temporary-${createHash('sha256').update(source.path).digest('hex')}-${source.modifiedAt}-${source.sizeBytes}-${variant}`
-      : `${assetId}-${source.modifiedAt}-${source.sizeBytes}-${variant}`;
+      ? `temporary-${createHash('sha256').update(source.path).digest('hex')}-${source.modifiedAt}-${source.sizeBytes}-${variant}${videoCacheVersion}`
+      : `${assetId}-${source.modifiedAt}-${source.sizeBytes}-${variant}${videoCacheVersion}`;
     const destination = path.join(this.#cacheDirectory, cacheKey.slice(0, 2), `${cacheKey}.jpg`);
 
     const existing = this.#inFlight.get(cacheKey);
@@ -495,9 +496,18 @@ export class ImageCacheService {
 
   async #decodeVideoFrame(sourcePath: string, specification: { width: number; height: number; quality: number }): Promise<Buffer | null> {
     try {
+      const probe = await execFile('ffprobe', [
+        '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=color_transfer',
+        '-of', 'default=noprint_wrappers=1:nokey=1', sourcePath
+      ], { timeout: 5_000, windowsHide: true }).catch(() => null);
+      const transfer = probe?.stdout.trim().toLowerCase();
+      const scale = `scale=${specification.width}:${specification.height}:force_original_aspect_ratio=decrease`;
+      const filter = transfer === 'arib-std-b67' || transfer === 'smpte2084'
+        ? `zscale=t=linear:npl=100,format=gbrpf32le,tonemap=mobius:desat=0,zscale=t=bt709:m=bt709:p=bt709,format=yuv420p,${scale}`
+        : scale;
       const result = await execFile('ffmpeg', [
         '-hide_banner', '-loglevel', 'error', '-nostdin', '-i', sourcePath,
-        '-frames:v', '1', '-vf', `scale=${specification.width}:${specification.height}:force_original_aspect_ratio=decrease`,
+        '-frames:v', '1', '-vf', filter,
         '-q:v', '3', '-f', 'image2pipe', '-vcodec', 'mjpeg', 'pipe:1'
       ], { encoding: 'buffer', maxBuffer: 20 * 1024 * 1024, timeout: 15_000, windowsHide: true });
       const output = Buffer.from(result.stdout);

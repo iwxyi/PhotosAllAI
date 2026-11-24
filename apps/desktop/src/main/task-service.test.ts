@@ -20,6 +20,37 @@ afterEach(async () => {
 });
 
 describe('persistent task service', () => {
+  it('clears terminal records in the selected category and view without removing unfinished batch members', async () => {
+    const tasks = new TaskService(await databasePath());
+    try {
+      const enqueue = (assetId: string, kind: 'analysis' | 'export', batchId: string) => tasks.enqueue({ kind, assetId, payload: { batchId } });
+      const failed = enqueue('failed', 'analysis', 'mixed');
+      tasks.advance(failed.id, 'preparing', 0);
+      tasks.advance(failed.id, 'failed', 0, 'TEST_FAILURE');
+      const completed = enqueue('completed', 'analysis', 'mixed');
+      tasks.advance(completed.id, 'preparing', 0);
+      tasks.advance(completed.id, 'processing', 0.1);
+      tasks.advance(completed.id, 'downloading', 0.8);
+      tasks.advance(completed.id, 'saving', 0.9);
+      tasks.finish(completed.id, 'completed', { saved: true });
+      const queued = enqueue('queued', 'analysis', 'mixed');
+      const canceled = enqueue('canceled', 'analysis', 'canceled');
+      tasks.cancel(canceled.id);
+      const exportTask = enqueue('export', 'export', 'export');
+      tasks.advance(exportTask.id, 'preparing', 0);
+      tasks.advance(exportTask.id, 'failed', 0, 'TEST_FAILURE');
+
+      expect(tasks.countClearableHistory('all', 'failed')).toBe(3);
+      expect(tasks.clearHistory('generation', 'all')).toBe(0);
+      expect(tasks.clearHistory('all', 'running')).toBe(0);
+      expect(tasks.clearHistory('all', 'history')).toBe(2);
+      expect(new Set(tasks.list().map((task) => task.id))).toEqual(new Set([failed.id, completed.id, queued.id]));
+      expect(tasks.clearHistory('file', 'failed')).toBe(0);
+      expect(tasks.clearHistory('all', 'failed')).toBe(2);
+      expect(tasks.list().map((task) => task.id)).toEqual([queued.id]);
+    } finally { tasks.close(); }
+  });
+
   it('deletes selected history and events, and keeps completed tasks when removing unfinished work', async () => {
     const file = await databasePath();
     const tasks = new TaskService(file);

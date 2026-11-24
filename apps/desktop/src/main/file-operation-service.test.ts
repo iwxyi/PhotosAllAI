@@ -32,6 +32,26 @@ async function fixture(fileNames = ['photo.jpg']) {
 }
 
 describe('safe catalog file moves', () => {
+  it('clears finished file operation records by view and retains active operations', async () => {
+    const context = await fixture();
+    const service = new FileOperationService(context.databasePath);
+    services.push(service);
+    const database = new DatabaseSync(context.databasePath);
+    try {
+      const insert = database.prepare('INSERT INTO file_operations (id, kind, status, target_folder_id, created_at) VALUES (?, ?, ?, ?, ?)');
+      for (const [index, status] of ['planned', 'executing', 'completed', 'undone', 'partial', 'failed', 'compensation_failed'].entries()) {
+        insert.run(`operation-${index}`, 'move', status, context.targetFolderId, index);
+      }
+      expect(service.countClearableHistory('failed')).toBe(3);
+      expect(service.clearHistory('running')).toBe(0);
+      expect(service.clearHistory('failed')).toBe(3);
+      expect(service.clearHistory('all')).toBe(2);
+      expect(database.prepare('SELECT status FROM file_operations ORDER BY created_at').all()).toEqual([
+        { status: 'planned' }, { status: 'executing' }
+      ]);
+    } finally { database.close(); }
+  });
+
   it('reuses a companion directory index and refreshes it after directory changes', async () => {
     const context = await fixture(['capture.NEF', 'capture.jpg']);
     const raw = context.catalog.listAssets().find((asset) => asset.fileName === 'capture.NEF')!;
