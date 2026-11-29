@@ -53,7 +53,12 @@ test.beforeAll(async () => {
         const generated = [...history.matchAll(/"generation":\{"id":"([0-9a-f-]{36})"/gu)].map((m) => m[1]!);
         const uniqueResults = [...new Set(generated)];
         const count = toolCount('jobs.submit');
-        if (history.includes('验证迭代修图')) {
+        if (history.includes('本地相似图片扫描')) {
+          const folderId = /folderId:\s*([0-9a-f-]{32,36})/u.exec(history)?.[1];
+          if (!toolCount('images.scan-similar') && folderId) payload = action('images.scan-similar', { folderId });
+          else payload = { type: 'finish', text: '相似图片扫描完成，请展开分组逐张复核。' };
+        }
+        else if (history.includes('验证迭代修图')) {
           if (!toolCount('providers.list')) payload = action('providers.list', {});
           else if (!toolCount('vision.inspect')) payload = action('vision.inspect', { assetIds: [ids[0]], resultIds: [], goal: '检查人物肤质与曝光' });
           else if (!toolCount('runtime.plan')) payload = action('runtime.plan', { goal: '自然肤质', steps: ['生成', '检查并修正过度磨皮', '再次验收'], acceptance: ['保留肤质纹理'] });
@@ -175,7 +180,7 @@ test('Agent clarification, readable confirmation, close and restart preserve the
   const confirmation = page.locator('.agent-dock-confirm');
   await expect(confirmation).toContainText('移出图库');
   await expect(confirmation).toContainText('A.jpg');
-  await expect(confirmation).toContainText('B.jpg');
+  await expect(confirmation).not.toContainText('B.jpg');
   expect(await confirmation.evaluate((element) => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
   await page.screenshot({ path: 'test-results/agent-confirmation-narrow.png' });
   const sessionId = await page.getByLabel('Agent 会话').inputValue();
@@ -197,4 +202,24 @@ test('Agent clarification, readable confirmation, close and restart preserve the
   expect(completed.calls.find((c) => c.name === 'files.remove')?.status).toBe('rejected');
   expect(completed.calls.filter((c) => c.name === 'runtime.wait')).toHaveLength(1);
   await expect(page.locator('.catalog-card')).toHaveCount(2);
+});
+
+test('folder smart analysis scans across the folder and opens a result', async () => {
+  test.setTimeout(60_000);
+  await page.keyboard.press('Escape');
+  await page.getByRole('tab', { name: '图库', exact: true }).click();
+  await page.locator('.folder-row').filter({ hasText: 'photos' }).first().click({ button: 'right' });
+  await page.locator('.folder-context-menu').getByText('智能分析', { exact: true }).click();
+  await page.getByRole('menuitem', { name: '查找重复与相似照片' }).click();
+  await expect(page.locator('.agent-chat-message.user')).toContainText('本地相似图片扫描');
+  const sessionId = await page.getByLabel('Agent 会话').inputValue();
+  await expect.poll(() => page.evaluate((id) => window.desktopApi.getAgentSession(id).then((session) => session.status), sessionId), { timeout: 30_000 }).toBe('completed');
+  const session = await page.evaluate((id) => window.desktopApi.getAgentSession(id), sessionId);
+  expect(session.calls.find((call) => call.name === 'images.scan-similar')).toMatchObject({ status: 'done' });
+  const result = JSON.parse(session.calls.find((call) => call.name === 'images.scan-similar')!.result!) as { processed: number; groupCount: number; groupSizes: number[] };
+  expect(result).toMatchObject({ processed: 2, groupCount: 1, groupSizes: [2] });
+  await page.locator('.agent-chat-message.tool').getByText('全范围相似扫描', { exact: true }).click();
+  await expect(page.locator('.agent-analysis-assets button')).toHaveCount(2);
+  await page.locator('.agent-analysis-assets button').first().click();
+  await expect(page.locator('.canvas-wrap')).toBeVisible();
 });

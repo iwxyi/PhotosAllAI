@@ -39,7 +39,7 @@ export function createAgentAppTools(d: {
     define('catalog.search', '按文件名、评分、文件夹、标签等查询图库，返回分页。查询不扩大写入授权；修改查询所得的范围外照片先用 scope.request 请求扩展。', listCatalogAssetsInputSchema, false, true, (a) => d.catalog.listAssetPage(a)),
     define('albums.list', '列出图库相册。', z.object({}).strict(), false, true, () => d.catalog.listAlbums()),
     define('albums.create', '创建命名相册（不复制原文件）。', z.object({ name: z.string().trim().min(1).max(120) }).strict(), false, false, (a) => { const album = d.catalog.saveAlbum(a); d.changed(); return album; }),
-    define('albums.update', '向相册添加或移除授权范围内的图片。', updateCatalogAlbumAssetsInputSchema, false, true, (a, c) => { scope(a.assetIds, c); const album = d.catalog.updateAlbumAssets(a); d.changed(); return album; }),
+    define('albums.update', '向相册批量添加或移除图片。调用前先向用户展示相册名、图片名称、数量与操作；运行时会再次要求确认。', updateCatalogAlbumAssetsInputSchema, true, true, (a, c) => { scope(a.assetIds, c); const album = d.catalog.updateAlbumAssets(a); d.changed(); return album; }),
     define('generation.review', '设置生成版的接受/拒绝/首选状态。仅在实际检查后使用；preferred 只在用户明确要求替其确定首选时使用。拒绝仅为审阅状态，不删除文件。', updateGenerationResultReviewInputSchema, false, true, (a, c) => {
       resultsScope([a.resultId], c);
       if (!c.session.calls.slice(c.session.requestCallStart ?? 0).some((call) => call.name === 'vision.inspect' && call.status === 'done' && (call.arguments.resultIds as string[] | undefined)?.includes(a.resultId))) throw new Error('必须先实际检查当前生成版本，再设置审阅状态。');

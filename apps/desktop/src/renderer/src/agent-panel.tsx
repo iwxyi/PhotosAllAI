@@ -6,7 +6,8 @@ const labels: Record<AgentSession['status'], string> = { idle: '就绪', running
 const toolLabels: Record<string, string> = { 'catalog.read': '读取图片', 'catalog.folders': '读取文件夹', 'providers.list': '选择模型', 'runtime.plan': '安排执行方案', 'vision.inspect': '视觉检查', 'analysis.read': '读取分析', 'generation.read': '读取生成版本', 'metadata.update': '修改图片信息', 'tags.update': '修改标签', 'jobs.submit': '处理图片', 'tasks.read': '检查作业', 'files.move': '移动文件', 'files.remove': '移出图库', 'runtime.wait': '等待' };
 const active = (s: AgentSession | null) => !!s && ['running', 'waiting'].includes(s.status);
 Object.assign(toolLabels, {
-  'scope.request': '选择图片范围', 'scope.folder': '选择文件夹图片', 'catalog.search': '查找图片', 'catalog.stats': '图库概况', 'tags.list': '读取标签',
+  'scope.request': '选择图片范围', 'scope.replace': '切换图片范围', 'scope.folder': '选择文件夹图片', 'catalog.search': '查找图片', 'catalog.stats': '图库概况', 'tags.list': '读取标签',
+  'images.metrics': '本地图片指标', 'images.similar': '比较相似图片', 'images.scan-similar': '全范围相似扫描', 'images.scan-page': '读取分组结果', 'images.scan-members': '读取分组成员', 'images.scan-unavailable': '读取不可读图片', 'images.rank-candidates': '筛选优质候选',
   'collections.list': '读取智能集合', 'collections.save': '保存智能集合', 'collections.delete': '删除智能集合', 'albums.list': '读取相册', 'albums.create': '创建相册', 'albums.save': '保存相册', 'albums.update': '整理相册', 'albums.delete': '删除相册',
   'folders.import': '关联文件夹', 'folders.synchronize': '同步文件夹', 'folders.create': '创建文件夹', 'folders.rename': '重命名文件夹', 'folders.move': '移动文件夹', 'folders.unregister': '取消关联文件夹',
   'files.copy': '复制图片', 'files.rename': '重命名图片', 'files.rename-many': '批量重命名', 'files.history': '读取操作记录', 'files.undo': '撤销文件操作',
@@ -21,8 +22,9 @@ Object.assign(toolLabels, {
 
 type AgentPhoto = { id: string; fileName?: string; src?: string; thumbnailSrc?: string };
 
-export function AgentPanel({ selectedIds, photos, onClose, onCollapse, onMove, onOpenResult, onOpenAsset }: {
+export function AgentPanel({ selectedIds, photos, launchRequest, onClose, onCollapse, onMove, onOpenResult, onOpenAsset }: {
   selectedIds: ReadonlySet<string>; photos: AgentPhoto[]; onClose(): void; onCollapse(): void; onMove(): void;
+  launchRequest?: { id: string; text: string; assetIds: string[] } | null;
   onOpenResult(result: GenerationResult, results: GenerationResult[], assetIds: string[]): void;
   onOpenAsset(assetId: string, assetIds: string[]): void;
 }): React.JSX.Element {
@@ -34,9 +36,12 @@ export function AgentPanel({ selectedIds, photos, onClose, onCollapse, onMove, o
   const [initializing, setInitializing] = useState(true);
   const [results, setResults] = useState<GenerationResult[]>([]);
   const [assetNames, setAssetNames] = useState<Record<string, string>>({});
+  const [analysisPhotos, setAnalysisPhotos] = useState<Record<string, AgentPhoto>>({});
   const [folderNames, setFolderNames] = useState<Record<string, string>>({});
+  const [albumNames, setAlbumNames] = useState<Record<string, string>>({});
   const selected = photos.filter((p) => selectedIds.has(p.id)).map((p) => p.id);
   const currentId = useRef<string | null>(null);
+  const consumedLaunch = useRef<string | null>(null);
   const mounted = useRef(true);
   const scroll = useRef<HTMLDivElement>(null);
   const followLatest = useRef(true);
@@ -86,10 +91,20 @@ export function AgentPanel({ selectedIds, photos, onClose, onCollapse, onMove, o
     return () => { live = false; clearInterval(timer); };
   }, [session?.id, polling]);
   const resultIdsKey = JSON.stringify(session?.calls.slice(session.requestCallStart ?? 0).flatMap((c) => c.resultIds) ?? []);
-  const assetIdsKey = JSON.stringify(session?.assetIds ?? []);
+  const assetIdsKey = JSON.stringify(session?.assetIds.slice(0, 500) ?? []);
   const resultAssetIdsKey = JSON.stringify([...new Set(session?.calls.slice(session.requestCallStart ?? 0).filter((c) => c.resultIds.length)
     .flatMap((c) => c.arguments.assetIds as string[] | undefined ?? []) ?? [])]);
   const approvalIdsKey = JSON.stringify(session?.calls.find((call) => call.status === 'approval')?.arguments.assetIds ?? []);
+  const analysisAssetIdsKey = JSON.stringify([...new Set((session?.messages ?? []).flatMap((message) => {
+    if (message.role !== 'tool' || !message.detail) return [];
+    try {
+      const value = JSON.parse(message.detail) as { groups?: unknown; candidates?: unknown; assetIds?: unknown };
+      const groups = Array.isArray(value.groups) ? value.groups.flatMap((group) => Array.isArray(group) ? group.filter((id): id is string => typeof id === 'string') : []) : [];
+      const members = Array.isArray(value.assetIds) ? value.assetIds.filter((id): id is string => typeof id === 'string') : [];
+      const candidates = Array.isArray(value.candidates) ? value.candidates.flatMap((item) => item && typeof item === 'object' && 'assetId' in item && typeof item.assetId === 'string' ? [item.assetId] : []) : [];
+      return [...groups, ...members, ...candidates];
+    } catch { return []; }
+  }))].slice(0, 500));
   useEffect(() => {
     let live = true; setResults([]);
     const wanted = new Set(JSON.parse(resultIdsKey) as string[]);
@@ -100,15 +115,22 @@ export function AgentPanel({ selectedIds, photos, onClose, onCollapse, onMove, o
   }, [resultIdsKey, resultAssetIdsKey]);
   useEffect(() => {
     let live = true;
-    const ids = [...new Set([...(JSON.parse(assetIdsKey) as string[]), ...(JSON.parse(approvalIdsKey) as string[])])];
+    const ids = [...new Set([...(JSON.parse(assetIdsKey) as string[]), ...(JSON.parse(approvalIdsKey) as string[]), ...(JSON.parse(analysisAssetIdsKey) as string[])])];
     if (ids.length) void window.desktopApi.listCatalogAssetPage({ assetIds: ids, workflow: false, limit: 500 }).then((page) => {
-      if (live) setAssetNames(Object.fromEntries(page.items.map((item) => [item.id, item.fileName])));
+      if (live) {
+        setAssetNames(Object.fromEntries(page.items.map((item) => [item.id, item.fileName])));
+        setAnalysisPhotos(Object.fromEntries(page.items.map((item) => [item.id, { id: item.id, fileName: item.fileName,
+          thumbnailSrc: `${item.thumbnailUrl}?v=${item.modifiedAt}-${item.sizeBytes}`, src: `${item.previewUrl}?v=${item.modifiedAt}-${item.sizeBytes}` }])));
+      }
     }).catch(() => undefined);
     void window.desktopApi.listCatalogFolders().then((folders) => {
       if (live) setFolderNames(Object.fromEntries(folders.map((item) => [item.id, item.name])));
     }).catch(() => undefined);
+    void window.desktopApi.listCatalogAlbums().then((albums) => {
+      if (live) setAlbumNames(Object.fromEntries(albums.map((item) => [item.id, item.name])));
+    }).catch(() => undefined);
     return () => { live = false; };
-  }, [assetIdsKey, approvalIdsKey]);
+  }, [assetIdsKey, approvalIdsKey, analysisAssetIdsKey]);
   useLayoutEffect(() => {
     if (followLatest.current) scroll.current?.scrollTo({ top: scroll.current.scrollHeight, behavior: 'auto' });
   }, [session?.id, session?.messages.length, session?.status, results.length]);
@@ -130,6 +152,19 @@ export function AgentPanel({ selectedIds, photos, onClose, onCollapse, onMove, o
     } catch (e) { if (mounted.current) setError(String(e)); }
     finally { if (mounted.current) setBusy(false); }
   };
+  useEffect(() => {
+    if (!launchRequest || initializing || busy || consumedLaunch.current === launchRequest.id) return;
+    consumedLaunch.current = launchRequest.id;
+    void perform(async () => {
+      const created = await window.desktopApi.createAgentSession({ assetIds: launchRequest.assetIds });
+      currentId.current = created.id;
+      localStorage.setItem('agent.session', created.id);
+      setSession(created);
+      setSessions((old) => [created, ...old.filter((item) => item.id !== created.id)]);
+      return window.desktopApi.sendAgentMessage({ sessionId: created.id, text: launchRequest.text,
+        ...(launchRequest.assetIds.length ? { assetIds: launchRequest.assetIds } : {}) });
+    });
+  }, [launchRequest, initializing, busy]);
   const submit = (e: React.FormEvent) => {
     e.preventDefault(); const instruction = text.trim(); if (!instruction || busy || initializing || active(session)) return;
     void perform(async () => {
@@ -178,13 +213,13 @@ export function AgentPanel({ selectedIds, photos, onClose, onCollapse, onMove, o
       userScroll.current = false;
     }}>
       {session?.messages.map((m) => <div key={m.id} className={`agent-chat-message ${m.role}`}>
-        {m.role === 'tool' ? session.calls.find((c) => c.id === m.callId)?.name === 'runtime.plan' ? <Plan detail={m.detail} /> : <details><summary>{toolLabels[session.calls.find((c) => c.id === m.callId)?.name ?? ''] ?? m.text}{session.calls.find((c) => c.id === m.callId)?.status === 'error' ? ' · 未完成' : ''}</summary><pre>{m.detail}</pre></details> : <><p>{m.text}</p>{m.role === 'user' && m.assetIds?.length ? <MessageAssets assetIds={m.assetIds} photos={photos} onOpenAsset={onOpenAsset} /> : null}{m.role === 'assistant' && m.id === interactionMessageId && m.interaction ? <AskInteraction interaction={m.interaction} disabled={busy} onAnswer={answerInteraction} /> : null}</>}
+        {m.role === 'tool' ? session.calls.find((c) => c.id === m.callId)?.name === 'runtime.plan' ? <Plan detail={m.detail} /> : <details><summary>{toolLabels[session.calls.find((c) => c.id === m.callId)?.name ?? ''] ?? m.text}{session.calls.find((c) => c.id === m.callId)?.status === 'error' ? ' · 未完成' : ''}</summary><AnalysisToolResult name={session.calls.find((c) => c.id === m.callId)?.name ?? ''} detail={m.detail} assetNames={assetNames} photos={{ ...analysisPhotos, ...Object.fromEntries(photos.map((photo) => [photo.id, photo])) }} onOpenAsset={onOpenAsset} /></details> : <><p>{m.text}</p>{m.role === 'user' && m.assetIds?.length ? <MessageAssets assetIds={m.assetIds} photos={photos} onOpenAsset={onOpenAsset} /> : null}{m.role === 'assistant' && m.id === interactionMessageId && m.interaction ? <AskInteraction interaction={m.interaction} disabled={busy} onAnswer={answerInteraction} /> : null}</>}
       </div>)}
       {currentCall && <div className="agent-live-status" role="status">{toolLabels[currentCall.name] ?? currentCall.name}{currentCall.taskIds.length ? ` · ${currentCall.taskIds.length} 项作业` : ''}…</div>}
       {!currentCall && session?.status === 'running' && <div className="agent-live-status" role="status">正在分析下一步…</div>}
     </div>
     {!!results.length && <div className="agent-result-strip">{results.map((r) => <button type="button" key={r.id} title={`${r.fileName} · V${r.version}`} aria-label={`查看 Agent 结果 V${r.version} ${r.fileName}`} onClick={() => onOpenResult(r, results, session?.assetIds ?? [])}><img src={r.resultUrl} alt={r.fileName} /><span>V{r.version}</span></button>)}</div>}
-    {pending && <div className="agent-dock-confirm"><strong>{pending.status === 'uncertain' ? '请核对中断的操作' : toolLabels[pending.name] ?? pending.name}</strong><ApprovalDetails args={pending.arguments} assetNames={assetNames} folderNames={folderNames} />{pending.status === 'uncertain' && <span>操作可能已执行，请核对实际状态后继续。</span>}<div><button type="button" disabled={busy} onClick={() => control('approve', pending.id)}>{pending.status === 'uncertain' ? '已核对，继续' : '确认执行'}</button>{pending.status !== 'uncertain' && <button type="button" disabled={busy} onClick={() => control('reject', pending.id)}>不执行</button>}</div></div>}
+    {pending && <div className="agent-dock-confirm"><strong>{pending.status === 'uncertain' ? '请核对中断的操作' : toolLabels[pending.name] ?? pending.name}</strong><ApprovalDetails args={pending.arguments} assetNames={assetNames} folderNames={folderNames} albumNames={albumNames} />{pending.status === 'uncertain' && <span>操作可能已执行，请核对实际状态后继续。</span>}<div><button type="button" disabled={busy} onClick={() => control('approve', pending.id)}>{pending.status === 'uncertain' ? '已核对，继续' : '确认执行'}</button>{pending.status !== 'uncertain' && <button type="button" disabled={busy} onClick={() => control('reject', pending.id)}>不执行</button>}</div></div>}
     {(error || session?.error) && <p className="agent-error" role="alert">{error || session?.error}</p>}
     {session?.source !== 'external' && <form className="agent-dock-input" onSubmit={submit}><textarea aria-label="Agent 输入" value={text} onChange={(e) => setText(e.target.value)} placeholder="把这些照片修好" disabled={initializing || busy || active(session) || session?.status === 'canceled'} /><div className="agent-input-toolbar"><span className="agent-input-context">已选 {selected.length} 张</span><div className="agent-input-actions">{canPause && <button className="agent-input-control" type="button" title="暂停" aria-label="暂停 Agent" disabled={busy} onClick={() => control('pause')}><Pause size={14} /></button>}{canResume && <button className="agent-input-control" type="button" title="继续" aria-label="继续 Agent" disabled={busy} onClick={() => control('resume')}><Play size={14} /></button>}{canCancel && <button className="agent-input-control" type="button" title="取消" aria-label="取消 Agent" disabled={busy} onClick={() => control('cancel')}><Square size={13} /></button>}<button type="submit" aria-label="发送 Agent 指令" disabled={initializing || !text.trim() || busy || active(session) || session?.status === 'canceled'}><Send size={14} /></button></div></div></form>}
     {session?.source === 'external' && (canPause || canResume || canCancel) && <footer className="agent-dock-footer"><div>{canPause && <button type="button" title="暂停" aria-label="暂停 Agent" disabled={busy} onClick={() => control('pause')}><Pause size={14} /></button>}{canResume && <button type="button" title="继续" aria-label="继续 Agent" disabled={busy} onClick={() => control('resume')}><Play size={14} /></button>}{canCancel && <button type="button" title="取消" aria-label="取消 Agent" disabled={busy} onClick={() => control('cancel')}><Square size={13} /></button>}</div></footer>}
@@ -196,6 +231,31 @@ function Plan({ detail }: { detail: string | undefined }): React.JSX.Element {
     const plan = JSON.parse(detail ?? '') as { goal?: string; steps?: string[]; acceptance?: string[] };
     return <div className="agent-plan"><strong>{plan.goal}</strong><ol>{plan.steps?.map((step, i) => <li key={i}>{step}</li>)}</ol><details><summary>验收标准</summary><ul>{plan.acceptance?.map((item, i) => <li key={i}>{item}</li>)}</ul></details></div>;
   } catch { return <pre>{detail}</pre>; }
+}
+
+function AnalysisToolResult({ name, detail, assetNames, photos, onOpenAsset }: {
+  name: string; detail: string | undefined; assetNames: Record<string, string>; photos: Record<string, AgentPhoto>; onOpenAsset(assetId: string, assetIds: string[]): void;
+}): React.JSX.Element {
+  if (!['images.scan-similar', 'images.scan-page', 'images.scan-members', 'images.scan-unavailable', 'images.rank-candidates'].includes(name)) return <pre>{detail}</pre>;
+  let data: Record<string, unknown>;
+  try { data = JSON.parse(detail ?? '') as Record<string, unknown>; }
+  catch { return <pre>{detail}</pre>; }
+  const groups = Array.isArray(data.groups) ? data.groups.filter((group): group is string[] => Array.isArray(group) && group.every((id) => typeof id === 'string')) : [];
+  const groupSizes = Array.isArray(data.groupSizes) ? data.groupSizes as number[] : [];
+  const members = Array.isArray(data.assetIds) ? data.assetIds.filter((id): id is string => typeof id === 'string') : [];
+  const candidates = Array.isArray(data.candidates) ? data.candidates.filter((item): item is { assetId: string; technicalScore: number } =>
+    !!item && typeof item === 'object' && typeof item.assetId === 'string') : [];
+  const unavailable = Array.isArray(data.unavailable) ? data.unavailable.length : typeof data.unavailable === 'number' ? data.unavailable : 0;
+  const label = (id: string) => assetNames[id] ?? id;
+  const open = (id: string, ids: string[]) => onOpenAsset(id, ids);
+  return <div className="agent-analysis-result">
+    {name !== 'images.scan-members' && name !== 'images.scan-unavailable' && <p>已分析 {Number(data.processed) || 0} / {Number(data.requested) || Number(data.processed) || 0} 张 · 不可读 {unavailable} 张</p>}
+    {groups.length > 0 && <p>相似分组 {Number(data.groupCount) || groups.length} 组{data.nextOffset != null ? ' · 此处显示当前页' : ''}</p>}
+    {groups.map((group, index) => <section key={index}><strong>第 {(Number(data.offset) || 0) + index + 1} 组 · {groupSizes[index] ?? group.length} 张{(groupSizes[index] ?? group.length) > group.length ? ` · 预览前 ${group.length} 张` : ''}</strong><div className="agent-analysis-assets">{group.map((id) => <button type="button" key={id} title={label(id)} onClick={() => open(id, group)}>{photos[id]?.thumbnailSrc ? <img src={photos[id]!.thumbnailSrc} alt="" loading="lazy" /> : null}<span>{label(id)}</span></button>)}</div></section>)}
+    {members.length > 0 && <section><strong>{name === 'images.scan-unavailable' ? `不可读图片 · ${Number(data.total)} 张` : `第 ${Number(data.groupIndex) + 1} 组 · ${Number(data.total)} 张`}</strong><div className="agent-analysis-assets">{members.map((id) => <button type="button" key={id} title={label(id)} onClick={() => open(id, members)}>{photos[id]?.thumbnailSrc ? <img src={photos[id]!.thumbnailSrc} alt="" loading="lazy" /> : null}<span>{label(id)}</span></button>)}</div></section>}
+    {candidates.length > 0 && <><p>技术候选 {candidates.length} 张，需视觉复核</p><div className="agent-analysis-assets">{candidates.map((item) => <button type="button" key={item.assetId} title={label(item.assetId)} onClick={() => open(item.assetId, candidates.map((candidate) => candidate.assetId))}>{photos[item.assetId]?.thumbnailSrc ? <img src={photos[item.assetId]!.thumbnailSrc} alt="" loading="lazy" /> : null}<span>{label(item.assetId)} · {item.technicalScore}</span></button>)}</div></>}
+    {groups.length === 0 && members.length === 0 && candidates.length === 0 && <pre>{detail}</pre>}
+  </div>;
 }
 
 function MessageAssets({ assetIds, photos, onOpenAsset }: { assetIds: string[]; photos: AgentPhoto[]; onOpenAsset(assetId: string, assetIds: string[]): void }): React.JSX.Element {
@@ -218,15 +278,16 @@ function AskInteraction({ interaction, disabled, onAnswer }: { interaction: Agen
   </div>;
 }
 
-function ApprovalDetails({ args, assetNames, folderNames }: { args: Record<string, unknown>; assetNames: Record<string, string>; folderNames: Record<string, string> }): React.JSX.Element {
+function ApprovalDetails({ args, assetNames, folderNames, albumNames }: { args: Record<string, unknown>; assetNames: Record<string, string>; folderNames: Record<string, string>; albumNames: Record<string, string> }): React.JSX.Element {
   const label = (value: unknown, key: string): string => {
     if (Array.isArray(value)) return value.map((item) => label(item, key)).join('、');
     if (value && typeof value === 'object') return Object.entries(value).map(([field, item]) => `${approvalFieldLabels[field] ?? field}：${label(item, field)}`).join('，');
     if (typeof value !== 'string') return JSON.stringify(value);
     if (key.toLowerCase().includes('assetid')) return assetNames[value] ?? value;
     if (key.toLowerCase().includes('folderid')) return folderNames[value] ?? value;
+    if (key.toLowerCase().includes('albumid')) return albumNames[value] ?? value;
     return value;
   };
-  return <div className="agent-approval-fields">{Object.entries(args).map(([key, value]) => <div key={key}><span>{approvalFieldLabels[key] ?? key}</span><strong>{Array.isArray(value) ? value.map((item) => label(item, key)).join('、') : label(value, key)}</strong></div>)}<details><summary>完整参数</summary><pre>{JSON.stringify(args, null, 2)}</pre></details></div>;
+  return <div className="agent-approval-fields">{Object.entries(args).map(([key, value]) => <div key={key}><span>{approvalFieldLabels[key] ?? key}{key === 'assetIds' && Array.isArray(value) ? ` · ${value.length} 张` : ''}</span><strong>{Array.isArray(value) ? value.slice(0, key === 'assetIds' ? 12 : value.length).map((item) => label(item, key)).join('、') + (key === 'assetIds' && value.length > 12 ? ` …另有 ${value.length - 12} 张` : '') : label(value, key)}</strong></div>)}<details><summary>完整参数</summary><pre>{JSON.stringify(args, null, 2)}</pre></details></div>;
 }
-const approvalFieldLabels: Record<string, string> = { assetIds: '图片', assetId: '图片', targetFolderId: '目标文件夹', sourceFolderId: '来源文件夹', folderId: '文件夹', resultIds: '版本', destinationDirectory: '导出目录', operationId: '操作记录', reason: '原因', name: '名称', fileName: '文件名', items: '修改内容', paths: '目录', action: '操作', scope: '操作范围', fromExtension: '原扩展名', toExtension: '目标扩展名' };
+const approvalFieldLabels: Record<string, string> = { assetIds: '图片', assetId: '图片', targetFolderId: '目标文件夹', sourceFolderId: '来源文件夹', folderId: '文件夹', resultIds: '版本', destinationDirectory: '导出目录', operationId: '操作记录', reason: '原因', name: '名称', fileName: '文件名', items: '修改内容', paths: '目录', action: '操作', scope: '操作范围', fromExtension: '原扩展名', toExtension: '目标扩展名', rating: '星级', favorite: '收藏', labelColor: '颜色标签', flag: '旗标', addTags: '添加标签', removeTagIds: '移除标签', albumId: '相册', mode: '方式' };

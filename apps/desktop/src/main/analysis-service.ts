@@ -149,7 +149,7 @@ export class AnalysisService {
     const language = analysisLanguageInstruction(locale ?? await this.#locale());
     const provider = await this.#providers.resolve(providerProfileId);
     if (provider.profile.purpose !== 'vision' || provider.profile.kind !== 'openai-compatible') throw new Error('PROVIDER_DOES_NOT_SUPPORT_VISION');
-    const uniqueIds = [...new Set(assetIds)].slice(0, 200);
+    const uniqueIds = [...new Set(assetIds)];
     if (uniqueIds.length < 2) throw new Error('COLLECTION_ANALYSIS_REQUIRES_MULTIPLE_ASSETS');
     const inputs = uniqueIds.map((assetId) => {
       const revision = this.list(assetId)[0];

@@ -92,7 +92,8 @@ export class AgentRuntime {
       session.turns = 0; session.outputs = 0;
     }
     session.error = null;
-    this.message(session, 'user', text, undefined, undefined, assetIds ? [...new Set(assetIds)] : undefined); session.status = 'running';
+    if (assetIds?.length) session.assetIds = [...new Set(assetIds)];
+    this.message(session, 'user', text, undefined, undefined, assetIds ? [...new Set(assetIds)].slice(0, 500) : undefined); session.status = 'running';
     this.store.save(session); this.launch(session); return this.get(id);
   }
   async control(id: string, action: 'pause' | 'resume' | 'cancel' | 'approve' | 'reject', callId?: string): Promise<AgentSession> {

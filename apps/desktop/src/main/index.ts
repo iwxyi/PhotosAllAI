@@ -116,6 +116,7 @@ import { AgentRuntime } from './agent-runtime';
 import { AgentStore } from './agent-store';
 import { ProviderAgentModel } from './agent-model';
 import { AgentVision } from './agent-vision';
+import { LocalImageAnalysis } from './local-image-analysis';
 import { createAgentTools } from './agent-tools';
 import { createAgentAppTools } from './agent-app-tools';
 import { createAgentProgramTools } from './agent-program-tools';
@@ -1671,9 +1672,10 @@ app.whenReady().then(async () => {
   }, new AgentProcessor({ catalog: { listAssets: catalog.listAssets.bind(catalog), updateMetadata: catalog.updateMetadata.bind(catalog), updateTags: catalog.updateTags.bind(catalog), removeFromCatalog: (input) => fileOperations.removeFromCatalog(input) }, files: { move: (input) => fileOperations.move(input) }, generation, providers }));
   enterStartupStage('初始化 Agent');
   const agentVision = new AgentVision(providers, imageCache, generation);
+  const localImages = new LocalImageAnalysis(imageCache);
   const agentChanged = () => { for (const window of BrowserWindow.getAllWindows()) window.webContents.send('catalog.changed.v1'); };
   const agentTools = [...createAgentTools({
-    catalog, providers, analysis, generation, files: fileOperations, tasks,
+    catalog, providers, analysis, generation, files: fileOperations, tasks, localImages,
     inspect: (input, signal) => agentVision.inspect(input, signal),
     wake: () => taskRunner.wake(),
     changed: agentChanged

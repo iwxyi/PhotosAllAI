@@ -45,6 +45,14 @@ describe('Agent program tools', () => {
       expect(next.assetIds).toHaveLength(1);
       expect(session.assetIds).toEqual(next.assetIds);
       expect((await select.execute({ folderId, next: true }, context)).result).toMatchObject({ assetIds: [], hasNext: false });
+      session.assetIds = catalog.listAssetIdsInFolder(folderId);
+      const readPage = tools.find((tool) => tool.name === 'scope.page')!;
+      const firstPage = (await readPage.execute({ offset: 0, limit: 100 }, context)).result as { assetIds: string[]; total: number; nextOffset: number | null };
+      const lastPage = (await readPage.execute({ offset: 500, limit: 100 }, context)).result as typeof firstPage;
+      expect(firstPage).toMatchObject({ total: 501, nextOffset: 100 });
+      expect(firstPage.assetIds).toHaveLength(100);
+      expect(lastPage).toMatchObject({ total: 501, nextOffset: null });
+      expect(lastPage.assetIds).toHaveLength(1);
       expect(save).toHaveBeenCalledTimes(6);
     } finally {
       catalog.close();
@@ -79,6 +87,32 @@ describe('Agent program tools', () => {
       expect((await select.execute({ folderId: folder.id }, context)).result).toMatchObject({ added: 1, assetIds: [expect.any(String)] });
       expect(session.assetIds).toHaveLength(1);
       await expect(select.execute({ folderId: 'missing' }, context)).rejects.toThrow('FOLDER_NOT_FOUND');
+    } finally {
+      catalog.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('allows the agent to change folder page size while preserving its place', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'agent-variable-pages-'));
+    const catalog = new CatalogService(join(root, 'catalog.sqlite'));
+    try {
+      const source = join(root, 'photos');
+      await mkdir(source);
+      await Promise.all(Array.from({ length: 12 }, (_, index) => writeFile(join(source, `${index}.jpg`), 'fixture')));
+      await catalog.importFolders([source]);
+      const folderId = catalog.listFolders().find((folder) => folder.isRoot)!.id;
+      const session = agentSessionSchema.parse({ id: crypto.randomUUID(), title: 'pages', assetIds: [], status: 'running', messages: [], calls: [], turns: 0, outputs: 0, createdAt: 1, updatedAt: 1, error: null });
+      const select = createAgentProgramTools({ catalog } as Parameters<typeof createAgentProgramTools>[0]).find((tool) => tool.name === 'scope.folder')!;
+      const context = { session, save: vi.fn() } as unknown as AgentToolContext;
+      const first = (await select.execute({ folderId, batchSize: 3 }, context)).result as { assetIds: string[]; batch: number; remaining: number };
+      const second = (await select.execute({ folderId, next: true, batchSize: 5 }, context)).result as typeof first;
+      const third = (await select.execute({ folderId, next: true, batchSize: 4 }, context)).result as typeof first;
+      expect([first.assetIds.length, second.assetIds.length, third.assetIds.length]).toEqual([3, 5, 4]);
+      expect([first.batch, second.batch, third.batch]).toEqual([1, 2, 3]);
+      expect(third.remaining).toBe(0);
+      expect(new Set([...first.assetIds, ...second.assetIds, ...third.assetIds]).size).toBe(12);
+      expect(agentSessionSchema.parse(JSON.parse(JSON.stringify(session))).folderScope).toMatchObject({ nextIndex: 12, batch: 3 });
     } finally {
       catalog.close();
       await rm(root, { recursive: true, force: true });

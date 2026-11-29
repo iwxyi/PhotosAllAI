@@ -26,7 +26,7 @@ export type AgentCall = z.infer<typeof agentCallSchema>;
 export const agentSessionSchema = z.object({
   source: z.enum(['internal', 'external']).optional(), externalOwner: z.string().optional(),
   id: z.string().uuid(), title: z.string(), assetIds: z.array(z.string()),
-  folderScope: z.object({ folderId: z.string(), assetIds: z.array(z.string()), nextIndex: z.number().int().min(0) }).optional(),
+  folderScope: z.object({ folderId: z.string(), assetIds: z.array(z.string()), nextIndex: z.number().int().min(0), batch: z.number().int().positive().optional() }).optional(),
   status: z.enum(['idle', 'running', 'awaiting_input', 'awaiting_approval', 'waiting', 'paused', 'completed', 'failed', 'canceled']),
   messages: z.array(agentMessageSchema), calls: z.array(agentCallSchema),
   requestCallStart: z.number().int().min(0).optional(),
@@ -34,9 +34,9 @@ export const agentSessionSchema = z.object({
   turns: z.number(), outputs: z.number(), createdAt: z.number(), updatedAt: z.number(), error: z.string().nullable()
 });
 export type AgentSession = z.infer<typeof agentSessionSchema>;
-export const createAgentSessionSchema = z.object({ assetIds: z.array(z.string().min(1)).max(500) }).strict();
+export const createAgentSessionSchema = z.object({ assetIds: z.array(z.string().min(1)).max(100_000) }).strict();
 export const agentSessionIdSchema = z.string().uuid();
-export const agentSendSchema = z.object({ sessionId: agentSessionIdSchema, text: z.string().trim().min(1).max(20000), assetIds: z.array(z.string().min(1)).max(500).optional() }).strict();
+export const agentSendSchema = z.object({ sessionId: agentSessionIdSchema, text: z.string().trim().min(1).max(20000), assetIds: z.array(z.string().min(1)).max(100_000).optional() }).strict();
 export const agentControlSchema = z.object({ sessionId: agentSessionIdSchema, action: z.enum(['pause', 'resume', 'cancel', 'approve', 'reject']), callId: z.string().uuid().optional() }).strict();
 
 export const mcpStatusSchema = z.object({ enabled: z.boolean(), url: z.string().nullable(), token: z.string().nullable(), tools: z.number() });

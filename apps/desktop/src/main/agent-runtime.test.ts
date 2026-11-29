@@ -23,9 +23,13 @@ async function fixture(actions: AgentAction[], tools?: AgentTool[]) {
   const tasks = new TaskService(db);
   const defaults = createAgentTools({
     catalog: { listAssetPage: vi.fn((a: { assetIds: string[] }) => ({ items: a.assetIds.map((id) => ({ id })) })), updateMetadata, updateTags: vi.fn(), listFolders: vi.fn(() => []) } as never,
-    providers: { list: async () => [{ id: providerId, purpose: 'generation', enabled: true }] } as never,
+    providers: { list: async () => [
+      { id: providerId, purpose: 'generation', enabled: true },
+      { id: visionProviderId, purpose: 'vision', enabled: true }
+    ] } as never,
     analysis: { list: () => [] }, generation: { list: () => [] }, files: { removeFromCatalog: remove, move: vi.fn() } as never,
-    tasks, wake: vi.fn(), changed: vi.fn(), inspect: vi.fn(async () => ({ summary: '真实检查', images: [] }))
+    tasks, wake: vi.fn(), changed: vi.fn(), inspect: vi.fn(async () => ({ summary: '真实检查', images: [] })),
+    localImages: { inspect: vi.fn(async () => ({ items: [], unavailable: [] })), scanSimilar: vi.fn(), scanPage: vi.fn(), scanMembers: vi.fn(), scanUnavailable: vi.fn(), rankCandidates: vi.fn() }
   });
   const next = vi.fn(async () => actions.shift() ?? finish);
   const cancel = vi.fn((id: string) => tasks.cancel(id));
@@ -36,8 +40,19 @@ async function fixture(actions: AgentAction[], tools?: AgentTool[]) {
   return { runtime, session, next, updateMetadata, remove, tasks, wait, db, cancel, item, defaults };
 }
 const providerId = '00000000-0000-4000-8000-000000000001';
+const visionProviderId = '00000000-0000-4000-8000-000000000002';
 
 describe('AgentRuntime', () => {
+  it('keeps a large selected range in the session without putting every ID in a message', async () => {
+    const f = await fixture([finish]);
+    const assetIds = Array.from({ length: 1200 }, (_, index) => `asset-${index}`);
+    const session = f.runtime.create(assetIds);
+    f.runtime.send(session.id, '扫描重复照片', assetIds);
+    await vi.waitFor(() => expect(f.runtime.get(session.id).status).toBe('completed'), { timeout: 5000, interval: 10 });
+    const completed = f.runtime.get(session.id);
+    expect(completed.assetIds).toEqual(assetIds);
+    expect(completed.messages.find((message) => message.role === 'user')?.assetIds).toHaveLength(500);
+  });
   it('does not reuse diagnosis and plans from a completed objective', async () => {
     const f = await fixture([action('vision.inspect', { assetIds: ['a'], goal: '明亮通透' }), action('runtime.plan', { goal: '明亮通透', steps: ['保留肤质'], acceptance: ['自然'] }), finish]);
     f.runtime.send(f.session.id, '明亮通透'); await f.wait('completed');
@@ -84,12 +99,24 @@ describe('AgentRuntime', () => {
   it('uses observations and real parameters rather than keyword rules', async () => {
     const f = await fixture([action('metadata.update', { assetIds: ['a'], rating: 5 }), finish]);
     f.runtime.send(f.session.id, '五星');
-    const s = await f.wait('completed');
+    let s = await f.wait('awaiting_approval');
+    expect(f.updateMetadata).not.toHaveBeenCalled();
+    await f.runtime.control(s.id, 'approve', s.calls[0]!.id);
+    s = await f.wait('completed');
     expect(f.updateMetadata).toHaveBeenCalledWith({ assetIds: ['a'], rating: 5 });
     expect(s.calls[0]?.status).toBe('done');
     expect(f.next.mock.calls).toHaveLength(2);
     expect(s.messages.some((m) => m.role === 'tool' && m.detail?.includes('5'))).toBe(true);
     expect(f.tasks.list()).toHaveLength(0);
+  });
+  it('requires explicit approval before metadata and tag writes', async () => {
+    const f = await fixture([action('metadata.update', { assetIds: ['a'], rating: 5 }), finish]);
+    f.runtime.send(f.session.id, '分析后给推荐照片打五星');
+    const pending = await f.wait('awaiting_approval');
+    expect(pending.calls[0]?.arguments).toMatchObject({ assetIds: ['a'], rating: 5 });
+    await f.runtime.control(pending.id, 'reject', pending.calls[0]!.id);
+    await f.wait('completed');
+    expect(f.updateMetadata).not.toHaveBeenCalled();
   });
   it('retries malformed model actions within a bounded protocol budget', async () => {
     const f = await fixture([finish]);
@@ -103,6 +130,8 @@ describe('AgentRuntime', () => {
   it('rejects out of scope writes, unknown tools and invalid parameters without side effects', async () => {
     const f = await fixture([action('metadata.update', { assetIds: ['other'], rating: 5 }), action('shell.run', {}), action('metadata.update', { assetIds: ['a'], rating: 99 }), finish]);
     f.runtime.send(f.session.id, '处理选中图片');
+    const pending = await f.wait('awaiting_approval');
+    await f.runtime.control(pending.id, 'approve', pending.calls[0]!.id);
     const s = await f.wait('completed');
     expect(f.updateMetadata).not.toHaveBeenCalled();
     expect(s.calls[0]?.status).toBe('error');
@@ -112,6 +141,8 @@ describe('AgentRuntime', () => {
     const f = await fixture([{ type: 'ask', text: '请提供必须保留的文字。' }, action('metadata.update', { assetIds: ['a'], favorite: true }), finish]);
     f.runtime.send(f.session.id, '保留特定文字'); await f.wait('awaiting_input');
     f.runtime.send(f.session.id, '保留招牌');
+    const pending = await f.wait('awaiting_approval');
+    await f.runtime.control(pending.id, 'approve', pending.calls[0]!.id);
     const s = await f.wait('completed');
     expect(s.messages.filter((m) => m.role === 'user').map((m) => m.text)).toEqual(['保留特定文字', '保留招牌']);
   });
@@ -158,10 +189,13 @@ describe('AgentRuntime', () => {
     release(); await pausing;
     expect(f.updateMetadata).not.toHaveBeenCalled();
     await f.runtime.control(f.session.id, 'resume'); await f.wait('completed');
+    expect(f.updateMetadata).not.toHaveBeenCalled();
   });
   it('persists waits and resumes after reopening without repeating completed writes', async () => {
     const f = await fixture([action('metadata.update', { assetIds: ['a'], rating: 4 }), action('runtime.wait', { seconds: 1 }), finish]);
-    f.runtime.send(f.session.id, '先评分，等一秒再结束'); await f.wait('waiting');
+    f.runtime.send(f.session.id, '先评分，等一秒再结束');
+    const pending = await f.wait('awaiting_approval'); await f.runtime.control(pending.id, 'approve', pending.calls[0]!.id);
+    await f.wait('waiting');
     await f.runtime.stop(); f.runtime.close();
     const second = new AgentRuntime(new AgentStore(f.db), { next: f.next }, f.defaults);
     f.item.runtime = second;
@@ -224,6 +258,7 @@ describe('AgentRuntime', () => {
       .mockImplementationOnce(async () => { throw new Error('Agent 模型请求失败（HTTP 503）'); })
       .mockImplementation(async () => finish);
     f.runtime.send(f.session.id, '评分');
+    const pending = await f.wait('awaiting_approval'); await f.runtime.control(pending.id, 'approve', pending.calls[0]!.id);
     const failed = await f.wait('failed');
     expect(failed.error).toContain('503');
     expect(failed.calls[0]?.status).toBe('done');
@@ -238,7 +273,8 @@ describe('AgentRuntime', () => {
       catalog: { listAssetPage: ({ assetIds }: { assetIds: string[] }) => ({ items: assetIds.map((id) => ({ id })) }) } as never,
       providers: { list: async () => [{ id: providerId, enabled: true, purpose: 'vision' }] } as never,
       analysis: { list: () => [] }, generation: { list: () => [] }, files: {} as never,
-      tasks: f.tasks, wake: vi.fn(), changed: vi.fn(), inspect: vi.fn()
+      tasks: f.tasks, wake: vi.fn(), changed: vi.fn(), inspect: vi.fn(),
+      localImages: { inspect: vi.fn(async () => ({ items: [], unavailable: [] })), scanSimilar: vi.fn(), scanPage: vi.fn(), scanMembers: vi.fn(), scanUnavailable: vi.fn(), rankCandidates: vi.fn() }
     });
     await f.runtime.stop(); f.runtime.close();
     const runtime = new AgentRuntime(new AgentStore(f.db), { next: f.next }, visionProvider); f.item.runtime = runtime;
@@ -267,6 +303,22 @@ describe('AgentRuntime', () => {
     expect(f.tasks.list()).toHaveLength(0);
     expect(call.taskIds).toHaveLength(0);
     expect(save).not.toHaveBeenCalled();
+  });
+  it('lets the agent choose a collection comparison without automatically splitting it', async () => {
+    const f = await fixture([finish]);
+    const s = f.runtime.get(f.session.id);
+    const assetIds = Array.from({ length: 450 }, (_, index) => `asset-${index}`);
+    s.assetIds = assetIds;
+    const call = { id: randomUUID(), name: 'jobs.submit', arguments: {}, status: 'executing' as const, approved: false, taskIds: [], resultIds: [], wakeAt: null, result: null };
+    const execute = f.defaults.find((tool) => tool.name === 'jobs.submit')!;
+    const context = { session: s, call, signal: new AbortController().signal, save: vi.fn() };
+    await expect(execute.execute({ kind: 'collection-analysis', assetIds, providerProfileId: visionProviderId }, context)).rejects.toThrow('200');
+    expect(f.tasks.list()).toHaveLength(0);
+    const selected = assetIds.slice(35, 115);
+    const result = await execute.execute({ kind: 'collection-analysis', assetIds: selected, providerProfileId: visionProviderId }, context);
+    expect(result).toEqual({ waiting: true });
+    expect(f.tasks.list()).toHaveLength(1);
+    expect(f.tasks.list()[0]?.payload.assetIds).toEqual(selected);
   });
   it('requires inspection and scope for every composition input before enqueueing', async () => {
     const f = await fixture([finish]);

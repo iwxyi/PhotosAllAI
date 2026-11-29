@@ -1158,6 +1158,7 @@ function Sidebar({
   onDropAssets,
   onImportExternalMedia,
   onSyncXmp,
+  onStartSmartAnalysis,
   onSelectTag,
   isDemo
 }: {
@@ -1189,6 +1190,7 @@ function Sidebar({
   onDropAssets?: (folderId: string, assetIds: string[], copy: boolean) => Promise<void>;
   onImportExternalMedia: (paths: string[], folderId: string) => Promise<void>;
   onSyncXmp: (input: { direction: 'read' | 'write'; folderIds: string[] }) => Promise<{ processed: number; updated: number; skipped: number; failed: number }>;
+  onStartSmartAnalysis: (text: string) => void;
   onSelectTag: (tagId: string | null) => void;
   isDemo: boolean;
 }): React.JSX.Element {
@@ -1505,6 +1507,11 @@ function Sidebar({
           {folderContextMenu && contextFolder && <div className={`folder-context-menu${folderContextMenu.x > window.innerWidth / 2 ? ' is-left' : ''}`} role="menu" aria-label={`文件夹菜单 ${contextFolder.name}`} style={{ left: Math.min(folderContextMenu.x, Math.max(8, window.innerWidth - 224)), top: Math.min(folderContextMenu.y, Math.max(8, window.innerHeight - 420)) }} onPointerDown={(event) => event.stopPropagation()}>
             <div className="folder-menu-title"><Folder size={14} /><span>{contextFolders.length > 1 ? `${contextFolders.length} 个文件夹` : contextFolder.name}</span></div>
             <button type="button" role="menuitem" onClick={() => { onSelectFolder(contextFolder.id); setFolderContextMenu(null); }}><GalleryHorizontalEnd size={14} /><span>在图库中显示</span></button>
+            <details className="metadata-context-submenu"><summary><Sparkles size={14} /><span>智能分析</span><ChevronRight size={13} /></summary><div className="filmstrip-submenu">
+              <button type="button" role="menuitem" onClick={() => { onStartSmartAnalysis(`请在文件夹 ${contextFolder.name}（folderId: ${contextFolder.id}）中进行本地相似图片扫描。跨完整范围归并重复和近似图，报告覆盖量、不可读项和分组；提供可复核结果，不修改图库。`); setFolderContextMenu(null); }}><Copy size={14} /><span>查找重复与相似照片</span></button>
+              <button type="button" role="menuitem" onClick={() => { onStartSmartAnalysis(`请在文件夹 ${contextFolder.name}（folderId: ${contextFolder.id}）中筛选技术候选。覆盖全文件夹，利用本地曝光剪切、细节和近重复指标缩小候选，再用视觉模型复核候选；不要把技术分数当审美排名。先展示可复核建议，不改元数据。`); setFolderContextMenu(null); }}><Star size={14} /><span>筛选优秀候选</span></button>
+              <button type="button" role="menuitem" onClick={() => { onStartSmartAnalysis(`请在文件夹 ${contextFolder.name}（folderId: ${contextFolder.id}）中按语义目标做视觉分析。先询问我想查找的场景、人物动作或内容，再遍历整个范围，并给出带图片和理由的可复核结果；不自动修改元数据。`); setFolderContextMenu(null); }}><Bot size={14} /><span>查找场景、动作或人物</span></button>
+            </div></details>
             <button type="button" role="menuitem" disabled={isDemo || folderActionBusy} onClick={() => void createFolder(contextFolder.id)}><FolderPlus size={14} /><span>创建子文件夹</span></button>
             <button type="button" role="menuitem" disabled={isDemo} onClick={() => startFolderRename(contextFolder)}><FilePenLine size={14} /><span>重命名</span><MenuShortcut keys="F2" /></button>
             <button type="button" role="menuitem" disabled={isDemo || folderActionBusy} onClick={async () => { setFolderActionBusy(true); try { const revealed = await onRevealFolder(contextFolder.id); setFolderActionNotice(revealed ? '已在文件管理器中显示文件夹。' : '文件夹当前不可访问。'); } catch { setFolderActionNotice('无法打开文件管理器，请检查文件夹权限或磁盘连接。'); } finally { setFolderActionBusy(false); setFolderContextMenu(null); } }}><FolderOpen size={14} /><span>{FILE_MANAGER_LABEL}</span></button>
@@ -1524,6 +1531,11 @@ function Sidebar({
         {albumContextMenu && contextAlbum && <div className="folder-context-menu album-context-menu" role="menu" aria-label={`相册菜单 ${contextAlbum.name}`} style={{ left: Math.min(albumContextMenu.x, Math.max(8, window.innerWidth - 224)), top: Math.min(albumContextMenu.y, Math.max(8, window.innerHeight - 150)) }} onPointerDown={(event) => event.stopPropagation()}>
           <div className="folder-menu-title"><FolderHeart size={14} /><span>{contextAlbum.name}</span></div>
           <button type="button" role="menuitem" onClick={() => { onSelectAlbum(contextAlbum.id); setAlbumContextMenu(null); }}><GalleryHorizontalEnd size={14} /><span>在图库中显示</span></button>
+          <details className="metadata-context-submenu"><summary><Sparkles size={14} /><span>智能分析</span><ChevronRight size={13} /></summary><div className="filmstrip-submenu">
+            <button type="button" role="menuitem" onClick={() => { onStartSmartAnalysis(`请在相册 ${contextAlbum.name}（albumId: ${contextAlbum.id}）中进行本地相似图片扫描。跨完整范围归并重复和近似图，报告覆盖量、不可读项和分组；提供可复核结果，不修改图库。`); setAlbumContextMenu(null); }}><Copy size={14} /><span>查找重复与相似照片</span></button>
+            <button type="button" role="menuitem" onClick={() => { onStartSmartAnalysis(`请在相册 ${contextAlbum.name}（albumId: ${contextAlbum.id}）中筛选技术候选。覆盖全相册，利用本地曝光剪切、细节和近重复指标缩小候选，再用视觉模型复核候选；不要把技术分数当审美排名。先展示可复核建议，不改元数据。`); setAlbumContextMenu(null); }}><Star size={14} /><span>筛选优秀候选</span></button>
+            <button type="button" role="menuitem" onClick={() => { onStartSmartAnalysis(`请在相册 ${contextAlbum.name}（albumId: ${contextAlbum.id}）中按语义目标做视觉分析。先询问我想查找的场景、人物动作或内容，再遍历整个范围，并给出带图片和理由的可复核结果；不自动修改元数据。`); setAlbumContextMenu(null); }}><Bot size={14} /><span>查找场景、动作或人物</span></button>
+          </div></details>
           <button type="button" role="menuitem" onClick={() => { setEditingAlbumId(contextAlbum.id); setAlbumName(contextAlbum.name); setAlbumManagerOpen(true); setAlbumContextMenu(null); }}><FilePenLine size={14} /><span>重命名相册…</span></button>
           <span className="folder-menu-separator" />
           <button className="is-danger" type="button" role="menuitem" onClick={() => { setAlbumDeleteCandidate(contextAlbum); setAlbumContextMenu(null); }}><Trash2 size={14} /><span>删除相册…</span></button>
@@ -3288,6 +3300,7 @@ type LibraryWorkspaceProps = {
   onAddAssetsToWorkflow: (ids: string[]) => void;
   onAddAssetsToAgent?: (ids: string[]) => void;
   onAddAssetsToBatch?: (ids: string[]) => void;
+  onStartSmartAnalysis?: (text: string, assetIds?: string[]) => void;
 };
 
 function LibraryWorkspace(props: LibraryWorkspaceProps): React.JSX.Element {
@@ -4179,6 +4192,7 @@ function PopulatedLibraryWorkspace(props: PopulatedLibraryWorkspaceProps): React
     onSelectionChange,
     onRefreshCatalog,
     onAddAssetsToAgent,
+    onStartSmartAnalysis,
     onAddAssetsToBatch
   } = props;
   const [viewerToolbarHost, setViewerToolbarHost] = useState<HTMLDivElement | null>(null);
@@ -5006,7 +5020,7 @@ function PopulatedLibraryWorkspace(props: PopulatedLibraryWorkspaceProps): React
         <button type="button" role="menuitem" onClick={() => { void favoriteSelection(![...selection.selectedIds].every((id) => availablePhotos.find((photo) => photo.id === id)?.favorite)); setPhotoContextMenu(null); }}><Heart size={14} /><span>{[...selection.selectedIds].every((id) => availablePhotos.find((photo) => photo.id === id)?.favorite) ? '取消收藏' : '添加到收藏'}</span><MenuShortcut keys="B" /></button>
         <button type="button" role="menuitem" onClick={() => { setTagEditorOpen(true); setPhotoContextMenu(null); }}><Tags size={14} /><span>添加标签…</span></button>
         <span className="folder-menu-separator" />
-        <button type="button" role="menuitem" onClick={() => { void analyzeSelection(); setPhotoContextMenu(null); }}><Sparkles size={14} /><span>AI 分析{selection.selectedIds.size > 1 ? ` ${selection.selectedIds.size} 张` : ''}</span><MenuShortcut keys={aiShortcut('A')} /></button>
+        <details className="metadata-context-submenu"><summary><Sparkles size={14} /><span>智能分析</span><ChevronRight size={13} /></summary><div className="filmstrip-submenu"><button type="button" role="menuitem" onClick={() => { void analyzeSelection(); setPhotoContextMenu(null); }}><Sparkles size={14} /><span>AI 视觉分析{selection.selectedIds.size > 1 ? ` ${selection.selectedIds.size} 张` : ''}</span><MenuShortcut keys={aiShortcut('A')} /></button><button type="button" role="menuitem" onClick={() => { const ids = selection.selectedIds.size > 0 ? [...selection.selectedIds] : [selected.id]; onStartSmartAnalysis?.(`请对选中的 ${ids.length} 张照片进行本地相似图片扫描和技术候选筛查。需要语义判断时再使用视觉模型。先展示带图片和理由的可复核建议，不要立即修改星级、旗标或标签。`, ids); setPhotoContextMenu(null); }}><Bot size={14} /><span>本地筛查与 Agent 复核</span></button><button type="button" role="menuitem" onClick={() => { const ids = selection.selectedIds.size > 0 ? [...selection.selectedIds] : [selected.id]; onStartSmartAnalysis?.(`请分析选中的 ${ids.length} 张照片。先询问我希望识别的场景、动作或人物特征，再按目标调用视觉分析；给出带图片与理由的可复核结果，不修改元数据。`, ids); setPhotoContextMenu(null); }}><Search size={14} /><span>按场景、动作或人物查找</span></button></div></details>
         <button type="button" role="menuitem" onClick={() => { onAddAssetsToAgent?.(selection.selectedIds.size > 0 ? [...selection.selectedIds] : [selected.id]); setPhotoContextMenu(null); }}><Bot size={14} /><span>加入 Agent 批处理{selection.selectedIds.size > 1 ? `（${selection.selectedIds.size} 张）` : ''}</span></button>
         <button type="button" role="menuitem" onClick={() => { onAddAssetsToBatch?.(selection.selectedIds.size > 0 ? [...selection.selectedIds] : [selected.id]); setPhotoContextMenu(null); }}><Sparkles size={14} /><span>加入 AI 批量修图{selection.selectedIds.size > 1 ? `（${selection.selectedIds.size} 张）` : ''}</span><MenuShortcut keys={aiShortcut('B')} /></button>
         {!photoContextMenu.resultId && <button type="button" role="menuitem" disabled={generationProfiles.length === 0} onClick={() => { void generateSelection({ providerProfileId: generationProfiles[0]!.id, template: null, count: 1, instruction: '', disabledActionIds: new Set() }); setPhotoContextMenu(null); }}><WandSparkles size={14} /><span>按默认方案生成</span><MenuShortcut keys={aiShortcut('G')} /></button>}
@@ -7005,6 +7019,7 @@ export function App(): React.JSX.Element {
   const [globalTaskCounts, setGlobalTaskCounts] = useState<Pick<TaskPage, 'activeCount' | 'queuedCount' | 'failedCount' | 'pausedCount'>>({ activeCount: 0, queuedCount: 0, failedCount: 0, pausedCount: 0 });
   const [taskDrawerOpen, setTaskDrawerOpen] = useState(false);
   const [dockGroups, setDockGroups] = useState<DockGroups>(readDockGroups);
+  const [agentLaunchRequest, setAgentLaunchRequest] = useState<{ id: string; text: string; assetIds: string[] } | null>(null);
   useEffect(() => {
     try { window.localStorage.setItem('photoallisai.dock-groups.v1', JSON.stringify(dockGroups)); } catch { /* Keep the in-memory dock layout. */ }
   }, [dockGroups]);
@@ -7947,7 +7962,8 @@ export function App(): React.JSX.Element {
     onOpenTemplates: () => openWorkspaceTab('templates'),
     onAddAssetsToWorkflow: (ids) => { addAssetsToWorkflow(ids); openWorkspaceTab('batch'); },
     onAddAssetsToAgent: (ids) => { addAssetsToWorkflow(ids); addDockPanel('agent', 'right'); setPanelVisibility((current) => ({ ...current, right: true })); },
-    onAddAssetsToBatch: (ids) => { addAssetsToWorkflow(ids); openWorkspaceTab('batch'); }
+    onAddAssetsToBatch: (ids) => { addAssetsToWorkflow(ids); openWorkspaceTab('batch'); },
+    onStartSmartAnalysis: (text, assetIds = []) => { setAgentLaunchRequest({ id: crypto.randomUUID(), text, assetIds }); addDockPanel('agent', 'right'); setPanelVisibility((current) => ({ ...current, right: true })); }
   };
   const openViewer = async (assetId: string, assetIds?: string[], options: ViewerOpenOptions = {}) => {
     const request = ++viewerRequest.current;
@@ -8068,10 +8084,10 @@ export function App(): React.JSX.Element {
     }
   };
 
-  const navigationPanel = <Sidebar folders={catalogFolders} albums={catalogAlbums} smartCollections={catalogSmartCollections} totalCount={catalogTotal} selectedFolderId={selectedFolderId} selectedFolderIds={selectedFolderIds} selectedAlbumId={selectedAlbumId} selectedSmartCollection={selectedSmartCollection} allPhotosSelected={!selectedFolderId && !selectedAlbumId && !selectedSmartCollection && !selectedTagId && !favoriteOnly && !searchDraft.trim() && photoFilters.mediaType === 'all' && !photoFilters.minimumRating && photoFilters.flags.length === 0 && photoFilters.colors.length === 0} tags={catalogTags} selectedTagId={selectedTagId} navigationLoading={navigationLoading} onSelectFolder={workspaceProps.onSelectFolder} onSelectFolders={workspaceProps.onSelectFolders} onSelectAlbum={workspaceProps.onSelectAlbum} onSelectSmartCollection={workspaceProps.onSelectSmartCollection} onSelectAllPhotos={() => { workspaceProps.onSelectFolder(null); setSelectedTagId(null); setFavoriteOnly(false); setSearchDraft(''); setSearchQuery(''); setPhotoFilters((current) => ({ ...current, mediaType: 'all', minimumRating: null, flags: [], colors: [] })); }} onRefreshAlbums={refreshCatalog} onImportFolders={importFolders} onRelinkFolder={relinkFolder} onSynchronizeFolder={synchronizeFolder} onSyncXmp={syncFolderXmp} onRevealFolder={revealFolder} onUnregisterFolder={unregisterFromNavigation} onTrashFolders={trashFoldersFromNavigation} onMoveFolder={moveFolder} onDropAssets={dropAssetsFromNavigation} onImportExternalMedia={async (paths, folderId) => importExternalMedia(paths, folderId)} onSelectTag={setSelectedTagId} isDemo={isDemo} />;
+  const navigationPanel = <Sidebar folders={catalogFolders} albums={catalogAlbums} smartCollections={catalogSmartCollections} totalCount={catalogTotal} selectedFolderId={selectedFolderId} selectedFolderIds={selectedFolderIds} selectedAlbumId={selectedAlbumId} selectedSmartCollection={selectedSmartCollection} allPhotosSelected={!selectedFolderId && !selectedAlbumId && !selectedSmartCollection && !selectedTagId && !favoriteOnly && !searchDraft.trim() && photoFilters.mediaType === 'all' && !photoFilters.minimumRating && photoFilters.flags.length === 0 && photoFilters.colors.length === 0} tags={catalogTags} selectedTagId={selectedTagId} navigationLoading={navigationLoading} onSelectFolder={workspaceProps.onSelectFolder} onSelectFolders={workspaceProps.onSelectFolders} onSelectAlbum={workspaceProps.onSelectAlbum} onSelectSmartCollection={workspaceProps.onSelectSmartCollection} onSelectAllPhotos={() => { workspaceProps.onSelectFolder(null); setSelectedTagId(null); setFavoriteOnly(false); setSearchDraft(''); setSearchQuery(''); setPhotoFilters((current) => ({ ...current, mediaType: 'all', minimumRating: null, flags: [], colors: [] })); }} onRefreshAlbums={refreshCatalog} onImportFolders={importFolders} onRelinkFolder={relinkFolder} onSynchronizeFolder={synchronizeFolder} onSyncXmp={syncFolderXmp} onStartSmartAnalysis={(text) => workspaceProps.onStartSmartAnalysis?.(text)} onRevealFolder={revealFolder} onUnregisterFolder={unregisterFromNavigation} onTrashFolders={trashFoldersFromNavigation} onMoveFolder={moveFolder} onDropAssets={dropAssetsFromNavigation} onImportExternalMedia={async (paths, folderId) => importExternalMedia(paths, folderId)} onSelectTag={setSelectedTagId} isDemo={isDemo} />;
   const renderDockPanel = (panel: DockPanelId) => {
     if (panel === 'navigation') return navigationPanel;
-    if (panel === 'agent') return <AgentDockPanel selectedIds={contextSelectedIds} photos={contextPhotos} onOpenResult={(result, results, assetIds) => { void openViewer(result.assetId, assetIds, { resultId: result.id, results }); }} onOpenAsset={(assetId, assetIds) => { void openViewer(assetId, assetIds); }} onClose={() => hideDockPanel('agent')} onCollapse={() => setPanelVisibility((current) => ({ ...current, [dockGroups.left.includes('agent') ? 'left' : 'right']: false }))} onMove={() => moveDockPanel('agent', 'right', 'details')} />;
+    if (panel === 'agent') return <AgentDockPanel selectedIds={contextSelectedIds} photos={contextPhotos} launchRequest={agentLaunchRequest} onOpenResult={(result, results, assetIds) => { void openViewer(result.assetId, assetIds, { resultId: result.id, results }); }} onOpenAsset={(assetId, assetIds) => { void openViewer(assetId, assetIds); }} onClose={() => hideDockPanel('agent')} onCollapse={() => setPanelVisibility((current) => ({ ...current, [dockGroups.left.includes('agent') ? 'left' : 'right']: false }))} onMove={() => moveDockPanel('agent', 'right', 'details')} />;
     if (panel === 'details') return (catalogReady || viewerPhoto || quickPhoto) && globalFocusPhoto ? <GlobalDetailsPanel photo={globalFocusPhoto} displayedFile={viewerPhoto && viewerDisplayedFile && (viewerDisplayedFile.kind === 'result' ? viewerDisplayedFile.result.assetId === viewerPhoto.id : viewerDisplayedFile.photo.id === viewerPhoto.id || viewerPhoto.workflow?.members.some((member) => member.asset.id === viewerDisplayedFile.photo.id)) ? viewerDisplayedFile : undefined} /> : null;
     return <GlobalAiPanel onOpenBatch={() => openWorkspaceTab('batch')} photo={globalFocusPhoto} selectedIds={contextSelectedIds} isDemo={isDemo} workspaceTab={activeTab} onOpenTemplates={() => openWorkspaceTab('templates')} onAddAssetsToWorkflow={addAssetsToWorkflow} onAddAssetsAsReferences={addAssetsAsReferences} currentWorkflowItemId={currentWorkflowItemId && (workflowAssetIds.includes(currentWorkflowItemId) || workflowPromptItems.some((item) => item.id === currentWorkflowItemId)) ? currentWorkflowItemId : null} referenceNotice={referenceNotice} workflowAssetIds={workflowAssetIds} tasks={globalTasks} workflowRules={workflowRules} onWorkflowRulesChange={setWorkflowRules} workflowTemplateId={workflowTemplateId} onWorkflowTemplateChange={setWorkflowTemplateId} />;
   };

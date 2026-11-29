@@ -31,7 +31,7 @@ export function createAgentProgramTools(d: {
     run: (a: z.output<T>, c: AgentToolContext) => unknown | Promise<unknown>): AgentTool => ({ name, description, schema, approval, replayable,
       execute: async (raw, c) => ({ result: await run(schema.parse(raw), c) }) });
   const ids = z.array(z.string().min(1)).min(1).max(500);
-  const selectFolderBatch = (folderId: string, c: AgentToolContext, next = false) => {
+  const selectFolderBatch = (folderId: string, c: AgentToolContext, next = false, batchSize = 100) => {
     const folder = d.catalog.listFolders().find((item) => item.id === folderId);
     if (!folder) throw new Error('FOLDER_NOT_FOUND');
     if (next && c.session.folderScope?.folderId !== folderId) throw new Error('没有可继续的文件夹范围，请先选择该文件夹');
@@ -45,9 +45,9 @@ export function createAgentProgramTools(d: {
     }
     const snapshot = next ? c.session.folderScope!.assetIds : d.catalog.listAssetIdsInFolder(folderId).sort();
     const start = next ? c.session.folderScope!.nextIndex : 0;
-    const batchSize = 100;
+    const batch = next ? (c.session.folderScope!.batch ?? 1) + 1 : 1;
     const assetIds = snapshot.slice(start, start + batchSize);
-    if (next && !assetIds.length) return { folderId, folderName: folder.name, assetIds: [], added: 0, batch: Math.ceil(start / batchSize), total: snapshot.length, selectedBefore: start, remaining: 0, hasNext: false };
+    if (next && !assetIds.length) return { folderId, folderName: folder.name, assetIds: [], added: 0, batch: batch - 1, total: snapshot.length, selectedBefore: start, remaining: 0, hasNext: false };
     if (snapshot.length <= batchSize && !next) {
       const merged = [...new Set([...c.session.assetIds, ...assetIds])];
       if (merged.length > 500) throw new Error('合并后的会话范围超过 500 张，请先在新会话中选择该文件夹');
@@ -55,11 +55,11 @@ export function createAgentProgramTools(d: {
       c.session.folderScope = undefined;
     } else {
       c.session.assetIds = assetIds;
-      c.session.folderScope = { folderId, assetIds: snapshot, nextIndex: start + assetIds.length };
+      c.session.folderScope = { folderId, assetIds: snapshot, nextIndex: start + assetIds.length, batch };
       if (next) { c.session.turns = 0; c.session.outputs = 0; }
     }
     c.save();
-    return { folderId, folderName: folder.name, assetIds, added: assetIds.length, batch: Math.floor(start / batchSize) + 1, total: snapshot.length,
+    return { folderId, folderName: folder.name, assetIds, added: assetIds.length, batch, total: snapshot.length,
       selectedBefore: start, remaining: snapshot.length - start - assetIds.length, hasNext: start + assetIds.length < snapshot.length };
   };
   const scope = (assetIds: string[], c: AgentToolContext) => {
@@ -179,7 +179,26 @@ export function createAgentProgramTools(d: {
       if (d.catalog.listAssetPage({ assetIds: all, workflow: false, limit: 500 }).items.length !== all.length) throw new Error('图片不存在');
       c.session.assetIds = all; c.save(); return { assetIds: all };
     }),
-    define('scope.folder', '选择已关联文件夹及子文件夹。超过 100 张时每批 100 张；处理并验收当前批次后以相同 folderId 和 next=true 获取下一批，直到 hasNext=false。', z.object({ folderId: z.string().min(1), next: z.boolean().optional() }).strict(), false, true, (a, c) => selectFolderBatch(a.folderId, c, a.next)),
+    define('scope.page', '按页读取当前会话的完整图片范围。用于多选超过 500 张的图片；offset 从 0 开始，limit 最大 100。逐页处理并保留跨页比较所需的候选，不要把不同页的局部排名当作全局结果。', z.object({ offset: z.number().int().nonnegative().default(0), limit: z.number().int().min(1).max(100).default(100) }).strict(), false, true, (a, c) => {
+      const assetIds = c.session.assetIds.slice(a.offset, a.offset + a.limit);
+      const items = assetIds.length ? d.catalog.listAssetPage({ assetIds, workflow: false, limit: a.limit }).items : [];
+      return { offset: a.offset, total: c.session.assetIds.length, assetIds: items.map((item) => item.id),
+        items: items.map((item) => ({ assetId: item.id, fileName: item.fileName })),
+        nextOffset: a.offset + assetIds.length < c.session.assetIds.length ? a.offset + assetIds.length : null };
+    }),
+    define('scope.replace', '用 catalog.search 查询到的下一段图片替换当前工作范围，适合相册、筛选结果等超过 500 张的列表。仅改变本次会话的工作图片；须先处理完当前范围的待检生成结果。', z.object({ assetIds: ids, reason: z.string().min(1).max(2000) }).strict(), false, true, (a, c) => {
+      const generated = c.session.calls.filter((call) => call.status === 'done' && call.resultIds.length &&
+        (call.arguments.assetIds as string[] | undefined)?.some((id) => c.session.assetIds.includes(id)));
+      const inspected = new Set(c.session.calls.filter((call) => call.name === 'vision.inspect' && call.status === 'done')
+        .flatMap((call) => call.arguments.resultIds as string[] | undefined ?? []));
+      if (generated.some((call) => call.resultIds.some((id) => !inspected.has(id)))) throw new Error('请先检查当前范围所有生成结果');
+      if (d.catalog.listAssetPage({ assetIds: a.assetIds, workflow: false, limit: 500 }).items.length !== a.assetIds.length) throw new Error('图片不存在');
+      c.session.assetIds = a.assetIds;
+      c.session.folderScope = undefined;
+      c.save();
+      return { assetIds: a.assetIds, selected: a.assetIds.length };
+    }),
+    define('scope.folder', '按需读取已关联文件夹及子文件夹中的下一段图片。batchSize 可按任务选择 1–200，默认 100；返回已选数量、剩余数量及 hasNext。处理当前范围后用相同 folderId、next=true 继续，直到 hasNext=false；每次可调整 batchSize。', z.object({ folderId: z.string().min(1), next: z.boolean().optional(), batchSize: z.number().int().min(1).max(200).optional() }).strict(), false, true, (a, c) => selectFolderBatch(a.folderId, c, a.next, a.batchSize)),
     define('catalog.stats', '图库图片总数和离线数量。', z.object({}).strict(), false, true, () => d.catalog.getStats()),
     define('tags.list', '读取图库标签。', z.object({}).strict(), false, true, () => d.catalog.listTags()),
     define('collections.list', '读取智能集合及其筛选规则。', z.object({}).strict(), false, true, () => d.catalog.listSmartCollections()),
