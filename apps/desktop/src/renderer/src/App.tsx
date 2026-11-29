@@ -1,6 +1,8 @@
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { ViewerToolbar } from './viewer-toolbar';
+import { VideoEditor } from './video-editor';
+import { setActiveAssetDragIds } from './asset-drag-session';
 import { SmartCollectionEditor } from './smart-collection-editor';
 import { AgentPanel } from './agent-panel';
 import { useTransientNotice } from './use-transient-notice';
@@ -68,6 +70,7 @@ import {
   ChevronRight,
   CircleAlert,
   Clock3,
+  Clapperboard,
   Columns2,
   PanelsTopLeft,
   Command,
@@ -204,6 +207,7 @@ function finishPhotoDrag(): void {
   activePhotoDragPreview?.remove();
   activePhotoDragPreview = null;
   activePhotoDragIds = null;
+  setActiveAssetDragIds(null);
 }
 
 // Electron's native file drag can omit custom MIME types on macOS and Windows.
@@ -235,6 +239,7 @@ function preparePhotoDrag(event: React.DragEvent, photo: Photo, selection: Selec
   const assetIds = selection.selectedIds.has(photo.id) ? [...selection.selectedIds] : [photo.id];
   finishPhotoDrag();
   activePhotoDragIds = assetIds;
+  setActiveAssetDragIds(assetIds);
   event.dataTransfer.effectAllowed = 'copyMove';
   event.dataTransfer.setData('application/x-photoallisai-assets', JSON.stringify(assetIds));
   event.dataTransfer.setData('text/plain', assetIds.length === 1 ? photo.fileName : `${assetIds.length} 张照片`);
@@ -838,7 +843,7 @@ function shortcutBlocked(event: KeyboardEvent, allowRepeat = false): boolean {
 type ShortcutScope = 'global' | 'catalog' | 'viewer' | 'workflow';
 type ShortcutAction =
   | 'selectAll' | 'clearSelection' | 'openViewer' | 'toggleFavorite' | 'rename'
-  | 'gridView' | 'listView' | 'fitViewer' | 'actualViewer' | 'showOriginal'
+  | 'gridView' | 'listView' | 'fitViewer' | 'actualViewer' | 'showOriginal' | 'editVideo'
   | 'nextPhoto' | 'previousPhoto' | 'setPicked' | 'setRejected' | 'clearFlag'
   | 'rate0' | 'rate1' | 'rate2' | 'rate3' | 'rate4' | 'rate5'
   | 'analyze' | 'generate' | 'addToWorkflow' | 'togglePanels' | 'toggleLeftPanel' | 'toggleRightPanel';
@@ -858,6 +863,7 @@ const shortcutDefinitions: ShortcutDefinition[] = [
   { action: 'fitViewer', scope: 'viewer', label: '适应窗口', description: '将照片适应看图窗口', defaultValue: 'F' },
   { action: 'actualViewer', scope: 'viewer', label: '实际像素', description: '切换实际像素显示', defaultValue: 'Z' },
   { action: 'showOriginal', scope: 'viewer', label: '临时查看原图', description: '按住查看原图或前一版本', defaultValue: 'O' },
+  { action: 'editVideo', scope: 'viewer', label: '编辑视频', description: '打开视频编辑标签页', defaultValue: 'D' },
   { action: 'setPicked', scope: 'catalog', label: '标记留用', description: '将选中照片标记为留用', defaultValue: 'P' },
   { action: 'setRejected', scope: 'catalog', label: '标记排除', description: '将选中照片标记为排除', defaultValue: 'X' },
   { action: 'clearFlag', scope: 'catalog', label: '清除旗标', description: '清除选中照片的旗标', defaultValue: 'U' },
@@ -928,6 +934,7 @@ type CatalogColumn = typeof catalogColumns[number]['id'];
 
 const tabs: { id: Exclude<WorkspaceTab, `task:${string}`>; label: string; icon: typeof Image }[] = [
   { id: 'library', label: '图库', icon: LibraryBig },
+  { id: 'video-editor', label: '视频编辑', icon: Clapperboard },
   { id: 'batch', label: '图片生成', icon: Sparkles },
   { id: 'templates', label: '提示词模板', icon: WandSparkles },
   { id: 'tasks', label: '任务中心', icon: Clock3 },
@@ -2281,6 +2288,16 @@ function Viewer({
   const [videoVolume, setVideoVolume] = useState(.8);
   const [videoFullscreen, setVideoFullscreen] = useState(false);
   useEffect(() => {
+    if (mediaTypeForFormat(photo.format) !== 'video' || photo.temporary) return;
+    const openEditor = (event: KeyboardEvent) => {
+      if (shortcutBlocked(event) || event.metaKey || event.ctrlKey || event.altKey || !shortcutMatches(event, loadShortcutMap().editVideo)) return;
+      event.preventDefault();
+      window.dispatchEvent(new CustomEvent('photoallisai:edit-video', { detail: photo.id }));
+    };
+    window.addEventListener('keydown', openEditor);
+    return () => window.removeEventListener('keydown', openEditor);
+  }, [photo.id, photo.format, photo.temporary]);
+  useEffect(() => {
     const updateFullscreen = () => setVideoFullscreen(document.fullscreenElement === videoCanvasRef.current);
     document.addEventListener('fullscreenchange', updateFullscreen);
     return () => document.removeEventListener('fullscreenchange', updateFullscreen);
@@ -2500,7 +2517,7 @@ function Viewer({
   };
 
   if (mediaTypeForFormat(photo.format) === 'video') {
-    const videoSource = `photovideo://${photo.temporary ? 'temporary' : 'asset'}/${photo.id}`;
+    const videoSource = `photovideo://${photo.temporary ? 'temporary' : 'asset'}/${photo.id}?v=${photo.modifiedAt}-${photo.sizeBytes}`;
     return <section className="viewer video-viewer" data-label-color={photo.labelColor ?? undefined}><div className="canvas-wrap video-canvas-wrap background-neutral" ref={videoCanvasRef}>
       <div className="viewer-title">{onClose && <IconButton label="关闭看图" onClick={onClose}><ChevronLeft size={16} /></IconButton>}<span title={photo.fileName}>{photo.fileName}</span><i>视频</i></div>
       <video ref={videoRef} key={photo.id} className="viewer-video-player" src={videoSource} poster={photo.thumbnailSrc} playsInline autoPlay preload="auto" aria-label={`播放 ${photo.fileName}`} onLoadStart={() => setVideoStatus('loading')} onLoadedMetadata={(event) => { setVideoStatus('ready'); setVideoDuration(Number.isFinite(event.currentTarget.duration) ? event.currentTarget.duration : 0); }} onDurationChange={(event) => setVideoDuration(Number.isFinite(event.currentTarget.duration) ? event.currentTarget.duration : 0)} onTimeUpdate={(event) => { if (!videoSeekingRef.current) setVideoTime(event.currentTarget.currentTime); }} onPlay={() => setVideoPaused(false)} onPause={() => setVideoPaused(true)} onCanPlay={(event) => { setVideoStatus('ready'); void event.currentTarget.play().catch(() => undefined); }} onError={() => setVideoStatus('error')} onKeyDown={(event) => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); onClose?.(); } }} />
@@ -2513,6 +2530,7 @@ function Viewer({
           <button className="video-control-button" type="button" aria-label={videoMuted ? '取消静音' : '静音'} title={videoMuted ? '取消静音' : '静音'} onClick={() => { const next = !videoMuted; setVideoMuted(next); if (videoRef.current) videoRef.current.muted = next; }}>{videoMuted || videoVolume === 0 ? <VolumeX size={16} /> : <Volume2 size={16} />}</button>
           <input className="video-volume" type="range" min={0} max={1} step={.01} value={videoMuted ? 0 : videoVolume} aria-label="音量" onChange={(event) => { const value = Number(event.target.value); setVideoVolume(value); setVideoMuted(value === 0); if (videoRef.current) { videoRef.current.volume = value; videoRef.current.muted = value === 0; } }} />
           <button className="video-control-button" type="button" aria-label={videoFullscreen ? '退出视频全屏' : '视频全屏'} title={videoFullscreen ? '退出全屏' : '全屏'} onClick={toggleVideoFullscreen}>{videoFullscreen ? <Minimize2 size={16} /> : <Maximize2 size={16} />}</button>
+          {!photo.temporary && <button className="video-control-button" type="button" aria-label="编辑视频" title="编辑视频 (D)" onClick={() => window.dispatchEvent(new CustomEvent('photoallisai:edit-video', { detail: photo.id }))}><Clapperboard size={16} /></button>}
         </div>
       </div>
       {videoStatus === 'loading' && <div className="viewer-video-status" role="status"><LoaderCircle size={15} className="is-spinning" />读取视频中</div>}
@@ -7136,6 +7154,7 @@ export function App(): React.JSX.Element {
     return () => window.removeEventListener('keydown', handleConfigurableShortcut, true);
   }, [shortcutMap.clearSelection]);
   const [viewerPhoto, setViewerPhoto] = useState<Photo | null>(null);
+  const [editorAsset, setEditorAsset] = useState<Photo | null>(null);
   const viewerPhotoRef = useRef<Photo | null>(null);
   viewerPhotoRef.current = viewerPhoto;
   const [viewerDisplayedFile, setViewerDisplayedFile] = useState<ViewerDisplayedFile | null>(null);
@@ -7405,10 +7424,21 @@ export function App(): React.JSX.Element {
 
   useEffect(() => {
     let active = true;
-    void window.desktopApi.getWorkspaceSession().then((session) => {
+    void window.desktopApi.getWorkspaceSession().then(async (session) => {
       if (!active) return;
-      setOpenTabs(session.openTabs);
-      setActiveTab(session.activeTab);
+      let editor: Photo | null = null;
+      if (session.openTabs.includes('video-editor')) {
+        const assetId = window.localStorage.getItem('photoallisai.video-editor.active-asset');
+        if (assetId) {
+          const page = await window.desktopApi.listCatalogAssetPage({ assetIds: [assetId], limit: 1 }).catch(() => null);
+          const asset = page?.items[0];
+          if (asset && mediaTypeForFormat(asset.format) === 'video') editor = mapCatalogAssets([asset])[0] ?? null;
+        }
+      }
+      if (!active) return;
+      setEditorAsset(editor);
+      setOpenTabs(editor ? session.openTabs : session.openTabs.filter((tab) => tab !== 'video-editor'));
+      setActiveTab(!editor && session.activeTab === 'video-editor' ? 'library' : session.activeTab);
       setSelectedFolderId(session.library.selectedFolderId);
       setSelectedFolderIds(session.library.selectedFolderIds.length ? session.library.selectedFolderIds : session.library.selectedFolderId ? [session.library.selectedFolderId] : []);
       setSelectedAlbumId(session.library.selectedAlbumId);
@@ -7521,6 +7551,11 @@ export function App(): React.JSX.Element {
   }, [refreshCatalog, sessionReady]);
 
   useEffect(() => window.desktopApi.onCatalogChanged((updatedAssets) => {
+    if (updatedAssets?.length) {
+      const patches = new Map(mapCatalogAssets(updatedAssets).map((photo) => [photo.id, photo]));
+      for (const id of patches.keys()) videoDurationCache.delete(id);
+      setViewerPhoto((current) => current && patches.has(current.id) ? { ...current, ...patches.get(current.id)! } : current);
+    } else videoDurationCache.clear();
     if (updatedAssets && updatedAssets.length === 0) {
       void refreshCatalog(selectedFolderId, true, false);
       void window.desktopApi.listCatalogFolders().then(setCatalogFolders);
@@ -7626,6 +7661,19 @@ export function App(): React.JSX.Element {
     setActiveTab(tab);
   }, []);
 
+  useEffect(() => {
+    const openEditor = (event: Event) => {
+      const photo = viewerPhotoRef.current;
+      if (!photo || photo.id !== (event as CustomEvent<string>).detail || photo.temporary) return;
+      setEditorAsset(photo);
+      window.localStorage.setItem('photoallisai.video-editor.active-asset', photo.id);
+      setViewerPhoto(null);
+      openWorkspaceTab('video-editor');
+    };
+    window.addEventListener('photoallisai:edit-video', openEditor);
+    return () => window.removeEventListener('photoallisai:edit-video', openEditor);
+  }, [openWorkspaceTab]);
+
   const reorderWorkspaceTabs = useCallback((source: WorkspaceTab, targetIndex: number) => {
     setOpenTabs((current) => {
       const from = current.indexOf(source);
@@ -7648,6 +7696,7 @@ export function App(): React.JSX.Element {
       return remove(current) ?? { kind: 'leaf', tab: 'library' };
     });
     if (tab === 'settings') setSettingsSection('models');
+    if (tab === 'video-editor') { setEditorAsset(null); window.localStorage.removeItem('photoallisai.video-editor.active-asset'); }
   }, []);
 
   useEffect(() => {
@@ -8092,6 +8141,7 @@ export function App(): React.JSX.Element {
     return <GlobalAiPanel onOpenBatch={() => openWorkspaceTab('batch')} photo={globalFocusPhoto} selectedIds={contextSelectedIds} isDemo={isDemo} workspaceTab={activeTab} onOpenTemplates={() => openWorkspaceTab('templates')} onAddAssetsToWorkflow={addAssetsToWorkflow} onAddAssetsAsReferences={addAssetsAsReferences} currentWorkflowItemId={currentWorkflowItemId && (workflowAssetIds.includes(currentWorkflowItemId) || workflowPromptItems.some((item) => item.id === currentWorkflowItemId)) ? currentWorkflowItemId : null} referenceNotice={referenceNotice} workflowAssetIds={workflowAssetIds} tasks={globalTasks} workflowRules={workflowRules} onWorkflowRulesChange={setWorkflowRules} workflowTemplateId={workflowTemplateId} onWorkflowTemplateChange={setWorkflowTemplateId} />;
   };
   const renderWorkspaceTab = (tab: WorkspaceTab): React.ReactNode => {
+    if (tab === 'video-editor') return <VideoEditor key={editorAsset?.id ?? 'empty'} initialAsset={editorAsset} onClose={() => setActiveTab('library')} />;
     if (tab === 'library') return !catalogReady
       ? <main className="workspace-loading" role="status"><LoaderCircle size={14} className="loading-spinner" /><span>正在读取图库</span></main>
       : catalogLoadError ? <main className="workspace-loading" role="alert"><span>图库读取失败：{catalogLoadError}</span><button type="button" className="primary-action compact" onClick={() => void refreshCatalog()}>重试</button></main>

@@ -20,6 +20,20 @@ afterEach(async () => {
 });
 
 describe('catalog image discovery', () => {
+  it('keeps videos visible while image dimensions are being indexed', async () => {
+    const root = await createTemporaryDirectory();
+    const media = path.join(root, 'media');
+    await mkdir(media);
+    await writeFile(path.join(media, 'clip.mp4'), 'video');
+    await writeFile(path.join(media, 'photo.jpg'), 'image');
+    const catalog = new CatalogService(path.join(root, 'catalog.sqlite'), true);
+    try {
+      await catalog.importFolders([media]);
+      expect(catalog.listAssetPage({ mediaType: 'video' }).items.map((asset) => asset.fileName)).toEqual(['clip.mp4']);
+      expect(catalog.listAssetPage({ mediaType: 'image' }).totalCount).toBe(0);
+    } finally { catalog.close(); }
+  });
+
   it('filters media types before counting and paging', async () => {
     const root = await createTemporaryDirectory();
     const photos = path.join(root, 'mixed');
@@ -633,6 +647,30 @@ describe('catalog image discovery', () => {
       expect(catalog.listAssets()[0]).toMatchObject({ id: asset.id, rating: 5, offline: false });
       expect(catalog.listSmartCollections().find((item) => item.id === collection.id)?.rule.scope.folderIds).toEqual([report.folder.id]);
       expect(catalog.listAssetPage({ smartCollection: collection.id }).items.map((item) => item.id)).toEqual([asset.id]);
+    } finally { catalog.close(); }
+  });
+
+  it('moves missing assets into the replacement child without leaving an old folder', async () => {
+    const root = await createTemporaryDirectory();
+    const source = path.join(root, 'photos');
+    const originalPath = path.join(source, 'old');
+    const replacementPath = path.join(source, 'new');
+    await mkdir(originalPath, { recursive: true });
+    await writeFile(path.join(originalPath, 'present.jpg'), 'present');
+    await writeFile(path.join(originalPath, 'missing.jpg'), 'missing');
+    const catalog = new CatalogService(path.join(root, 'catalog.sqlite'));
+    try {
+      await catalog.importFolders([source]);
+      const old = catalog.listFolders().find((folder) => folder.name === 'old')!;
+      const missing = catalog.listAssets().find((asset) => asset.fileName === 'missing.jpg')!;
+      catalog.updateMetadata({ assetIds: [missing.id], rating: 5 });
+      await rename(originalPath, replacementPath);
+      await unlink(path.join(replacementPath, 'missing.jpg'));
+      const report = await catalog.relinkFolder(old.id, replacementPath);
+      expect(report).toMatchObject({ matched: 1, discovered: 0, offline: 1 });
+      expect(catalog.listFolders().some((folder) => folder.name === 'old')).toBe(false);
+      expect(catalog.listAssets().find((asset) => asset.id === missing.id)).toMatchObject({ rating: 5, offline: true });
+      expect(catalog.resolveAssetFile(missing.id)?.path).toBe(path.join(await realpath(replacementPath), 'missing.jpg'));
     } finally { catalog.close(); }
   });
 

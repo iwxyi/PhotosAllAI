@@ -663,7 +663,13 @@ export class CatalogService {
       )`;
     if (!input.assetIds) {
       baseConditions.push('offline_at IS NULL');
-      if (this.#requireIndexedDimensions) baseConditions.push(indexedDimensionsCondition);
+      if (this.#requireIndexedDimensions) {
+        if (input.mediaType === 'image') baseConditions.push(indexedDimensionsCondition);
+        else if (input.mediaType === 'all') {
+          baseConditions.push(`(UPPER(SUBSTR(extension, 2)) IN (${videoMediaFormats.map(() => '?').join(', ')}) OR ${indexedDimensionsCondition})`);
+          baseValues.push(...videoMediaFormats);
+        }
+      }
     }
     if (input.mergeRawPairs && !input.assetIds) baseConditions.push(`NOT (${pairedRawSql})`);
     if (input.assetIds) {
@@ -816,7 +822,7 @@ export class CatalogService {
     `).all(...values, input.limit + 1, ...(input.offset === undefined ? [] : [input.offset])) as AssetRow[];
     const hasMore = rows.length > input.limit;
     const pageRows = hasMore ? rows.slice(0, input.limit) : rows;
-    const indexedFirst = this.#requireIndexedDimensions && !input.assetIds && !input.folderId && input.folderIds.length === 0 && !input.tagId && !input.albumId;
+    const indexedFirst = this.#requireIndexedDimensions && input.mediaType === 'image' && !input.assetIds && !input.folderId && input.folderIds.length === 0 && !input.tagId && !input.albumId;
     const countConditions = indexedFirst ? baseConditions.filter((condition) => condition !== indexedDimensionsCondition) : baseConditions;
     const countWhere = countConditions.length > 0 ? `WHERE ${countConditions.join(' AND ')}` : '';
     const totalCount = this.#countAssets(countWhere, baseValues, pathScopedFolder ? 'sqlite_autoindex_assets_2' : undefined, indexedFirst);
@@ -1220,6 +1226,7 @@ export class CatalogService {
       matches.set(file.path, asset);
       usedAssetIds.add(asset.id);
     }
+    const unmatched = existing.filter((asset) => !usedAssetIds.has(asset.id));
     const indexed = this.#database.prepare('SELECT id, rating, favorite, label_color, flag FROM assets WHERE path = ? AND removed_at IS NULL');
     for (const file of files) {
       const target = indexed.get(file.path) as { id: string; rating: number; favorite: number; label_color: string | null; flag: string } | undefined;
@@ -1230,6 +1237,11 @@ export class CatalogService {
       ) || (this.#tableExists('file_operation_items') && Boolean(this.#database.prepare('SELECT 1 FROM file_operation_items WHERE result_asset_id = ? LIMIT 1').get(target.id)));
       if (target.rating || target.favorite || target.label_color || target.flag !== 'unflagged' || hasLinks)
         throw new Error('RELINK_TARGET_HAS_EDITED_ASSETS');
+    }
+    const occupied = this.#database.prepare('SELECT id FROM assets WHERE path = ?');
+    for (const asset of unmatched) {
+      const destination = path.join(nextPath, path.relative(oldPath, asset.path));
+      if (occupied.get(destination)) throw new Error('RELINK_PATH_ALREADY_CATALOGED');
     }
     const scopeChanges = this.#scopeRelocations(oldPath, nextPath, directory.rootId, directory.rootPath);
     const relocations: RelinkCatalogFolderOperationResult['relocations'] = [];
@@ -1261,6 +1273,14 @@ export class CatalogService {
             previousFileName: asset.file_name, nextFileName });
         } else if (insert.run(randomUUID(), directory.rootId, file.path, path.basename(file.path),
           path.extname(file.path).toLowerCase(), file.size, file.modifiedAt, Date.now()).changes === 1) discovered += 1;
+      }
+      const moveUnmatched = this.#database.prepare('UPDATE assets SET path = ?, offline_at = ? WHERE id = ?');
+      const offlineAt = Date.now();
+      for (const asset of unmatched) {
+        const destination = path.join(nextPath, path.relative(oldPath, asset.path));
+        moveUnmatched.run(destination, offlineAt, asset.id);
+        relocations.push({ assetId: asset.id, previousPath: asset.path, nextPath: destination,
+          previousFileName: asset.file_name, nextFileName: asset.file_name });
       }
       this.#relocateCreatedDirectories(directory.rootId, oldPath, directory.rootId, nextPath);
       this.#applyScopeRelocations(scopeChanges);
@@ -2092,6 +2112,12 @@ export class CatalogService {
         size_bytes = excluded.size_bytes, modified_at = excluded.modified_at,
         removed_at = NULL, trashed_at = NULL, offline_at = NULL
     `).run(randomUUID(), root.id, filePath, path.basename(filePath), naturalSortKey(path.basename(filePath)), path.extname(filePath).toLowerCase(), metadata.size, modifiedAt, Date.now());
+  }
+
+  async synchronizeExportedFile(filePath: string): Promise<void> {
+    const roots = this.#database.prepare('SELECT path FROM folders WHERE removed_at IS NULL ORDER BY LENGTH(path) DESC').all() as { path: string }[];
+    const root = roots.find((item) => filePath.startsWith(item.path + path.sep));
+    if (root) await this.synchronizeImportedFile(root.path, path.relative(root.path, filePath));
   }
 
   async synchronizeImportedDirectory(rootPath: string, relativeFilePath: string): Promise<boolean> {

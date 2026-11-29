@@ -2,6 +2,8 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import type { CatalogAsset, DesktopApi, MenuCommand } from '@photoallisai/contracts';
 
 const api: DesktopApi = {
+  exportVideoEdit: (input) => ipcRenderer.invoke('video.edit.export.v1', input) as ReturnType<DesktopApi['exportVideoEdit']>,
+  restoreVideoEdit: (input) => ipcRenderer.invoke('video.edit.restore.v1', input) as ReturnType<DesktopApi['restoreVideoEdit']>,
   getCacheActivity: () => ipcRenderer.invoke('cache.activity.v1') as ReturnType<DesktopApi['getCacheActivity']>,
   cancelPreviewRequest: (requestId) => ipcRenderer.send('image.preview.cancel.v1', requestId),
   createAgentSession: (input) => ipcRenderer.invoke('agent.sessions.create.v1', input),

@@ -9,6 +9,8 @@ files:
   - package.json
 asar: true
 asarUnpack:
+  - '**/node_modules/@ffmpeg-installer/**'
+  - '**/node_modules/ffprobe-static/bin/**'
   - '**/node_modules/exiftool-vendored.pl/**'
   - '**/node_modules/exiftool-vendored.exe/**'
 compression: maximum
