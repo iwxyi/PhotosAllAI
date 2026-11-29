@@ -89,6 +89,8 @@ import {
   saveCatalogAlbumInputSchema,
   updateCatalogAlbumAssetsInputSchema,
   workspaceSessionSchema,
+  videoEditInputSchema,
+  videoEditRestoreInputSchema,
   temporaryMediaPageInputSchema,
   menuStateSchema
 } from '@photoallisai/contracts';
@@ -96,6 +98,7 @@ import { fileDetailsPageInputSchema, fileDetailsPageSchema, fileDetailsSchema, q
 import type { AppSettings, MenuCommand, MenuState, QuickViewSession } from '@photoallisai/contracts';
 
 import { CatalogService } from './catalog-service';
+import { exportVideoEdit, restoreVideoBackup } from './video-edit-service';
 import { LightroomImportService } from './lightroom-import-service';
 import { isDirectPreviewImage, ImageFileService } from './image-file-service';
 import { TemporaryMediaIndex } from './temporary-media-index';
@@ -774,6 +777,58 @@ function registerIpc(): void {
   ipcMain.handle('workspace.session.save.v1', (_event, input: unknown) =>
     workspace.save(workspaceSessionSchema.parse(input))
   );
+
+  const videoEditBackups = new Map<string, { assetId: string; path: string; backupPath: string }>();
+  ipcMain.handle('video.edit.export.v1', async (event, input: unknown) => {
+    const edit = videoEditInputSchema.parse(input);
+    const first = catalog.resolveAssetFile(edit.segments[0]!.assetId);
+    if (!first || identifyMediaFormat(first.path)?.kind !== 'video') throw new Error('源视频不可用');
+    for (const segment of edit.segments) {
+      const source = catalog.resolveAssetFile(segment.assetId);
+      if (!source || identifyMediaFormat(source.path)?.kind !== 'video') throw new Error('片段来源不可用');
+    }
+    if (edit.mode === 'replace' && (edit.segments.some((segment) => segment.assetId !== edit.segments[0]!.assetId) || !['.mp4', '.mov', '.m4v'].includes(extname(first.path).toLowerCase()))) {
+      throw new Error('只有单一来源的 MP4、MOV 或 M4V 可替换原视频');
+    }
+    let destination = first.path;
+    if (edit.mode === 'replace') {
+      const confirmation = await dialog.showMessageBox(BrowserWindow.fromWebContents(event.sender)!, {
+        type: 'warning', title: '替换原视频', message: `将替换 ${basename(first.path)}`,
+        detail: `原文件会保存在同目录的 .photoallisai-backups 文件夹中，导出后可在视频编辑页撤销替换。此操作会重编码视频。`,
+        buttons: ['取消', '确认替换'], defaultId: 0, cancelId: 0, noLink: true
+      });
+      if (confirmation.response !== 1) return null;
+    }
+    if (edit.mode === 'new') {
+      const selected = await dialog.showSaveDialog({
+        title: '导出视频', defaultPath: join(dirname(first.path), `${basename(first.path, extname(first.path))}-edited.mp4`),
+        filters: [{ name: 'MP4 视频', extensions: ['mp4'] }]
+      });
+      if (selected.canceled || !selected.filePath) return null;
+      destination = selected.filePath.toLowerCase().endsWith('.mp4') ? selected.filePath : `${selected.filePath}.mp4`;
+      if (edit.segments.some((segment) => catalog.resolveAssetFile(segment.assetId)?.path === destination)) throw new Error('导出位置不能覆盖来源视频');
+    }
+    const exportResult = await exportVideoEdit(edit, (id) => catalog.resolveAssetFile(id)?.path ?? null, destination);
+    await catalog.synchronizeExportedFile(destination);
+    if (edit.mode === 'replace') await imageCache.clearAssets([edit.segments[0]!.assetId]);
+    const updated = edit.mode === 'replace' ? catalog.listAssetPage({ assetIds: [edit.segments[0]!.assetId], limit: 1 }).items : undefined;
+    for (const window of BrowserWindow.getAllWindows()) window.webContents.send('catalog.changed.v1', updated);
+    const assetId = edit.mode === 'replace' ? edit.segments[0]!.assetId : null;
+    const backupToken = assetId && exportResult.backupPath ? randomUUID() : null;
+    if (backupToken && assetId && exportResult.backupPath) videoEditBackups.set(backupToken, { assetId, path: destination, backupPath: exportResult.backupPath });
+    return { path: destination, assetId, backupToken };
+  });
+  ipcMain.handle('video.edit.restore.v1', async (_event, input: unknown) => {
+    const parsed = videoEditRestoreInputSchema.parse(input);
+    const backup = videoEditBackups.get(parsed.backupToken);
+    if (!backup || backup.assetId !== parsed.assetId || catalog.resolveAssetFile(backup.assetId)?.path !== backup.path) throw new Error('VIDEO_BACKUP_EXPIRED');
+    await restoreVideoBackup(backup.path, backup.backupPath);
+    videoEditBackups.delete(parsed.backupToken);
+    await catalog.synchronizeExportedFile(backup.path);
+    await imageCache.clearAssets([backup.assetId]);
+    const updated = catalog.listAssetPage({ assetIds: [backup.assetId], limit: 1 }).items;
+    for (const window of BrowserWindow.getAllWindows()) window.webContents.send('catalog.changed.v1', updated);
+  });
 
   ipcMain.handle('catalog.assets.list.v1', () => catalog.listAssets());
   ipcMain.handle('catalog.assets.page.v1', async (_event, input: unknown) => {

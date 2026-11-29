@@ -170,10 +170,25 @@ export const appSettingsSchema = z.object({
 export type AppSettings = z.infer<typeof appSettingsSchema>;
 
 export const workspaceTabSchema = z.union([
-  z.enum(['library', 'viewer', 'batch', 'workflow', 'templates', 'tasks', 'settings']),
+  z.enum(['library', 'viewer', 'video-editor', 'batch', 'workflow', 'templates', 'tasks', 'settings']),
   z.templateLiteral(['task:', z.string().max(160)])
 ]);
 export type WorkspaceTab = z.infer<typeof workspaceTabSchema>;
+
+export const videoEditInputSchema = z.object({
+  segments: z.array(z.object({
+    assetId: z.string().min(1),
+    start: z.number().finite().nonnegative(),
+    end: z.number().finite().positive(),
+    crop: z.object({ x: z.number().min(0).max(1), y: z.number().min(0).max(1), width: z.number().positive().max(1), height: z.number().positive().max(1) })
+  }).refine((segment) => segment.end > segment.start && segment.crop.x + segment.crop.width <= 1.000001 && segment.crop.y + segment.crop.height <= 1.000001))
+    .min(1).max(100),
+  mode: z.enum(['new', 'replace'])
+});
+export type VideoEditInput = z.infer<typeof videoEditInputSchema>;
+export const videoEditRestoreInputSchema = z.object({ assetId: z.string().min(1), backupToken: z.string().uuid() });
+export type VideoEditRestoreInput = z.infer<typeof videoEditRestoreInputSchema>;
+export type VideoEditResult = { path: string; assetId: string | null; backupToken: string | null };
 
 export const workspaceSessionV1Schema = z.object({
   version: z.literal(1),
@@ -1280,6 +1295,8 @@ export const pruneImageCacheInputSchema = z.object({ maxBytes: z.number().int().
 
 export * from './agent';
 export interface DesktopApi {
+  exportVideoEdit(input: VideoEditInput): Promise<VideoEditResult | null>;
+  restoreVideoEdit(input: VideoEditRestoreInput): Promise<void>;
   getCacheActivity(): Promise<CacheActivity>;
   cancelPreviewRequest(requestId: string): void;
   createAgentSession(input: { assetIds: string[] }): Promise<AgentSession>;
