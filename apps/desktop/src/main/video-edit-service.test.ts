@@ -16,6 +16,7 @@ const fullCrop = { x: 0, y: 0, width: 1, height: 1 };
 let directory: string;
 let first: string;
 let second: string;
+let portrait: string;
 
 async function digest(filePath: string): Promise<string> {
   return createHash('sha256').update(await readFile(filePath)).digest('hex');
@@ -33,8 +34,10 @@ describe('video edit export', () => {
     directory = await mkdtemp(path.join(os.tmpdir(), 'photoallisai-video-test-'));
     first = path.join(directory, 'first.mp4');
     second = path.join(directory, 'second.mp4');
+    portrait = path.join(directory, 'portrait.mp4');
     await run(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=15:duration=2', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=2', '-c:v', 'libx264', '-c:a', 'aac', '-shortest', first]);
     await run(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=15:duration=2', '-c:v', 'libx264', second]);
+    await run(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=180x320:rate=15:duration=2', '-c:v', 'libx264', portrait]);
   }, 30_000);
   afterAll(async () => { if (directory) await rm(directory, { recursive: true, force: true }); });
 
@@ -58,6 +61,19 @@ describe('video edit export', () => {
     await expect(exportVideoEdit({ mode: 'new', segments: [{ assetId: 'first', start: 0, end: 1, crop: fullCrop }] }, () => first, first)).rejects.toThrow('目标文件已存在');
     await expect(exportVideoEdit({ mode: 'replace', segments: [{ assetId: 'first', start: 0, end: 5, crop: fullCrop }] }, () => first, first)).rejects.toThrow('超出视频时长');
     expect(await digest(first)).toBe(before);
+  }, 60_000);
+
+  it('normalizes mixed landscape and portrait clips to the first clip canvas', async () => {
+    const result = path.join(directory, 'mixed-aspect.mp4');
+    await exportVideoEdit({ mode: 'new', segments: [
+      { assetId: 'landscape', start: 0, end: 1, crop: fullCrop },
+      { assetId: 'portrait', start: 0, end: 1, crop: { x: 0, y: .34, width: 1, height: .32 } }
+    ] }, (id) => id === 'landscape' ? first : portrait, result);
+    const metadata = await inspect(result);
+    expect(metadata.width).toBe(320);
+    expect(metadata.height).toBe(180);
+    expect(metadata.duration).toBeGreaterThan(1.8);
+    expect(metadata.duration).toBeLessThan(2.3);
   }, 60_000);
 
   it('replaces the source after successful export', async () => {

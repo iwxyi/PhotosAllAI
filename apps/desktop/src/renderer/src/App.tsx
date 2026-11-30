@@ -840,10 +840,11 @@ function shortcutBlocked(event: KeyboardEvent, allowRepeat = false): boolean {
     event.target instanceof Element && Boolean(event.target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="textbox"]'));
 }
 
-type ShortcutScope = 'global' | 'catalog' | 'viewer' | 'workflow';
+type ShortcutScope = 'global' | 'catalog' | 'viewer' | 'video-editor' | 'workflow';
 type ShortcutAction =
   | 'selectAll' | 'clearSelection' | 'openViewer' | 'toggleFavorite' | 'rename'
   | 'gridView' | 'listView' | 'fitViewer' | 'actualViewer' | 'showOriginal' | 'editVideo'
+  | 'videoPlayPause' | 'videoSplit' | 'videoKeepLeft' | 'videoKeepRight' | 'videoDeleteClip' | 'videoUndo' | 'videoRedo' | 'videoCrop' | 'videoFrameBack' | 'videoFrameForward' | 'videoZoomIn' | 'videoZoomOut' | 'videoFitTimeline' | 'videoToggleSnap'
   | 'nextPhoto' | 'previousPhoto' | 'setPicked' | 'setRejected' | 'clearFlag'
   | 'rate0' | 'rate1' | 'rate2' | 'rate3' | 'rate4' | 'rate5'
   | 'analyze' | 'generate' | 'addToWorkflow' | 'togglePanels' | 'toggleLeftPanel' | 'toggleRightPanel';
@@ -864,6 +865,20 @@ const shortcutDefinitions: ShortcutDefinition[] = [
   { action: 'actualViewer', scope: 'viewer', label: '实际像素', description: '切换实际像素显示', defaultValue: 'Z' },
   { action: 'showOriginal', scope: 'viewer', label: '临时查看原图', description: '按住查看原图或前一版本', defaultValue: 'O' },
   { action: 'editVideo', scope: 'viewer', label: '编辑视频', description: '打开视频编辑标签页', defaultValue: 'D' },
+  { action: 'videoPlayPause', scope: 'video-editor', label: '播放/暂停', description: '控制预览播放', defaultValue: 'Space' },
+  { action: 'videoSplit', scope: 'video-editor', label: '分割片段', description: '在播放指针位置分割选中片段', defaultValue: 'S' },
+  { action: 'videoKeepLeft', scope: 'video-editor', label: '保留播放头左侧', description: '移除播放头右侧全部内容', defaultValue: 'Q' },
+  { action: 'videoKeepRight', scope: 'video-editor', label: '保留播放头右侧', description: '移除播放头左侧全部内容', defaultValue: 'W' },
+  { action: 'videoDeleteClip', scope: 'video-editor', label: '删除片段', description: '从时间轴移除选中片段', defaultValue: 'Delete' },
+  { action: 'videoUndo', scope: 'video-editor', label: '撤销', description: '撤销上一步时间轴编辑', defaultValue: 'Mod+Z' },
+  { action: 'videoRedo', scope: 'video-editor', label: '重做', description: '重做已撤销的编辑', defaultValue: 'Mod+Shift+Z' },
+  { action: 'videoCrop', scope: 'video-editor', label: '裁剪模式', description: '切换画面裁剪工具', defaultValue: 'C' },
+  { action: 'videoFrameBack', scope: 'video-editor', label: '前一帧', description: '播放头向前移动一帧', defaultValue: 'ArrowLeft' },
+  { action: 'videoFrameForward', scope: 'video-editor', label: '后一帧', description: '播放头向后移动一帧', defaultValue: 'ArrowRight' },
+  { action: 'videoZoomIn', scope: 'video-editor', label: '时间线放大', description: '放大时间线视图', defaultValue: 'Shift++' },
+  { action: 'videoZoomOut', scope: 'video-editor', label: '时间线缩小', description: '缩小时间线视图', defaultValue: '-' },
+  { action: 'videoFitTimeline', scope: 'video-editor', label: '适配整段时间线', description: '让全部片段适合可见时间线宽度', defaultValue: 'Shift+Z' },
+  { action: 'videoToggleSnap', scope: 'video-editor', label: '切换吸附', description: '切换播放头和编辑边缘吸附', defaultValue: 'N' },
   { action: 'setPicked', scope: 'catalog', label: '标记留用', description: '将选中照片标记为留用', defaultValue: 'P' },
   { action: 'setRejected', scope: 'catalog', label: '标记排除', description: '将选中照片标记为排除', defaultValue: 'X' },
   { action: 'clearFlag', scope: 'catalog', label: '清除旗标', description: '清除选中照片的旗标', defaultValue: 'U' },
@@ -5618,7 +5633,8 @@ function ShortcutSettingsPanel(): React.JSX.Element {
     window.dispatchEvent(new CustomEvent(SHORTCUTS_CHANGED_EVENT, { detail: next }));
   };
   const update = (action: ShortcutAction, value: string) => {
-    const conflict = shortcutDefinitions.find((item) => item.action !== action && shortcuts[item.action] && shortcuts[item.action] === value);
+    const definition = shortcutDefinitions.find((item) => item.action === action)!;
+    const conflict = shortcutDefinitions.find((item) => item.action !== action && (item.scope === definition.scope || item.scope === 'global' || definition.scope === 'global') && shortcuts[item.action] && shortcuts[item.action] === value);
     if (conflict) { setNotice(`与“${conflict.label}”冲突，请选择其他组合键。`); return; }
     setNotice('');
     save({ ...shortcuts, [action]: value });
@@ -5627,7 +5643,7 @@ function ShortcutSettingsPanel(): React.JSX.Element {
   const visible = shortcutDefinitions.filter((item) => item.scope === scope);
   return <section className="settings-section shortcut-settings-section">
     <div className="settings-heading"><div><h2>快捷键</h2><p>点击快捷键输入框后直接按组合键。Command 与 Control 会自动视为同一类修饰键。</p></div><button className="quiet-button compact" type="button" onClick={() => { save({ ...defaultShortcutMap }); setNotice('已恢复默认快捷键'); }}>恢复默认</button></div>
-    <div className="shortcut-scope-tabs" role="tablist" aria-label="快捷键范围">{([['global', '全局'], ['catalog', '图库'], ['viewer', '看图'], ['workflow', 'AI 与任务']] as const).map(([value, label]) => <button key={value} type="button" role="tab" aria-selected={scope === value} className={scope === value ? 'is-active' : ''} onClick={() => { setScope(value); setEditing(null); setNotice(''); }}>{label}</button>)}</div>
+    <div className="shortcut-scope-tabs" role="tablist" aria-label="快捷键范围">{([['global', '全局'], ['catalog', '图库'], ['viewer', '看图'], ['video-editor', '视频编辑'], ['workflow', 'AI 与任务']] as const).map(([value, label]) => <button key={value} type="button" role="tab" aria-selected={scope === value} className={scope === value ? 'is-active' : ''} onClick={() => { setScope(value); setEditing(null); setNotice(''); }}>{label}</button>)}</div>
     <div className="shortcut-editor-list">{visible.map((item) => <div className="shortcut-editor-row" key={item.action}><span><strong>{item.label}</strong><small>{item.description}</small></span><button type="button" className={`shortcut-capture${editing === item.action ? ' is-editing' : ''}`} aria-label={`设置快捷键：${item.label}`} onClick={() => { setEditing(item.action); setNotice('请按下快捷键；按 Backspace 清空，Esc 取消。'); }} onKeyDown={(event) => { if (editing !== item.action) return; event.preventDefault(); event.stopPropagation(); if (event.key === 'Escape') { setEditing(null); setNotice(''); return; } if (event.key === 'Backspace' || event.key === 'Delete') { update(item.action, ''); return; } const value = normalizeShortcutEvent(event.nativeEvent); if (value) update(item.action, value); }}>{editing === item.action ? '请按键…' : shortcuts[item.action] ? shortcutDisplay(shortcuts[item.action]!) : '未设置'}</button></div>)}</div>
     {notice && <p className="shortcut-settings-notice" role="status">{notice}</p>}
   </section>;
@@ -6633,6 +6649,7 @@ function TemplatePage(): React.JSX.Element {
   const [templateCategory, setTemplateCategory] = useState('全部分类');
   const [message, setMessage] = useState('');
   const [archiveCandidate, setArchiveCandidate] = useState<string | null>(null);
+  const [exampleDropActive, setExampleDropActive] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -6708,6 +6725,47 @@ function TemplatePage(): React.JSX.Element {
     reader.onerror = () => setMessage('无法读取示例图片');
     reader.readAsDataURL(file);
   };
+  const setExampleFromAsset = async (assetId: string, droppedCount = 1) => {
+    setMessage('正在读取示例图…');
+    try {
+      const page = await window.desktopApi.listCatalogAssetPage({ assetIds: [assetId], workflow: false, limit: 1 });
+      const asset = page.items[0];
+      if (!asset) throw new Error('图片已不在图库中');
+      const image = new window.Image();
+      image.src = `${asset.previewUrl}?v=${asset.modifiedAt}-${asset.sizeBytes}`;
+      await new Promise<void>((resolve, reject) => {
+        image.onload = () => resolve();
+        image.onerror = () => reject(new Error('无法读取图片预览'));
+      });
+      const scale = Math.min(1, 1600 / Math.max(image.naturalWidth, image.naturalHeight));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
+      canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
+      const context = canvas.getContext('2d');
+      if (!context) throw new Error('无法处理图片');
+      context.drawImage(image, 0, 0, canvas.width, canvas.height);
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
+      if (dataUrl.length > 7_500_000) throw new Error('示例图处理后仍过大');
+      patchTemplate('exampleImage', dataUrl);
+      setMessage(droppedCount > 1 ? `已使用拖拽中的第一张图片，共 ${droppedCount} 张` : '已将图库图片设为示例图');
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : '设置示例图失败');
+    }
+  };
+  const onExampleDragOver = (event: React.DragEvent<HTMLButtonElement>) => {
+    if (!hasPhotoDrag(event)) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'copy';
+    setExampleDropActive(true);
+  };
+  const onExampleDrop = (event: React.DragEvent<HTMLButtonElement>) => {
+    if (!hasPhotoDrag(event)) return;
+    event.preventDefault();
+    setExampleDropActive(false);
+    const ids = photoDragIds(event);
+    if (!ids?.length) return;
+    void setExampleFromAsset(ids[0]!, ids.length);
+  };
 
   return (
     <div className="template-page">
@@ -6739,7 +6797,7 @@ function TemplatePage(): React.JSX.Element {
         <form className="template-editor" onSubmit={(event) => { event.preventDefault(); void save(); }}>
           <div className="template-editor-head"><div><strong>{form.id ? '编辑模板' : '创建模板'}</strong></div><div className="template-editor-head-actions">{form.id && <button className="secondary-action compact" type="button" onClick={() => setPreviewTemplate(templateItems.find((template) => template.id === form.id) ?? null)}><Maximize2 size={13} />预览模板</button>}</div></div>
           <label><span>模板名称</span><input required maxLength={120} value={form.name} placeholder="例如：自然人像 · 清洁背景" onChange={(event) => patchTemplate('name', event.target.value)} /></label>
-          <div className="form-grid two-columns"><label><span>分类</span><input required maxLength={100} list="prompt-template-categories" value={form.category} placeholder="输入或创建分类" onChange={(event) => patchTemplate('category', event.target.value)} /><datalist id="prompt-template-categories">{categories.map((category) => <option key={category} value={category} />)}</datalist></label><div className="template-example-picker"><span>示例图</span><div className="template-example-control"><input type="file" accept="image/*" aria-label="选择模板示例图" onChange={(event) => { setExampleImage(event.target.files?.[0]); event.currentTarget.value = ''; }} /><button type="button" className="template-example-trigger" aria-label={form.exampleImage ? '更换示例图' : '选择模板示例图'} title={form.exampleImage ? '更换示例图' : '选择模板示例图'} onClick={() => document.querySelector<HTMLInputElement>('.template-example-picker input[type=file]')?.click()}>{form.exampleImage ? <img src={form.exampleImage} alt="当前示例图" /> : <span className="template-example-empty"><Image size={18} /><span>选择图片</span></span>}</button>{form.exampleImage && <button type="button" className="quiet-button compact" aria-label="移除示例图" onClick={() => patchTemplate('exampleImage', '')}><X size={13} /></button>}</div></div></div>
+          <div className="form-grid two-columns"><label><span>分类</span><input required maxLength={100} list="prompt-template-categories" value={form.category} placeholder="输入或创建分类" onChange={(event) => patchTemplate('category', event.target.value)} /><datalist id="prompt-template-categories">{categories.map((category) => <option key={category} value={category} />)}</datalist></label><div className="template-example-picker"><span>示例图</span><div className="template-example-control"><input type="file" accept="image/*" aria-label="选择模板示例图" onChange={(event) => { setExampleImage(event.target.files?.[0]); event.currentTarget.value = ''; }} /><button type="button" className={`template-example-trigger${exampleDropActive ? ' is-drop-target' : ''}`} aria-label={form.exampleImage ? '更换示例图' : '选择模板示例图'} title="选择图片，或从图库拖入" onClick={() => document.querySelector<HTMLInputElement>('.template-example-picker input[type=file]')?.click()} onDragOver={onExampleDragOver} onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setExampleDropActive(false); }} onDrop={onExampleDrop}>{form.exampleImage ? <img src={form.exampleImage} alt="当前示例图" /> : <span className="template-example-empty"><Image size={18} /><span>选择或拖入</span></span>}</button>{form.exampleImage && <button type="button" className="quiet-button compact" aria-label="移除示例图" onClick={() => patchTemplate('exampleImage', '')}><X size={13} /></button>}</div></div></div>
           <label><span>简短描述</span><input required maxLength={2_000} value={form.description} placeholder="说明这段提示词适合解决什么问题" onChange={(event) => patchTemplate('description', event.target.value)} /></label>
           <div className="template-body-field"><div className="template-body-heading"><label htmlFor="template-body">模板正文</label><div className="template-variable-help"><button type="button" aria-label="查看可用变量说明" aria-describedby="template-variable-popover"><Info size={13} />可用变量</button><div className="template-variable-popover" id="template-variable-popover" role="tooltip"><p>在基于照片的修图流程中，占位符会按当前照片替换。纯文字生图不会替换，请直接填写具体提示词。</p><dl><div><dt>{'{{analysis.summary}}'}</dt><dd>照片分析摘要</dd></div><div><dt>{'{{analysis.generative_actions}}'}</dt><dd>已启用的编辑动作</dd></div><div><dt>{'{{catalog.subjects}}'}</dt><dd>分析识别的画面主体</dd></div><div><dt>{'{{user_instruction}}'}</dt><dd>本次输入的修图要求</dd></div><div><dt>{'{{preservation_rules}}'}</dt><dd>需要保留的内容和特征</dd></div></dl></div></div></div><textarea id="template-body" required value={form.body} onChange={(event) => patchTemplate('body', event.target.value)} /></div>
           <div className="template-editor-footer"><span role="status">{message}</span>{form.id && <button className="danger-action compact" type="button" onClick={() => void archiveTemplate()}>{archiveCandidate === form.id ? '确认归档' : '归档模板'}</button>}<button className="primary-action compact" type="submit">{form.id ? '保存新版本' : '创建模板'}</button></div>
