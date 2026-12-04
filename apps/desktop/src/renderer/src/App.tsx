@@ -1293,6 +1293,15 @@ function Sidebar({
     append(null);
     return result;
   }, [expandedFolderIds, folderChildren]);
+  const folderGeometry = useMemo(() => {
+    const ends = new Array<number>(displayedFolders.length).fill(displayedFolders.length);
+    const stack: number[] = [];
+    displayedFolders.forEach((folder, index) => {
+      while (stack.length && displayedFolders[stack.at(-1)!]!.depth >= folder.depth) ends[stack.pop()!] = index;
+      stack.push(index);
+    });
+    return { ends };
+  }, [displayedFolders]);
   const contextFolder = folderContextMenu ? visibleFolders.find((folder) => folder.id === folderContextMenu.id) : undefined;
   const contextFolders = contextFolder && selectedFolderIds.includes(contextFolder.id) && selectedFolderIds.length > 1
     ? visibleFolders.filter((folder) => selectedFolderIds.includes(folder.id)) : contextFolder ? [contextFolder] : [];
@@ -1441,7 +1450,7 @@ function Sidebar({
           </div>
           {!folderAppearance.sectionCollapsed && <div className="folder-tree" role="tree" aria-label="关联文件夹" onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setFolderDropTargetId(null); }}>
           {navigationLoading && folders.length === 0 && <div className="sidebar-navigation-loading" role="status"><LoaderCircle size={14} className="loading-spinner" />正在读取文件夹</div>}
-          {displayedFolders.map((folder, index) => {
+          {(() => { const entries = displayedFolders.map((folder, index) => {
             const color = folderAppearance.colors[folder.id] ?? 'none';
             const expanded = folderAppearance.expandedIds.includes(folder.id);
             const hasChildren = (folderChildren.get(folder.id)?.length ?? 0) > 0;
@@ -1524,7 +1533,22 @@ function Sidebar({
                 <span className="row-count" title={folder.offlineCount > 0 ? `另有 ${folder.offlineCount} 张离线照片未显示` : undefined}>{folder.assetCount - folder.offlineCount}</span>
               </button>
             </div>;
-          })}
+          });
+          const renderBranches = (start: number, end: number): React.ReactNode[] => {
+            const result: React.ReactNode[] = [];
+            for (let index = start; index < end;) {
+              const folder = displayedFolders[index]!;
+              const branchEnd = folderGeometry.ends[index]!;
+              if (branchEnd > index + 1) {
+                result.push(<div className="folder-branch" role="none" key={folder.id} style={{ '--folder-depth': folder.depth } as React.CSSProperties}>
+                  {entries[index]}{renderBranches(index + 1, branchEnd)}
+                </div>);
+              } else result.push(entries[index]);
+              index = branchEnd;
+            }
+            return result;
+          };
+          return renderBranches(0, entries.length); })()}
           </div>}
           {folderContextMenu && contextFolder && <div className={`folder-context-menu${folderContextMenu.x > window.innerWidth / 2 ? ' is-left' : ''}`} role="menu" aria-label={`文件夹菜单 ${contextFolder.name}`} style={{ left: Math.min(folderContextMenu.x, Math.max(8, window.innerWidth - 224)), top: Math.min(folderContextMenu.y, Math.max(8, window.innerHeight - 420)) }} onPointerDown={(event) => event.stopPropagation()}>
             <div className="folder-menu-title"><Folder size={14} /><span>{contextFolders.length > 1 ? `${contextFolders.length} 个文件夹` : contextFolder.name}</span></div>
