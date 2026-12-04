@@ -1246,6 +1246,7 @@ function Sidebar({
   const folderDropCopies = useRef(false);
   const folderSelectionAnchor = useRef<string | null>(null);
   const sidebarScrollRef = useRef<HTMLDivElement>(null);
+  const folderTreeRef = useRef<HTMLDivElement>(null);
   const sidebarScrollTimer = useRef<number | null>(null);
   const sidebarDesiredTop = useRef<number | null>(null);
   const sidebarRestorePending = useRef(true);
@@ -1302,6 +1303,26 @@ function Sidebar({
     });
     return { ends };
   }, [displayedFolders]);
+  useLayoutEffect(() => {
+    const scroll = sidebarScrollRef.current;
+    const tree = folderTreeRef.current;
+    if (!scroll || !tree || folderAppearance.sectionCollapsed) return;
+    const observers = new Map<number, IntersectionObserver>();
+    for (const trigger of tree.querySelectorAll<HTMLElement>('.folder-stick-trigger')) {
+      const depth = Number(trigger.dataset.depth);
+      let observer = observers.get(depth);
+      if (!observer) {
+        observer = new IntersectionObserver((entries) => {
+          for (const entry of entries) {
+            entry.target.parentElement?.classList.toggle('is-stuck', !!entry.rootBounds && entry.boundingClientRect.top < entry.rootBounds.top);
+          }
+        }, { root: scroll, rootMargin: `-${depth * 29 + 8}px 0px 0px 0px` });
+        observers.set(depth, observer);
+      }
+      observer.observe(trigger);
+    }
+    return () => { for (const observer of observers.values()) observer.disconnect(); };
+  }, [displayedFolders, folderAppearance.sectionCollapsed]);
   const contextFolder = folderContextMenu ? visibleFolders.find((folder) => folder.id === folderContextMenu.id) : undefined;
   const contextFolders = contextFolder && selectedFolderIds.includes(contextFolder.id) && selectedFolderIds.length > 1
     ? visibleFolders.filter((folder) => selectedFolderIds.includes(folder.id)) : contextFolder ? [contextFolder] : [];
@@ -1448,7 +1469,7 @@ function Sidebar({
             <button className="section-disclosure" type="button" aria-label={folderAppearance.sectionCollapsed ? '展开关联文件夹区域' : '收起关联文件夹区域'} aria-expanded={!folderAppearance.sectionCollapsed} onClick={() => setFolderAppearance((current) => ({ ...current, sectionCollapsed: !current.sectionCollapsed }))}><ChevronRight size={12} /><span>关联文件夹</span></button>
             <span><button type="button" aria-label="创建子文件夹" title="在选中的文件夹内创建子文件夹" disabled={isDemo || !selectedFolderId || folderActionBusy} onClick={() => { if (selectedFolderId) void createFolder(selectedFolderId); }}><FolderInput size={13} /></button>{selectedOfflineFolder && <button type="button" aria-label={`重新定位 ${selectedOfflineFolder.name}`} title="重新定位离线文件夹" onClick={() => void onRelinkFolder(selectedOfflineFolder.id).catch((error: unknown) => setFolderActionNotice(relinkErrorMessage(error)))}><RotateCcw size={13} /></button>}<button type="button" aria-label="添加关联文件夹" onClick={() => void onImportFolders()}><Plus size={13} /></button></span>
           </div>
-          {!folderAppearance.sectionCollapsed && <div className="folder-tree" role="tree" aria-label="关联文件夹" onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setFolderDropTargetId(null); }}>
+          {!folderAppearance.sectionCollapsed && <div className="folder-tree" ref={folderTreeRef} role="tree" aria-label="关联文件夹" onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setFolderDropTargetId(null); }}>
           {navigationLoading && folders.length === 0 && <div className="sidebar-navigation-loading" role="status"><LoaderCircle size={14} className="loading-spinner" />正在读取文件夹</div>}
           {(() => { const entries = displayedFolders.map((folder, index) => {
             const color = folderAppearance.colors[folder.id] ?? 'none';
@@ -1541,7 +1562,7 @@ function Sidebar({
               const branchEnd = folderGeometry.ends[index]!;
               if (branchEnd > index + 1) {
                 result.push(<div className="folder-branch" role="none" key={folder.id} style={{ '--folder-depth': folder.depth } as React.CSSProperties}>
-                  {entries[index]}{renderBranches(index + 1, branchEnd)}
+                  {entries[index]}<span className="folder-stick-trigger" data-depth={folder.depth} aria-hidden="true" />{renderBranches(index + 1, branchEnd)}
                 </div>);
               } else result.push(entries[index]);
               index = branchEnd;

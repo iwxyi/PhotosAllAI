@@ -464,7 +464,12 @@ kbd { padding: 1px 5px; color: var(--dim); background: var(--surface-3); border:
 .section-heading .section-disclosure { position: relative; min-width: 0; display: flex; padding: 3px 0; font: inherit; text-transform: inherit; }.section-disclosure svg { position: absolute; left: -20px; top: 50%; margin-top: -6px; transition: transform 140ms ease; }.section-disclosure[aria-expanded="true"] svg { transform: rotate(90deg); }
 .section-heading > span:last-child { display: flex; align-items: center; gap: 3px; }
 .folder-entry { position: relative; min-width: 0; min-height: 29px; padding-right: 0; display: flex; align-items: center; }.folder-row { min-width: 0; flex: 1; padding-left: 8px; }
+.folder-branch { position: relative; }
+.folder-stick-trigger { position: absolute; top: 0; left: 0; width: 1px; height: 1px; pointer-events: none; }
 .folder-branch > .folder-entry:first-child { position: sticky; top: calc(var(--folder-depth) * 29px - 12px); z-index: calc(100 - var(--folder-depth)); background: var(--surface-1); }
+.folder-branch > .folder-entry:first-child::after { content: ''; position: absolute; top: 100%; right: 0; left: 0; height: 8px; background: linear-gradient(to bottom, rgb(0 0 0 / 18%), transparent); opacity: 0; pointer-events: none; transition: opacity 180ms ease; }
+.folder-branch.is-stuck > .folder-entry:first-child::after { opacity: 1; }
+@media (prefers-reduced-motion: reduce) { .folder-branch > .folder-entry:first-child::after { transition: none; } }
 .folder-row.is-selected { color: var(--text); background: var(--surface-4); font-weight: 500; }
 .folder-row.is-drop-target { color: var(--text); background: color-mix(in srgb, var(--accent) 18%, var(--surface-2)); outline: 1px solid color-mix(in srgb, var(--accent) 58%, transparent); outline-offset: -1px; }
 .folder-row.is-dragging { opacity: .48; }

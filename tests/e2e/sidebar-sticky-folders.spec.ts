@@ -34,7 +34,7 @@ test('expanded folders stay on top while collapsed siblings scroll away', async 
     app = await electron.launch({ args: [path.resolve('apps/desktop/out/main/index.js')], env: { ...process.env, PHOTOALLISAI_USER_DATA: userData } });
     const page = await app.firstWindow();
     await page.setViewportSize({ width: 1000, height: 400 });
-    const row = (name: string) => page.locator('.folder-row[data-folder-id]').filter({ hasText: name });
+    const row = (name: string) => page.locator('.folder-row[data-folder-id]').filter({ has: page.locator(`span:not(.row-count):text-is("${name}")`) });
     await expect(row('photos')).toBeVisible();
     for (const name of ['photos', 'A', 'C']) {
       await expect(row(name)).toBeVisible();
@@ -65,6 +65,10 @@ test('expanded folders stay on top while collapsed siblings scroll away', async 
       })));
     }, { remaining, name });
     const before = await sample(30);
+    const aBranch = row('A').locator('..').locator('..');
+    await expect(aBranch).toHaveClass(/is-stuck/);
+    await expect.poll(() => row('A').evaluate((element) => getComputedStyle(element.parentElement!, '::after').opacity)).toBe('1');
+    expect(await row('B').evaluate((element) => getComputedStyle(element.parentElement!, '::after').content)).toBe('none');
     const middle = await sample(15);
     const end = await sample(1);
     const after = await sample(-1);
@@ -103,6 +107,9 @@ test('expanded folders stay on top while collapsed siblings scroll away', async 
       expect(positions[index - 1]! - positions[index]!).toBeLessThanOrEqual(1.1);
     }
     expect(Math.abs(positions.at(-1)!)).toBeLessThan(2);
+    await page.locator('.sidebar-scroll').evaluate((element) => { element.scrollTop = 0; });
+    await expect(aBranch).not.toHaveClass(/is-stuck/);
+    await expect.poll(() => row('A').evaluate((element) => getComputedStyle(element.parentElement!, '::after').opacity)).toBe('0');
   } finally {
     if (app) await app.close();
     await rm(root, { recursive: true, force: true });
