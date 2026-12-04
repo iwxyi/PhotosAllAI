@@ -110,6 +110,17 @@ test('direct generation shows batch and image progress, retains candidates and r
   await expect(page.getByRole('button', { name: '生成全部', exact: true })).toBeEnabled();
   await page.setViewportSize({ width: 1000, height: 760 });
   await expect(page.locator('.batch-workspace')).toBeVisible();
+  const sourcePreview = await page.locator('.batch-reference-preview').first().evaluate((button) => {
+    const img = button.querySelector('img')!;
+    const imageRect = img.getBoundingClientRect();
+    const buttonRect = button.getBoundingClientRect();
+    return { naturalWidth: img.naturalWidth, naturalHeight: img.naturalHeight, imageWidth: imageRect.width, imageHeight: imageRect.height, buttonWidth: buttonRect.width, buttonHeight: buttonRect.height, objectFit: getComputedStyle(img).objectFit };
+  });
+  expect(sourcePreview.naturalHeight).toBeGreaterThan(sourcePreview.naturalWidth);
+  expect(sourcePreview.imageHeight).toBe(54);
+  expect(sourcePreview.buttonHeight).toBe(56);
+  expect(sourcePreview.buttonWidth - sourcePreview.imageWidth).toBeCloseTo(2, 0);
+  expect(sourcePreview.imageWidth / sourcePreview.imageHeight).toBeCloseTo(sourcePreview.naturalWidth / sourcePreview.naturalHeight, 2);
   await page.screenshot({ path: 'test-results/batch-generation-progress.png' });
 });
 
