@@ -40,6 +40,67 @@ test.afterAll(async () => {
   if (testRoot) await rm(testRoot, { recursive: true, force: true });
 });
 
+test('canceling a gallery drag leaves the window clickable', async () => {
+  await page.getByRole('treeitem', { name: /source/ }).click();
+  const card = page.getByRole('option', { name: /MOVE.jpg/ });
+  const bounds = await card.boundingBox();
+  expect(bounds).toBeTruthy();
+  await page.mouse.move(bounds!.x + bounds!.width / 2, bounds!.y + bounds!.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(bounds!.x + bounds!.width / 2 + 25, bounds!.y + bounds!.height / 2 + 25, { steps: 5 });
+  await page.mouse.move(500, 24, { steps: 8 });
+  await page.mouse.up();
+  await expect(page.locator('.photo-drag-preview')).toHaveCount(0);
+  await page.getByRole('treeitem', { name: /target/ }).click({ timeout: 3_000 });
+  await expect(page.getByRole('treeitem', { name: /target/ })).toHaveAttribute('aria-selected', 'true');
+});
+
+test('hands a gallery drag to native files only after leaving the window', async () => {
+  await app.evaluate(({ ipcMain }) => {
+    (process as typeof process & { photoDragTestListeners?: Parameters<typeof ipcMain.on>[1][] }).photoDragTestListeners = ipcMain.listeners('catalog.files.drag.v1') as Parameters<typeof ipcMain.on>[1][];
+    ipcMain.removeAllListeners('catalog.files.drag.v1');
+    ipcMain.on('catalog.files.drag.v1', (_event, input) => {
+      (process as typeof process & { photoDragTestInput?: unknown }).photoDragTestInput = input;
+    });
+  });
+  await page.getByRole('treeitem', { name: /source/ }).click();
+  const card = page.getByRole('option', { name: /MOVE.jpg/ });
+  const bounds = await card.boundingBox();
+  expect(bounds).toBeTruthy();
+  await page.mouse.move(bounds!.x + bounds!.width / 2, bounds!.y + bounds!.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(bounds!.x + bounds!.width / 2 + 25, bounds!.y + bounds!.height / 2 + 25, { steps: 5 });
+  expect(await app.evaluate(() => (process as typeof process & { photoDragTestInput?: unknown }).photoDragTestInput)).toBeUndefined();
+  await page.mouse.move(-10, bounds!.y + bounds!.height / 2, { steps: 8 });
+  await expect.poll(() => app.evaluate(() => (process as typeof process & { photoDragTestInput?: unknown }).photoDragTestInput)).toBeTruthy();
+  await page.mouse.up();
+  await expect(page.locator('.photo-drag-preview')).toHaveCount(0);
+  await page.getByRole('treeitem', { name: /target/ }).click({ timeout: 3_000 });
+  await expect(page.getByRole('treeitem', { name: /target/ })).toHaveAttribute('aria-selected', 'true');
+  await app.evaluate(({ ipcMain }) => {
+    const state = process as typeof process & { photoDragTestListeners?: Parameters<typeof ipcMain.on>[1][]; photoDragTestInput?: unknown };
+    ipcMain.removeAllListeners('catalog.files.drag.v1');
+    state.photoDragTestListeners?.forEach((listener) => ipcMain.on('catalog.files.drag.v1', listener));
+    delete state.photoDragTestListeners;
+    delete state.photoDragTestInput;
+  });
+});
+
+test('returning from a native file drag keeps the gallery clickable', async () => {
+  await page.getByRole('treeitem', { name: /source/ }).click();
+  const card = page.getByRole('option', { name: /MOVE.jpg/ });
+  const bounds = await card.boundingBox();
+  expect(bounds).toBeTruthy();
+  await page.mouse.move(bounds!.x + bounds!.width / 2, bounds!.y + bounds!.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(bounds!.x + bounds!.width / 2 + 25, bounds!.y + bounds!.height / 2 + 25, { steps: 5 });
+  await page.mouse.move(-10, bounds!.y + bounds!.height / 2, { steps: 8 });
+  await page.mouse.up();
+  await expect(page.locator('.photo-drag-preview')).toHaveCount(0);
+  await page.getByRole('treeitem', { name: /target/ }).click({ timeout: 3_000 });
+  await expect(page.getByRole('treeitem', { name: /target/ })).toHaveAttribute('aria-selected', 'true');
+});
+
 test('moves by default and copies with the platform copy modifier when dropped on a linked folder', async () => {
   await page.getByRole('treeitem', { name: /source/ }).click();
   const target = page.getByRole('treeitem', { name: /target/ });

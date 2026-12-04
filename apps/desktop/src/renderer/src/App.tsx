@@ -199,15 +199,20 @@ function rememberCatalogImage(src: string, loadedUrl: string): void {
 const VIEWER_IMAGE_PRELOADS = new Map<string, HTMLImageElement>();
 let activePhotoDragIds: string[] | null = null;
 let activePhotoDragSources: HTMLElement[] = [];
+let activePhotoDragItems: CopyDisplayedFilesInput['items'] | null = null;
 let activePhotoDragPreview: HTMLElement | null = null;
 
+let removePhotoDragEndListeners: (() => void) | null = null;
 function finishPhotoDrag(): void {
   activePhotoDragSources.forEach((element) => element.classList.remove('is-dragging-source'));
+  removePhotoDragEndListeners?.();
+  removePhotoDragEndListeners = null;
   activePhotoDragSources = [];
   activePhotoDragPreview?.remove();
   activePhotoDragPreview = null;
   activePhotoDragIds = null;
   setActiveAssetDragIds(null);
+  activePhotoDragItems = null;
 }
 
 // Electron's native file drag can omit custom MIME types on macOS and Windows.
@@ -241,6 +246,25 @@ function preparePhotoDrag(event: React.DragEvent, photo: Photo, selection: Selec
   activePhotoDragIds = assetIds;
   setActiveAssetDragIds(assetIds);
   event.dataTransfer.effectAllowed = 'copyMove';
+  const cleanupOnDragEnd = () => finishPhotoDrag();
+  // Preserve in-app drop targets; Electron takes over only when the drag leaves the window.
+  const startNativeDragOnExit = (dragEvent: DragEvent) => {
+    const insideViewport = dragEvent.clientX > 0 && dragEvent.clientX < window.innerWidth && dragEvent.clientY > 0 && dragEvent.clientY < window.innerHeight;
+    if (!activePhotoDragItems || dragEvent.relatedTarget || insideViewport) return;
+    const items = activePhotoDragItems;
+    finishPhotoDrag();
+    window.desktopApi.startDisplayedFilesDrag({ items });
+  };
+  window.addEventListener('dragend', cleanupOnDragEnd, true);
+  window.addEventListener('blur', cleanupOnDragEnd, { once: true });
+  window.addEventListener('mouseup', cleanupOnDragEnd, true);
+  window.addEventListener('dragleave', startNativeDragOnExit, true);
+  removePhotoDragEndListeners = () => {
+    window.removeEventListener('dragend', cleanupOnDragEnd, true);
+    window.removeEventListener('blur', cleanupOnDragEnd);
+    window.removeEventListener('mouseup', cleanupOnDragEnd, true);
+    window.removeEventListener('dragleave', startNativeDragOnExit, true);
+  };
   event.dataTransfer.setData('application/x-photoallisai-assets', JSON.stringify(assetIds));
   event.dataTransfer.setData('text/plain', assetIds.length === 1 ? photo.fileName : `${assetIds.length} 张照片`);
   const preview = document.createElement('div');
@@ -1954,7 +1978,7 @@ function Filmstrip({
       versionTarget,
       rawCompanions?.[item.id]
     ));
-    window.desktopApi.startDisplayedFilesDrag({ items: files });
+    activePhotoDragItems = files;
   };
 
   const [viewMode, setViewMode] = useState<'filmstrip' | 'grid'>('filmstrip');
@@ -3624,7 +3648,7 @@ function CatalogWorkspace(props: LibraryWorkspaceProps & { onOpenPhotoContextMen
     const ids = preparePhotoDrag(event, photo, props.selection);
     if (props.isDemo) return;
     const items = displayedItems(ids);
-    if (items.length === ids.length) window.desktopApi.startDisplayedFilesDrag({ items });
+    if (items.length === ids.length) activePhotoDragItems = items;
   };
   const { minimumRating, ratingOperator, flags, colors } = props.photoFilters;
   const filtered = Boolean(props.searchQuery.trim() || props.photoFilters.mediaType !== 'all' || minimumRating !== null || flags.length || colors.length || props.favoriteOnly);
