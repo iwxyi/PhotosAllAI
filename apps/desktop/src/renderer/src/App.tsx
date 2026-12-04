@@ -1247,6 +1247,7 @@ function Sidebar({
   const folderSelectionAnchor = useRef<string | null>(null);
   const sidebarScrollRef = useRef<HTMLDivElement>(null);
   const folderTreeRef = useRef<HTMLDivElement>(null);
+  const scheduleStickyShadowRef = useRef<(() => void) | null>(null);
   const sidebarScrollTimer = useRef<number | null>(null);
   const sidebarDesiredTop = useRef<number | null>(null);
   const sidebarRestorePending = useRef(true);
@@ -1308,20 +1309,65 @@ function Sidebar({
     const tree = folderTreeRef.current;
     if (!scroll || !tree || folderAppearance.sectionCollapsed) return;
     const observers = new Map<number, IntersectionObserver>();
+    const visibleHeads = new Set<HTMLElement>();
+    let shadowedBranch: HTMLElement | null = null;
+    let frame = 0;
+    const updateShadow = () => {
+      frame = 0;
+      const scrollTop = scroll.getBoundingClientRect().top;
+      let nextBranch: HTMLElement | null = null;
+      let nextTrigger: HTMLElement | null = null;
+      let deepest = -1;
+      for (const head of visibleHeads) {
+        const branch = head.parentElement;
+        if (!branch?.classList.contains('is-stuck')) continue;
+        const depth = Number(branch.dataset.depth);
+        const bounds = head.getBoundingClientRect();
+        const slotTop = scrollTop + depth * 29;
+        if (bounds.top > slotTop + 8 || bounds.bottom <= slotTop + 8 || depth < deepest) continue;
+        deepest = depth;
+        nextBranch = branch;
+        nextTrigger = head.nextElementSibling as HTMLElement;
+      }
+      if (nextBranch && nextTrigger) {
+        const distance = Math.max(0, scrollTop + deepest * 29 - nextTrigger.getBoundingClientRect().top);
+        const strength = Math.round((1 - Math.exp(-distance / 90)) * 100) / 100;
+        const value = String(strength);
+        if (nextBranch.style.getPropertyValue('--folder-shadow-strength') !== value) nextBranch.style.setProperty('--folder-shadow-strength', value);
+      }
+      if (shadowedBranch !== nextBranch) {
+        shadowedBranch?.classList.remove('has-shadow');
+        nextBranch?.classList.add('has-shadow');
+        shadowedBranch = nextBranch;
+      }
+    };
+    const scheduleShadow = () => { if (!frame) frame = window.requestAnimationFrame(updateShadow); };
+    scheduleStickyShadowRef.current = scheduleShadow;
     for (const trigger of tree.querySelectorAll<HTMLElement>('.folder-stick-trigger')) {
       const depth = Number(trigger.dataset.depth);
       let observer = observers.get(depth);
       if (!observer) {
         observer = new IntersectionObserver((entries) => {
           for (const entry of entries) {
-            entry.target.parentElement?.classList.toggle('is-stuck', !!entry.rootBounds && entry.boundingClientRect.top < entry.rootBounds.top);
+            if (entry.target.classList.contains('folder-stick-trigger')) {
+              entry.target.parentElement?.classList.toggle('is-stuck', !!entry.rootBounds && entry.boundingClientRect.top < entry.rootBounds.top);
+            } else if (entry.isIntersecting) visibleHeads.add(entry.target as HTMLElement);
+            else visibleHeads.delete(entry.target as HTMLElement);
           }
+          scheduleShadow();
         }, { root: scroll, rootMargin: `-${depth * 29 + 8}px 0px 0px 0px` });
         observers.set(depth, observer);
       }
       observer.observe(trigger);
+      observer.observe(trigger.previousElementSibling!);
     }
-    return () => { for (const observer of observers.values()) observer.disconnect(); };
+    scheduleShadow();
+    return () => {
+      scheduleStickyShadowRef.current = null;
+      window.cancelAnimationFrame(frame);
+      shadowedBranch?.classList.remove('has-shadow');
+      for (const observer of observers.values()) observer.disconnect();
+    };
   }, [displayedFolders, folderAppearance.sectionCollapsed]);
   const contextFolder = folderContextMenu ? visibleFolders.find((folder) => folder.id === folderContextMenu.id) : undefined;
   const contextFolders = contextFolder && selectedFolderIds.includes(contextFolder.id) && selectedFolderIds.length > 1
@@ -1453,6 +1499,7 @@ function Sidebar({
         sidebarRestorePending.current = false;
         sidebarDesiredTop.current = event.currentTarget.scrollTop;
       }} onPointerDown={(event) => { sidebarRestorePending.current = false; sidebarDesiredTop.current = event.currentTarget.scrollTop; }} onKeyDown={(event) => { sidebarRestorePending.current = false; sidebarDesiredTop.current = event.currentTarget.scrollTop; }} onScroll={(event) => {
+        scheduleStickyShadowRef.current?.();
         if (navigationLoading) return;
         const top = event.currentTarget.scrollTop;
         if (sidebarRestorePending.current && top < (sidebarDesiredTop.current ?? 0)) return;
@@ -1561,8 +1608,8 @@ function Sidebar({
               const folder = displayedFolders[index]!;
               const branchEnd = folderGeometry.ends[index]!;
               if (branchEnd > index + 1) {
-                result.push(<div className="folder-branch" role="none" key={folder.id} style={{ '--folder-depth': folder.depth } as React.CSSProperties}>
-                  {entries[index]}<span className="folder-stick-trigger" data-depth={folder.depth} aria-hidden="true" />{renderBranches(index + 1, branchEnd)}
+                result.push(<div className="folder-branch" role="none" key={folder.id} data-depth={folder.depth} style={{ '--folder-depth': folder.depth } as React.CSSProperties}>
+                  {entries[index]}<span className="folder-stick-trigger" data-depth={folder.depth} aria-hidden="true" /><span className="folder-sticky-shadow" aria-hidden="true" />{renderBranches(index + 1, branchEnd)}
                 </div>);
               } else result.push(entries[index]);
               index = branchEnd;

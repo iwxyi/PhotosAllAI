@@ -467,9 +467,10 @@ kbd { padding: 1px 5px; color: var(--dim); background: var(--surface-3); border:
 .folder-branch { position: relative; }
 .folder-stick-trigger { position: absolute; top: 0; left: 0; width: 1px; height: 1px; pointer-events: none; }
 .folder-branch > .folder-entry:first-child { position: sticky; top: calc(var(--folder-depth) * 29px - 12px); z-index: calc(100 - var(--folder-depth)); background: var(--surface-1); }
-.folder-branch > .folder-entry:first-child::after { content: ''; position: absolute; top: 100%; right: 0; left: 0; height: 8px; background: linear-gradient(to bottom, rgb(0 0 0 / 18%), transparent); opacity: 0; pointer-events: none; transition: opacity 180ms ease; }
-.folder-branch.is-stuck > .folder-entry:first-child::after { opacity: 1; }
-@media (prefers-reduced-motion: reduce) { .folder-branch > .folder-entry:first-child::after { transition: none; } }
+.folder-sticky-shadow { position: sticky; top: calc((var(--folder-depth) + 1) * 29px - 12px); z-index: calc(50 - var(--folder-depth)); display: block; height: 0; pointer-events: none; }
+.folder-sticky-shadow::after { content: ''; position: absolute; top: 0; right: 0; left: 0; height: 10px; background: linear-gradient(to bottom, rgb(0 0 0 / 10%), rgb(0 0 0 / 4%) 38%, transparent); opacity: 0; transition: opacity 180ms ease; }
+.folder-branch.has-shadow > .folder-sticky-shadow::after { opacity: var(--folder-shadow-strength, 0); }
+@media (prefers-reduced-motion: reduce) { .folder-sticky-shadow::after { transition: none; } }
 .folder-row.is-selected { color: var(--text); background: var(--surface-4); font-weight: 500; }
 .folder-row.is-drop-target { color: var(--text); background: color-mix(in srgb, var(--accent) 18%, var(--surface-2)); outline: 1px solid color-mix(in srgb, var(--accent) 58%, transparent); outline-offset: -1px; }
 .folder-row.is-dragging { opacity: .48; }
