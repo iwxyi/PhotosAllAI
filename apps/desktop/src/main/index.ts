@@ -108,6 +108,7 @@ import { XmpMetadataService } from './xmp-metadata-service';
 import { AnalysisService } from './analysis-service';
 import { ImageCacheService, type ImageVariant } from './image-cache-service';
 import { GenerationService } from './generation-service';
+import { countGenerationFamilies } from './generation-family-counts';
 import { ExportService } from './export-service';
 import { ExportPresetService } from './export-preset-service';
 import { FileOperationService } from './file-operation-service';
@@ -783,10 +784,10 @@ function registerIpc(): void {
   ipcMain.handle('video.edit.export.v1', async (event, input: unknown) => {
     const edit = videoEditInputSchema.parse(input);
     const first = catalog.resolveAssetFile(edit.segments[0]!.assetId);
-    if (!first || identifyMediaFormat(first.path)?.kind !== 'video') throw new Error('源视频不可用');
+    if (!first || identifyMediaFormat(first.path)?.kind !== (edit.segments[0]!.kind === 'image' ? 'image' : 'video')) throw new Error('首段素材不可用');
     for (const segment of edit.segments) {
       const source = catalog.resolveAssetFile(segment.assetId);
-      if (!source || identifyMediaFormat(source.path)?.kind !== 'video') throw new Error('片段来源不可用');
+      if (!source || identifyMediaFormat(source.path)?.kind !== (segment.kind === 'image' ? 'image' : 'video')) throw new Error('片段来源不可用');
     }
     if (edit.mode === 'replace' && (edit.segments.some((segment) => segment.assetId !== edit.segments[0]!.assetId) || !['.mp4', '.mov', '.m4v'].includes(extname(first.path).toLowerCase()))) {
       throw new Error('只有单一来源的 MP4、MOV 或 M4V 可替换原视频');
@@ -801,12 +802,14 @@ function registerIpc(): void {
       if (confirmation.response !== 1) return null;
     }
     if (edit.mode === 'new') {
+      const lossless = edit.encoding !== 'h264';
+      const outputExtension = lossless ? 'mkv' : 'mp4';
       const selected = await dialog.showSaveDialog({
-        title: '导出视频', defaultPath: join(dirname(first.path), `${basename(first.path, extname(first.path))}-edited.mp4`),
-        filters: [{ name: 'MP4 视频', extensions: ['mp4'] }]
+        title: lossless ? '无损导出视频' : '导出视频', defaultPath: join(dirname(first.path), `${basename(first.path, extname(first.path))}-edited.${outputExtension}`),
+        filters: [{ name: lossless ? '无损 Matroska 视频' : 'MP4 视频', extensions: [outputExtension] }]
       });
       if (selected.canceled || !selected.filePath) return null;
-      destination = selected.filePath.toLowerCase().endsWith('.mp4') ? selected.filePath : `${selected.filePath}.mp4`;
+      destination = selected.filePath.toLowerCase().endsWith(`.${outputExtension}`) ? selected.filePath : `${selected.filePath}.${outputExtension}`;
       if (edit.segments.some((segment) => catalog.resolveAssetFile(segment.assetId)?.path === destination)) throw new Error('导出位置不能覆盖来源视频');
     }
     const exportResult = await exportVideoEdit(edit, (id) => catalog.resolveAssetFile(id)?.path ?? null, destination);
@@ -1003,10 +1006,16 @@ function registerIpc(): void {
     if (image.isEmpty()) throw new Error('COPY_IMAGE_UNSUPPORTED_FORMAT');
     clipboard.writeImage(image);
   });
+  const fileDragIcon = nativeImage.createFromBuffer(Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAA2ElEQVR4nO3aMQrCQAAFUQ9q7Qk8tGVqm9gqGBJlzROdgdQzfGS3WA+HiIiIiNjGNF1m/fEB/tnPA7SfB2g/D9B+HqD9DwH3J/M8X/nHB9jj6lv6BZABRID28wDt5wHazwO0f1OAOPkb4JsG+GX/ywHH82ke9b3jH04DNEBnQAPIAO3nAdrPA7S/W6ABGqAzoAFkgPbzAO3nAdq/6y0wwj+cBmiAzoAGkAHazwO0f/FfYp9+Hn/2VE4GWEIHaD8P0H4eoP08QPt5gPbv+iS+9lQeEREREbHODWzKz7f7aftrAAAAAElFTkSuQmCC',
+    'base64'
+  ));
   ipcMain.on('catalog.files.drag.v1', (event, input: unknown) => {
     try {
       const paths = resolveDisplayedPaths(input);
-      event.sender.startDrag({ file: paths[0]!, files: paths, icon: nativeImage.createEmpty() });
+      // Keep the native drag badge small and avoid decoding a full resolution
+      // source image on the main thread. The complete path list carries the files.
+      event.sender.startDrag({ file: paths[0]!, files: paths, icon: fileDragIcon });
     } catch { /* A missing file cannot be dragged. */ }
   });
   ipcMain.handle('catalog.asset.rename.v1', async (_event, input: unknown) => {
@@ -1361,6 +1370,21 @@ function registerIpc(): void {
     const { assetId } = listGenerationResultsInputSchema.parse(input);
     if (shuttingDown) return [];
     return generation.list(assetId);
+  });
+  ipcMain.handle('generation.family.list.v1', (_event, input: unknown) => {
+    const { assetId } = listGenerationResultsInputSchema.parse(input);
+    if (shuttingDown) return [];
+    return generation.listFamilyPage([assetId])[assetId] ?? [];
+  });
+  ipcMain.handle('generation.family.page.v1', (_event, input: unknown) => {
+    const assetIds = listGenerationResultsPageInputSchema.parse(input);
+    if (shuttingDown) return {};
+    return generation.listFamilyPage(assetIds);
+  });
+  ipcMain.handle('generation.family.counts.v1', (_event, input: unknown) => {
+    const assetIds = listGenerationResultsPageInputSchema.parse(input);
+    if (shuttingDown) return {};
+    return countGenerationFamilies(join(app.getPath('userData'), 'library', 'catalog.sqlite'), assetIds);
   });
   ipcMain.handle('generation.results.page.v1', async (_event, input: unknown) => {
     const assetIds = listGenerationResultsPageInputSchema.parse(input);

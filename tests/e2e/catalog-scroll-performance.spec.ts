@@ -129,6 +129,7 @@ suite('real photo gallery scrolling', () => {
           localStorage.setItem('photoallisai.thumbnail-size', '160');
         }, viewMode);
         await page.reload();
+        await page.getByRole('tab', { name: '图库' }).click();
         await page.locator('.smart-collection-row .smart-collection-open').first().evaluate((button: HTMLButtonElement) => button.click());
         await expect(page.locator('.catalog-grid .catalog-card').first()).toBeVisible({ timeout: 60_000 });
         for (let pageIndex = 0; pageIndex < Math.ceil(minimumLoaded / 128); pageIndex += 1) {

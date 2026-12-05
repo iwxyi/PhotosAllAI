@@ -102,6 +102,7 @@ import {
   Search,
   Server,
   Settings,
+  Square,
   RotateCcw,
   Play,
   Volume2,
@@ -198,21 +199,21 @@ function rememberCatalogImage(src: string, loadedUrl: string): void {
 }
 const VIEWER_IMAGE_PRELOADS = new Map<string, HTMLImageElement>();
 let activePhotoDragIds: string[] | null = null;
-let activePhotoDragSources: HTMLElement[] = [];
 let activePhotoDragItems: CopyDisplayedFilesInput['items'] | null = null;
+let activePhotoDragSources: HTMLElement[] = [];
 let activePhotoDragPreview: HTMLElement | null = null;
-
 let removePhotoDragEndListeners: (() => void) | null = null;
+
 function finishPhotoDrag(): void {
-  activePhotoDragSources.forEach((element) => element.classList.remove('is-dragging-source'));
   removePhotoDragEndListeners?.();
   removePhotoDragEndListeners = null;
+  activePhotoDragSources.forEach((element) => element.classList.remove('is-dragging-source'));
   activePhotoDragSources = [];
   activePhotoDragPreview?.remove();
   activePhotoDragPreview = null;
   activePhotoDragIds = null;
-  setActiveAssetDragIds(null);
   activePhotoDragItems = null;
+  setActiveAssetDragIds(null);
 }
 
 // Electron's native file drag can omit custom MIME types on macOS and Windows.
@@ -245,7 +246,6 @@ function preparePhotoDrag(event: React.DragEvent, photo: Photo, selection: Selec
   finishPhotoDrag();
   activePhotoDragIds = assetIds;
   setActiveAssetDragIds(assetIds);
-  event.dataTransfer.effectAllowed = 'copyMove';
   const cleanupOnDragEnd = () => finishPhotoDrag();
   // Preserve in-app drop targets; Electron takes over only when the drag leaves the window.
   const startNativeDragOnExit = (dragEvent: DragEvent) => {
@@ -265,6 +265,7 @@ function preparePhotoDrag(event: React.DragEvent, photo: Photo, selection: Selec
     window.removeEventListener('mouseup', cleanupOnDragEnd, true);
     window.removeEventListener('dragleave', startNativeDragOnExit, true);
   };
+  event.dataTransfer.effectAllowed = 'copyMove';
   event.dataTransfer.setData('application/x-photoallisai-assets', JSON.stringify(assetIds));
   event.dataTransfer.setData('text/plain', assetIds.length === 1 ? photo.fileName : `${assetIds.length} 张照片`);
   const preview = document.createElement('div');
@@ -1805,15 +1806,30 @@ function displayedFileItem(photo: Photo, results: GenerationResult[], target: st
 }
 
 const RAW_IMAGE_EXTENSIONS = /\.(?:dng|cr2|cr3|nef|nrw|arw|raf|rw2|orf|pef)$/iu;
-function GenerationTree({ results, labelColor, onOpen, onContextMenu }: {
+function generationVersionNumbers(results: GenerationResult[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  return new Map([...results]
+    .sort((a, b) => a.createdAt - b.createdAt || a.version - b.version || a.id.localeCompare(b.id))
+    .map((result) => {
+      const group = result.outputFolderId ? `prompt:${result.batchId}` : `asset:${result.assetId}`;
+      const version = (counts.get(group) ?? 0) + 1;
+      counts.set(group, version);
+      return [result.id, version];
+    }));
+}
+
+function GenerationTree({ results, labelColor, onOpen, onDelete, deletingResultIds, onContextMenu }: {
   results: GenerationResult[];
   labelColor?: Photo['labelColor'];
   onOpen: (result: GenerationResult) => void;
+  onDelete: (result: GenerationResult) => void;
+  deletingResultIds: Set<string>;
   onContextMenu: (event: React.MouseEvent, result: GenerationResult) => void;
 }): React.JSX.Element {
   const canvasRef = useRef<HTMLDivElement>(null);
   const [links, setLinks] = useState<Array<{ parentId: string; childId: string; x1: number; y1: number; x2: number; y2: number }>>([]);
   const ordered = [...results].sort((a, b) => b.version - a.version);
+  const versionNumbers = generationVersionNumbers(results);
   const byId = new Set(ordered.map((result) => result.id));
   const children = new Map<string, GenerationResult[]>();
   for (const result of ordered) {
@@ -1857,8 +1873,9 @@ function GenerationTree({ results, labelColor, onOpen, onContextMenu }: {
   }, [results]);
   const renderNode = ({ result, parentId }: { result: GenerationResult; parentId?: string }): React.JSX.Element => {
     const references = Math.max(0, (result.inputSources?.length ?? 1) - 1);
+    const version = versionNumbers.get(result.id) ?? result.version;
     return <div className="batch-tree-node" data-result-id={result.id} data-parent-result-id={parentId} key={result.id}>
-      <button data-label-color={labelColor ?? undefined} className={`batch-candidate${result.reviewState === 'preferred' ? ' is-best' : ''}`} type="button" title="点击打开大图" onClick={(event) => { event.stopPropagation(); onOpen(result); }} onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); onContextMenu(event, result); }}><img src={result.resultUrl} alt={`生成候选 ${result.version}`} /><small>{result.reviewState === 'preferred' && <Star size={10} fill="currentColor" aria-label="首选" />}V{result.version}</small></button>
+      <div className="batch-candidate-wrap"><button data-label-color={labelColor ?? undefined} className={`batch-candidate${result.reviewState === 'preferred' ? ' is-best' : ''}`} type="button" title="点击打开大图" onClick={(event) => { event.stopPropagation(); onOpen(result); }} onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); onContextMenu(event, result); }}><img src={result.resultUrl} alt={`生成候选 ${version}`} /><small>{result.reviewState === 'preferred' && <Star size={10} fill="currentColor" aria-label="首选" />}V{version}</small></button><button className="batch-candidate-delete" type="button" aria-label={`删除生成图片 V${version}`} title="删除生成图片" disabled={deletingResultIds.has(result.id)} onClick={(event) => { event.stopPropagation(); onDelete(result); }}><X size={13} /></button></div>
       {references > 0 && <span className="batch-tree-reference">＋{references} 张参考</span>}
     </div>;
   };
@@ -2304,6 +2321,17 @@ function Filmstrip({
 
 function ResultFilmstrip({ results, selectedId, onSelect }: { results: GenerationResult[]; selectedId: string | null | undefined; onSelect: (result: GenerationResult) => void }): React.JSX.Element {
   const stripRef = useRef<HTMLDivElement>(null);
+  const [stripHeight, setStripHeight] = useState(0);
+  const [decodedRatios, setDecodedRatios] = useState<Record<string, number>>({});
+  const versionNumbers = generationVersionNumbers(results);
+  useLayoutEffect(() => {
+    const strip = stripRef.current;
+    if (!strip) return;
+    const observer = new ResizeObserver(() => setStripHeight(strip.clientHeight));
+    observer.observe(strip);
+    setStripHeight(strip.clientHeight);
+    return () => observer.disconnect();
+  }, []);
   useEffect(() => { stripRef.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' }); }, [selectedId]);
   return <div className="filmstrip result-filmstrip" role="listbox" aria-label="本批 AI 图片" ref={stripRef} tabIndex={0} onKeyDown={(event) => {
     if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
@@ -2313,11 +2341,15 @@ function ResultFilmstrip({ results, selectedId, onSelect }: { results: Generatio
     const next = results[clamp(index + (event.key === 'ArrowLeft' ? -1 : 1), 0, results.length - 1)];
     if (next) onSelect(next);
   }}>
-    {results.map((result) => <button type="button" role="option" aria-selected={result.id === selectedId} aria-label={`${result.fileName} · V${result.version}`} title={result.fileName} data-result-id={result.id} className={`thumb${result.id === selectedId ? ' is-selected is-chosen' : ''}`} key={result.id} onClick={() => onSelect(result)}>
-      <CatalogImage src={result.resultUrl} alt={result.fileName} />
-      <span className="thumb-index">V{result.version}{result.reviewState === 'preferred' && <Star size={10} fill="currentColor" aria-label="首选" />}</span>
+    {results.map((result) => {
+      const ratio = result.width && result.height ? result.width / result.height : decodedRatios[result.id] ?? 1.5;
+      const width = Math.max(30, Math.round(Math.max(1, stripHeight - 44) * ratio + 14));
+      return <button type="button" role="option" aria-selected={result.id === selectedId} aria-label={`${result.fileName} · V${versionNumbers.get(result.id)}`} title={result.fileName} data-result-id={result.id} className={`thumb${result.id === selectedId ? ' is-selected is-chosen' : ''}`} style={{ width, flexBasis: width, '--thumb-metadata-height': '20px' } as React.CSSProperties} key={result.id} onClick={() => onSelect(result)}>
+      <CatalogImage src={result.resultUrl} alt={result.fileName} onAspectRatio={result.width && result.height ? undefined : (value) => setDecodedRatios((current) => current[result.id] === value ? current : { ...current, [result.id]: value })} />
+      <span className="thumb-index">V{versionNumbers.get(result.id)}{result.reviewState === 'preferred' && <Star size={10} fill="currentColor" aria-label="首选" />}</span>
       <span className="thumb-metadata"><span className="thumb-name">{result.fileName.replace(/__ai__v\d+_.+(?=\.[^.]+$)/i, '')}</span></span>
-    </button>)}
+    </button>;
+    })}
   </div>;
 }
 
@@ -2371,6 +2403,9 @@ function Viewer({
     if (initialVersionTarget) return initialVersionTarget;
     return readVersionTarget();
   });
+  const versionNumbers = resultSequence?.length ? generationVersionNumbers(resultSequence)
+    : new Map([...results].sort((a, b) => a.createdAt - b.createdAt || a.version - b.version || a.id.localeCompare(b.id))
+      .map((result, index) => [result.id, index + 1]));
   useEffect(() => { onVersionTargetChange?.(versionTarget); }, [versionTarget, onVersionTargetChange]);
   const manualStagePhotoId = useRef<string | null>(null);
   const [targetRevision, setTargetRevision] = useState(0);
@@ -2868,7 +2903,7 @@ function Viewer({
           }}>{photo.workflow.members.map((member, index) => <option key={member.asset.id} value={member.asset.id}>{member.stageName}{member.variant ? ` · ${member.variant}` : photo.workflow!.members.filter((item) => item.stageId === member.stageId).length > 1 ? ` · ${index + 1}` : ''} — {member.asset.fileName}{member.asset.offline ? '（离线）' : ''}</option>)}</select>}
           <button className={!selectedResult && versionTarget !== 'raw' && !isDemo ? 'is-current' : ''} type="button" title="按住 O 键可临时查看当前文件" onClick={() => { if (versionTarget === 'raw') changeVersionTarget('stage:original'); else setSelectedResultId(null); }}>{photo.workflow ? '当前文件' : '原图'}</button>
           {isDemo ? <><button type="button">V1</button><button className="is-current" type="button">V2</button></> : [...results].reverse().map((result) => (
-            <button className={`version-button${selectedResult?.id === result.id ? ' is-current' : ''}${result.reviewState === 'preferred' ? ' is-preferred' : result.reviewState === 'rejected' ? ' is-rejected' : ''}`} type="button" key={result.id} onClick={() => setSelectedResultId(result.id)} title={result.reviewState === 'preferred' ? '首选' : result.reviewState === 'accepted' ? '已接受' : result.reviewState === 'rejected' ? '已拒绝' : '未审阅'}>V{result.version}</button>
+            <button className={`version-button${selectedResult?.id === result.id ? ' is-current' : ''}${result.reviewState === 'preferred' ? ' is-preferred' : result.reviewState === 'rejected' ? ' is-rejected' : ''}`} type="button" key={result.id} onClick={() => setSelectedResultId(result.id)} title={result.reviewState === 'preferred' ? '首选' : result.reviewState === 'accepted' ? '已接受' : result.reviewState === 'rejected' ? '已拒绝' : '未审阅'}>V{versionNumbers.get(result.id)}</button>
           ))}
         </div>
         <div className="viewer-library-tools" data-tool-group="library" ref={onToolbarHostChange} />
@@ -3196,6 +3231,7 @@ function GlobalDetailsPanel({ photo, displayedFile }: { photo: Photo; displayedF
 }
 
 function InspectorVersions({ results, trashedResults, onTrashResult, onRestoreResult }: { results: GenerationResult[]; trashedResults: TrashedGenerationResult[]; onTrashResult: (resultId: string) => Promise<void>; onRestoreResult: (resultId: string) => Promise<void> }): React.JSX.Element {
+  const versionNumbers = generationVersionNumbers(results);
   const [pendingId, setPendingId] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const run = async (resultId: string, operation: (id: string) => Promise<void>) => {
@@ -3213,8 +3249,8 @@ function InspectorVersions({ results, trashedResults, onTrashResult, onRestoreRe
     <section className="inspector-section">
       <div className="inspector-heading"><span>生成版本</span><span className="section-count">{results.length} 个</span></div>
       {results.length === 0 ? <div className="inline-empty">尚无可用版本</div> : <div className="version-list">{[...results].sort((a, b) => b.version - a.version).map((result) => <div className={`version-list-row${pendingId === result.id ? ' is-pending' : ''}`} key={result.id}>
-        <span><strong>V{result.version}</strong><small>{result.reviewState === 'preferred' ? '首选' : result.reviewState === 'accepted' ? '已接受' : result.reviewState === 'rejected' ? '已拒绝' : '未审阅'}</small></span>
-        {pendingId === result.id ? <span className="version-confirm"><button type="button" disabled={busyId !== null} onClick={() => setPendingId(null)}>取消</button><button className="is-danger" type="button" disabled={busyId !== null} onClick={() => void run(result.id, onTrashResult)}>{busyId === result.id ? '回收中' : '确认'}</button></span> : <span className="version-row-actions"><em>{new Date(result.createdAt).toLocaleDateString()}</em><button type="button" aria-label={`回收版本 V${result.version}`} disabled={busyId !== null} onClick={() => setPendingId(result.id)}><Trash2 size={12} /></button></span>}
+        <span><strong>V{versionNumbers.get(result.id)}</strong><small>{result.reviewState === 'preferred' ? '首选' : result.reviewState === 'accepted' ? '已接受' : result.reviewState === 'rejected' ? '已拒绝' : '未审阅'}</small></span>
+        {pendingId === result.id ? <span className="version-confirm"><button type="button" disabled={busyId !== null} onClick={() => setPendingId(null)}>取消</button><button className="is-danger" type="button" disabled={busyId !== null} onClick={() => void run(result.id, onTrashResult)}>{busyId === result.id ? '回收中' : '确认'}</button></span> : <span className="version-row-actions"><em>{new Date(result.createdAt).toLocaleDateString()}</em><button type="button" aria-label={`回收版本 V${versionNumbers.get(result.id)}`} disabled={busyId !== null} onClick={() => setPendingId(result.id)}><Trash2 size={12} /></button></span>}
       </div>)}</div>}
     </section>
     {trashedResults.length > 0 && <section className="inspector-section recycle-section">
@@ -3481,6 +3517,7 @@ function CatalogWorkspace(props: LibraryWorkspaceProps & { onOpenPhotoContextMen
   const [dimensionIndexTask, setDimensionIndexTask] = useState<BackgroundFileTask | null>(null);
   const [versionTarget, setVersionTarget] = useState(readVersionTarget);
   const [versionResults, setVersionResults] = useState<Record<string, GenerationResult[]>>(() => Object.fromEntries(CATALOG_VERSION_RESULTS));
+  const [generationCounts, setGenerationCounts] = useState<Record<string, number>>({});
   const [rawCompanions, setRawCompanions] = useState<Record<string, Photo>>(() => Object.fromEntries(CATALOG_RAW_COMPANIONS));
   const [resolvedRawCompanionIds, setResolvedRawCompanionIds] = useState<Set<string>>(() => new Set(CATALOG_RAW_COMPANIONS.keys()));
   // Seed the first lookup from the first visible page. This keeps version-aware
@@ -3503,6 +3540,43 @@ function CatalogWorkspace(props: LibraryWorkspaceProps & { onOpenPhotoContextMen
     return () => window.removeEventListener(VERSION_TARGET_CHANGED_EVENT, update);
   }, []);
   const versionAssetIds = useMemo(() => props.availablePhotos.map((photo) => photo.id), [props.availablePhotos]);
+  useEffect(() => {
+    if (props.isDemo || !previewWindowPhotos.length) return;
+    let active = true;
+    const ids = [...new Set(previewWindowPhotos.map((photo) => photo.id))]
+      .filter((id) => generationCounts[id] === undefined);
+    if (!ids.length) return;
+    const timer = window.setTimeout(() => {
+      void window.desktopApi.countGenerationFamilies(ids).then((counts) => {
+        if (!active) return;
+        setGenerationCounts((current) => {
+          const next = { ...current };
+          let changed = false;
+          for (const id of ids) {
+            const count = counts[id] ?? 0;
+            if (next[id] !== count) { next[id] = count; changed = true; }
+          }
+          const keys = Object.keys(next);
+          for (const id of keys.slice(0, Math.max(0, keys.length - 4096))) delete next[id];
+          return changed ? next : current;
+        });
+      }).catch(() => undefined);
+    }, 120);
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [previewWindowPhotos, props.isDemo, generationCounts]);
+  useEffect(() => window.desktopApi.onGenerationResultsChanged(() => {
+    const ids = [...new Set(previewWindowPhotos.map((photo) => photo.id))];
+    const visible = new Set(ids);
+    setGenerationCounts((current) => Object.fromEntries(Object.entries(current).filter(([id]) => visible.has(id))));
+    if (!ids.length) return;
+    void window.desktopApi.countGenerationFamilies(ids).then((counts) => {
+      setGenerationCounts((current) => {
+        const next = { ...current };
+        for (const id of ids) next[id] = counts[id] ?? 0;
+        return next;
+      });
+    }).catch(() => undefined);
+  }), [previewWindowPhotos]);
   useEffect(() => {
     if (props.isDemo) return;
     const candidates = versionTarget === 'raw' ? props.availablePhotos : previewWindowPhotos;
@@ -3537,15 +3611,17 @@ function CatalogWorkspace(props: LibraryWorkspaceProps & { onOpenPhotoContextMen
     return () => { active = false; window.clearTimeout(timer); };
   }, [props.isDemo, props.availablePhotos, previewWindowPhotos, resolvedRawCompanionIds, versionTarget]);
   useEffect(() => {
-    if (props.isDemo || (versionTarget !== 'latest-ai' && versionTarget !== 'preferred-ai')) return;
-    const pendingIds = versionAssetIds.filter((id) => !resolvedGenerationIds.has(id));
+    if (props.isDemo) return;
+    const queriedIds = versionTarget === 'latest-ai' || versionTarget === 'preferred-ai'
+      ? previewWindowPhotos.map((photo) => photo.id) : [];
+    const pendingIds = queriedIds.filter((id) => !resolvedGenerationIds.has(id));
     let active = true;
-    const visibleIds = new Set(versionAssetIds);
+    const visibleIds = new Set(previewWindowPhotos.map((photo) => photo.id));
     const refresh = async (ids: string[]) => {
       try {
         const next: Record<string, GenerationResult[]> = {};
         for (let offset = 0; offset < ids.length; offset += 500) {
-          Object.assign(next, await window.desktopApi.listGenerationResultsPage(ids.slice(offset, offset + 500)));
+          Object.assign(next, await window.desktopApi.listGenerationFamilyPage(ids.slice(offset, offset + 500)));
           if (!active) return;
         }
         for (const id of ids) next[id] ??= [];
@@ -3572,11 +3648,11 @@ function CatalogWorkspace(props: LibraryWorkspaceProps & { onOpenPhotoContextMen
       } catch { /* Keep the last known versions until the next change. */ }
     };
     if (pendingIds.length) void refresh(pendingIds);
-    const unsubscribe = window.desktopApi.onGenerationResultsChanged((id) => {
-      if (visibleIds.has(id)) void refresh([id]);
+    const unsubscribe = window.desktopApi.onGenerationResultsChanged(() => {
+      void refresh([...visibleIds].filter((id) => resolvedGenerationIds.has(id)));
     });
     return () => { active = false; unsubscribe(); };
-  }, [versionAssetIds, versionTarget, props.isDemo, props.availablePhotos, resolvedGenerationIds]);
+  }, [versionAssetIds, versionTarget, previewWindowPhotos, props.isDemo, props.availablePhotos, resolvedGenerationIds]);
   const versionStages = useMemo(() => [...new Map(props.availablePhotos.flatMap((photo) => resolveViewerVersion(photo, [], versionTarget).stages).map((stage) => [stage.id, stage])).values()], [props.availablePhotos, versionTarget]);
   const rawAvailable = useMemo(() => props.availablePhotos.some((photo) => isRawPhoto(photo) || photo.workflow?.members.some((member) => isRawPhoto(member.asset) && !member.asset.offline) || Boolean(rawCompanions[photo.id])), [props.availablePhotos, rawCompanions]);
   const visibleRawCompanions = versionTarget === 'raw' ? rawCompanions : EMPTY_RAW_COMPANIONS;
@@ -4071,7 +4147,7 @@ function CatalogWorkspace(props: LibraryWorkspaceProps & { onOpenPhotoContextMen
   const selectButton = (photo: Photo) => <input className="catalog-list-select" type="checkbox" aria-label={`选择 ${photo.fileName}`} checked={selection.selectedIds.has(photo.id)} onClick={(event) => event.stopPropagation()} onChange={() => selectPhoto(photo, 'toggle')} />;
   const photoImage = (photo: Photo) => {
     const preview = previewPhoto(photo);
-    return <span className="catalog-list-thumb">{preview.thumbnailSrc || preview.src ? <CatalogImage src={preview.thumbnailSrc ?? preview.src} alt="" eager={eagerCatalogIds.has(photo.id)} /> : <Image size={18} />}{mediaTypeForFormat(photo.format) === 'video' && <VideoHoverPreview assetId={photo.id} />}{photo.liveMotionUrl && <span className="catalog-media-badge is-live" title="实况照片" aria-label="实况照片"><Sparkles size={11} /></span>}{mediaTypeForFormat(photo.format) === 'video' && <VideoDurationBadge assetId={photo.id} />}</span>;
+    return <span className="catalog-list-thumb">{preview.thumbnailSrc || preview.src ? <CatalogImage src={preview.thumbnailSrc ?? preview.src} alt="" eager={eagerCatalogIds.has(photo.id)} /> : <Image size={18} />}{mediaTypeForFormat(photo.format) === 'video' && <VideoHoverPreview assetId={photo.id} />}{photo.liveMotionUrl && <span className="catalog-media-badge is-live" title="实况照片" aria-label="实况照片"><Sparkles size={11} /></span>}{mediaTypeForFormat(photo.format) === 'video' && <VideoDurationBadge assetId={photo.id} />}{(generationCounts[photo.id] ?? 0) > 0 && <span className="catalog-generation-count" title={`${generationCounts[photo.id]!} 张 AI 生成图`} aria-label={`${generationCounts[photo.id]!} 张 AI 生成图`}><Sparkles size={9} />{generationCounts[photo.id]!}</span>}</span>;
   };
   const columns = catalogColumns.filter((column) => visibleColumns.includes(column.id));
   const listStyle = { gridTemplateColumns: `24px ${columns.map((column) => column.width).join(' ')}` };
@@ -4191,7 +4267,7 @@ function CatalogWorkspace(props: LibraryWorkspaceProps & { onOpenPhotoContextMen
   const rawLayoutReady = props.isDemo || versionTarget !== 'raw' || props.availablePhotos.every((photo) => isRawPhoto(photo)
     || photo.workflow?.members.some((member) => isRawPhoto(member.asset) && !member.asset.offline)
     || resolvedRawCompanionIds.has(photo.id));
-  const versionLayoutReady = rawLayoutReady && (props.isDemo || (versionTarget !== 'latest-ai' && versionTarget !== 'preferred-ai') || versionAssetIds.every((id) => resolvedGenerationIds.has(id)));
+  const versionLayoutReady = rawLayoutReady && (props.isDemo || (versionTarget !== 'latest-ai' && versionTarget !== 'preferred-ai') || previewWindowPhotos.every((photo) => resolvedGenerationIds.has(photo.id)));
   const catalogLayoutReady = versionLayoutReady && (viewMode === 'grid' || viewMode === 'list' || (viewMode === 'justified' ? Boolean(justifiedLayout) : Boolean(masonryLayout)));
   const gridVisiblePhotos = useMemo(() => gridWindow ? props.availablePhotos.slice(gridWindow.startRow * gridColumns, gridWindow.endRow * gridColumns) : null, [props.availablePhotos, gridWindow, gridColumns]);
   const justifiedPhotos = useMemo(() => photoGroups.flatMap((group) => group.items), [photoGroups]);
@@ -4285,7 +4361,7 @@ function CatalogWorkspace(props: LibraryWorkspaceProps & { onOpenPhotoContextMen
                 const preview = previewPhoto(photo);
                 const justifiedSize = justifiedSizes[photo.id];
                 return <button className={`catalog-card${selection.selectedIds.has(photo.id) ? ' is-selected' : ''}${selection.selectedIds.size > 1 && selection.selectedIds.has(photo.id) ? ' is-multi-selected' : ''}${selection.focusId === photo.id ? ' is-focused' : ''}${photo.offline ? ' is-offline' : ''}`} style={masonryWindow ? masonryLayout!.positions.get(photo.id) : viewMode === 'justified' && justifiedSize ? { width: justifiedSize.width, '--thumbnail-height': `${justifiedSize.height}px` } as React.CSSProperties : undefined} type="button" role="option" aria-selected={selection.selectedIds.has(photo.id)} aria-grabbed={selection.selectedIds.has(photo.id)} data-asset-id={photo.id} data-index-width={preview.width ?? undefined} data-index-height={preview.height ?? undefined} data-label-color={photo.labelColor ?? undefined} aria-description={photo.labelColor ? `${photoColorName(photo.labelColor)}标签` : undefined} draggable key={photo.id} onDragStart={(event) => dragDisplayed(event, photo)} onDragEnd={finishPhotoDrag} onContextMenu={(event) => props.onOpenPhotoContextMenu?.(event, photo)} onClick={(event) => selectPhoto(photo, event.shiftKey ? 'range' : event.metaKey || event.ctrlKey ? 'toggle' : 'replace')} onDoubleClick={() => { if (!selection.selectedIds.has(photo.id)) selectPhoto(photo, 'replace'); props.onOpenViewer(photo.id, orderedIds); }}>
-              <span className="catalog-card-image"><span className="raw-placeholder"><Image size={25} /><small>{photo.format}</small></span>{preview.thumbnailSrc || preview.src ? <GalleryThumbnail key={preview.thumbnailSrc ?? preview.src} src={preview.thumbnailSrc ?? preview.src} previewSrc={preview.src} eager={eagerCatalogIds.has(photo.id)} /> : null}{mediaTypeForFormat(photo.format) === 'video' && <VideoHoverPreview assetId={photo.id} />}{photo.liveMotionUrl && <span className="catalog-media-badge is-live" title="实况照片" aria-label="实况照片"><Sparkles size={12} /></span>}{mediaTypeForFormat(photo.format) === 'video' && <VideoDurationBadge assetId={photo.id} />}{selection.selectedIds.size > 1 && selection.selectedIds.has(photo.id) && <span className="selection-check"><Check size={12} /></span>}{photo.offline && <i className="offline-badge">离线</i>}</span>
+              <span className="catalog-card-image"><span className="raw-placeholder"><Image size={25} /><small>{photo.format}</small></span>{preview.thumbnailSrc || preview.src ? <GalleryThumbnail key={preview.thumbnailSrc ?? preview.src} src={preview.thumbnailSrc ?? preview.src} previewSrc={preview.src} eager={eagerCatalogIds.has(photo.id)} /> : null}{mediaTypeForFormat(photo.format) === 'video' && <VideoHoverPreview assetId={photo.id} />}{photo.liveMotionUrl && <span className="catalog-media-badge is-live" title="实况照片" aria-label="实况照片"><Sparkles size={12} /></span>}{mediaTypeForFormat(photo.format) === 'video' && <VideoDurationBadge assetId={photo.id} />}{(generationCounts[photo.id] ?? 0) > 0 && <span className="catalog-generation-count" title={`${generationCounts[photo.id]!} 张 AI 生成图`} aria-label={`${generationCounts[photo.id]!} 张 AI 生成图`}><Sparkles size={11} />{generationCounts[photo.id]!}</span>}{selection.selectedIds.size > 1 && selection.selectedIds.has(photo.id) && <span className="selection-check"><Check size={12} /></span>}{photo.offline && <i className="offline-badge">离线</i>}</span>
               <span className="catalog-photo-badges"><PhotoFlag photo={photo} /></span>
               <span className="catalog-card-meta"><strong title={photo.fileName}>{photo.fileName}</strong>{photo.rating > 0 && <span className="catalog-card-rating" aria-label={`${photo.rating} 星`}>{Array.from({ length: photo.rating }, (_, index) => <Star key={index} size={10} fill="currentColor" />)}</span>}{photo.workflow && <small title={`${photo.workflow.name} · 按规则关联`}>{photo.workflow.members.length} 版本</small>}{photo.workflowConflict && <small title="多条流程规则同时匹配，已保留独立显示">规则冲突</small>}</span>
             </button>;
@@ -4662,7 +4738,7 @@ function PopulatedLibraryWorkspace(props: PopulatedLibraryWorkspaceProps): React
     if (isDemo) return;
     let active = true;
     const refresh = () => {
-      void window.desktopApi.listGenerationResults(selected.id).then((items) => {
+      void window.desktopApi.listGenerationFamily(selected.id).then((items) => {
         if (active) {
           setGenerationResults(items);
           setGenerationAssetId(selected.id);
@@ -4670,9 +4746,7 @@ function PopulatedLibraryWorkspace(props: PopulatedLibraryWorkspaceProps): React
       });
     };
     refresh();
-    const unsubscribe = window.desktopApi.onGenerationResultsChanged((assetId) => {
-      if (assetId === selected.id) refresh();
-    });
+    const unsubscribe = window.desktopApi.onGenerationResultsChanged(refresh);
     return () => { active = false; unsubscribe(); };
   }, [isDemo, selected.id]);
 
@@ -5175,7 +5249,7 @@ function PopulatedLibraryWorkspace(props: PopulatedLibraryWorkspaceProps): React
         {!photoContextMenu.resultId && <button type="button" role="menuitem" disabled={generationProfiles.length === 0} onClick={() => { void generateSelection({ providerProfileId: generationProfiles[0]!.id, template: null, count: 1, instruction: '', disabledActionIds: new Set() }); setPhotoContextMenu(null); }}><WandSparkles size={14} /><span>按默认方案生成</span><MenuShortcut keys={aiShortcut('G')} /></button>}
         <div className="photo-menu-export-options">{!photoContextMenu.resultId && <select aria-label="导出版本范围" value={exportSelectionMode} onChange={(event) => setExportSelectionMode(event.target.value as ExportSelectionMode)}><option value="preferred-or-latest">每张首选 / 最新版本</option><option value="accepted">所有已接受版本</option><option value="all">所有生成版本</option></select>}<select aria-label="右键菜单导出预设" value={selectedExportPresetId ?? ''} onChange={(event) => setSelectedExportPresetId(event.target.value || null)}><option value="">保留文件名 · 原格式</option>{exportPresets.map((preset) => <option key={preset.id} value={preset.id}>{preset.name}</option>)}</select></div>
         {photoContextMenu.resultId && <>
-          <div className="folder-menu-title">生成版本 V{currentGenerationResults.find((result) => result.id === photoContextMenu.resultId)?.version}</div>
+          <div className="folder-menu-title">生成版本 V{generationVersionNumbers(currentGenerationResults).get(photoContextMenu.resultId)}</div>
           <button type="button" role="menuitem" onClick={() => { void exportResults([photoContextMenu.resultId!]); setPhotoContextMenu(null); }}><Download size={14} /><span>导出当前版本…</span></button>
           <button type="button" role="menuitem" onClick={() => { const result = currentGenerationResults.find((item) => item.id === photoContextMenu.resultId); if (result) void regenerate(result).then(setOperationNotice).catch(() => setOperationNotice('无法再次生成，请检查模型配置。')); setPhotoContextMenu(null); }}><RotateCcw size={14} /><span>按当前方案再次生成</span></button>
           <button type="button" role="menuitem" onClick={() => { void window.desktopApi.revealGenerationResult(photoContextMenu.resultId!).catch(() => setOperationNotice('无法打开生成文件位置。')); setPhotoContextMenu(null); }}><FolderOpen size={14} /><span>在文件管理器中显示生成版本</span></button>
@@ -5308,18 +5382,32 @@ function AiWorkflowPage({ photos: availablePhotos, focusId, workflowAssetIds, wo
   const [templates, setTemplates] = useState<PromptTemplate[]>([]);
   const [templatePickerOpen, setTemplatePickerOpen] = useState(false);
   const promptEditorRef = useRef<HTMLDivElement>(null);
+  const queueViewportRef = useRef<HTMLDivElement>(null);
+  const pendingQueueAnchor = useRef<{ id: string; top: number } | null>(null);
+  const skipSelectionScroll = useRef(false);
   useEffect(() => {
     if (!templatePickerOpen) return;
     const closeOnOutsidePointer = (event: PointerEvent) => {
-      if (event.target instanceof Node && !promptEditorRef.current?.contains(event.target)) setTemplatePickerOpen(false);
+      if (!(event.target instanceof Node)) return;
+      const editor = promptEditorRef.current;
+      if (!editor?.querySelector('.template-prompt-picker')?.contains(event.target)
+        && !editor?.querySelector('.template-prompt-add')?.contains(event.target)) setTemplatePickerOpen(false);
+    };
+    const closeOnOutsideFocus = (event: FocusEvent) => {
+      if (!(event.target instanceof Node)) return;
+      const editor = promptEditorRef.current;
+      if (!editor?.querySelector('.template-prompt-picker')?.contains(event.target)
+        && !editor?.querySelector('.template-prompt-add')?.contains(event.target)) setTemplatePickerOpen(false);
     };
     const closeOnEscape = (event: KeyboardEvent) => {
       if (event.key === 'Escape') setTemplatePickerOpen(false);
     };
     document.addEventListener('pointerdown', closeOnOutsidePointer);
+    document.addEventListener('focusin', closeOnOutsideFocus);
     window.addEventListener('keydown', closeOnEscape);
     return () => {
       document.removeEventListener('pointerdown', closeOnOutsidePointer);
+      document.removeEventListener('focusin', closeOnOutsideFocus);
       window.removeEventListener('keydown', closeOnEscape);
     };
   }, [templatePickerOpen]);
@@ -5344,15 +5432,17 @@ function AiWorkflowPage({ photos: availablePhotos, focusId, workflowAssetIds, wo
   const setPromptItems = onPromptItemsChange;
   const [promptItemTasks, setPromptItemTasks] = useState<Record<string, PersistedTask[]>>({});
   const ids = workflowAssetIds;
-  const togglePromptTemplate = (template: PromptTemplate) => {
-    const selected = selectedPromptTemplates.some((item) => item.id === template.id);
+  const removePromptTemplate = (item: { id: string; body: string }) => {
     const currentText = globalRules.filter((item) => item.enabled).map((item) => item.text).join('\n');
-    if (selected) {
-      const savedBody = selectedPromptTemplates.find((item) => item.id === template.id)!.body;
-      const nextText = savedBody && currentText.includes(savedBody) ? currentText.replace(savedBody, '').replace(/\n{3,}/gu, '\n\n').trim() : currentText;
-      onGlobalRulesChange([{ id: 'batch-prompt', text: nextText, enabled: true }]);
-      onSelectedPromptTemplatesChange((items) => items.filter((item) => item.id !== template.id));
-    } else {
+    const nextText = item.body && currentText.includes(item.body) ? currentText.replace(item.body, '').replace(/\n{3,}/gu, '\n\n').trim() : currentText;
+    onGlobalRulesChange([{ id: 'batch-prompt', text: nextText, enabled: true }]);
+    onSelectedPromptTemplatesChange((items) => items.filter((selected) => selected.id !== item.id));
+  };
+  const togglePromptTemplate = (template: PromptTemplate) => {
+    const selected = selectedPromptTemplates.find((item) => item.id === template.id);
+    if (selected) removePromptTemplate(selected);
+    else {
+      const currentText = globalRules.filter((item) => item.enabled).map((item) => item.text).join('\n');
       const nextText = [currentText, template.body].filter(Boolean).join('\n\n');
       onGlobalRulesChange([{ id: 'batch-prompt', text: nextText, enabled: true }]);
       onSelectedPromptTemplatesChange((items) => [...items, { id: template.id, body: template.body }]);
@@ -5414,12 +5504,54 @@ function AiWorkflowPage({ photos: availablePhotos, focusId, workflowAssetIds, wo
   </div>;
   const currentId = focusId && ids.includes(focusId) ? focusId : workflowPhotos[0]?.id ?? null;
   const effectiveCurrentId = currentWorkflowItemId && ids.includes(currentWorkflowItemId) ? currentWorkflowItemId : localFocusId && ids.includes(localFocusId) ? localFocusId : currentId;
+  const preserveQueuePosition = (id: string) => {
+    const viewport = queueViewportRef.current;
+    if (viewport) {
+      const items = [...viewport.querySelectorAll<HTMLElement>('.batch-queue-item')];
+      const removed = items.find((item) => item.dataset.workflowAssetId === id || item.dataset.promptGenerationItem === id);
+      const firstVisible = items.find((item) => item !== removed && item.getBoundingClientRect().bottom > viewport.getBoundingClientRect().top);
+      const anchor = firstVisible ?? [...items].reverse().find((item) => item !== removed);
+      if (anchor) pendingQueueAnchor.current = {
+        id: anchor.dataset.workflowAssetId ?? anchor.dataset.promptGenerationItem!,
+        top: anchor.getBoundingClientRect().top
+      };
+    }
+    if (effectiveCurrentId === id) skipSelectionScroll.current = true;
+  };
+  useLayoutEffect(() => {
+    const anchor = pendingQueueAnchor.current;
+    const viewport = queueViewportRef.current;
+    if (!anchor || !viewport) return;
+    const item = [...viewport.querySelectorAll<HTMLElement>('.batch-queue-item')]
+      .find((entry) => entry.dataset.workflowAssetId === anchor.id || entry.dataset.promptGenerationItem === anchor.id);
+    if (item) viewport.scrollTop += item.getBoundingClientRect().top - anchor.top;
+    pendingQueueAnchor.current = null;
+  }, [workflowAssetIds, promptItems]);
   useEffect(() => {
     if (!effectiveCurrentId) return;
+    if (skipSelectionScroll.current) { skipSelectionScroll.current = false; return; }
     const frame = requestAnimationFrame(() => document.querySelector<HTMLElement>(`[data-workflow-asset-id="${effectiveCurrentId}"]`)?.scrollIntoView({ block: 'nearest' }));
     return () => cancelAnimationFrame(frame);
   }, [effectiveCurrentId]);
   const [generationResults, setGenerationResults] = useState<Record<string, GenerationResult[]>>({});
+  const [deletedResultIds, setDeletedResultIds] = useState<Set<string>>(() => new Set());
+  const [deletingResultIds, setDeletingResultIds] = useState<Set<string>>(() => new Set());
+  const deletingResultIdsRef = useRef(new Set<string>());
+  const deleteGeneratedResult = async (result: GenerationResult) => {
+    if (deletingResultIdsRef.current.has(result.id)) return;
+    deletingResultIdsRef.current.add(result.id);
+    setDeletingResultIds(new Set(deletingResultIdsRef.current));
+    try {
+      await window.desktopApi.trashGenerationResult({ resultId: result.id });
+      setDeletedResultIds((current) => new Set(current).add(result.id));
+      setGenerationResults((current) => ({ ...current, [result.assetId]: (current[result.assetId] ?? []).filter((item) => item.id !== result.id) }));
+    } catch {
+      setNotice('删除生成图片失败，请重试。');
+    } finally {
+      deletingResultIdsRef.current.delete(result.id);
+      setDeletingResultIds(new Set(deletingResultIdsRef.current));
+    }
+  };
   const [generationResultsReadyKey, setGenerationResultsReadyKey] = useState('');
   const generationResultsKeyRef = useRef('');
   const [batchContextMenu, setBatchContextMenu] = useState<{ x: number; y: number; assetId: string; resultId?: string } | null>(null);
@@ -5442,20 +5574,32 @@ function AiWorkflowPage({ photos: availablePhotos, focusId, workflowAssetIds, wo
   const submitting = useRef(false);
   const [submissionId, setSubmissionId] = useState(() => window.localStorage.getItem(`${WORKFLOW_DRAFT_KEY}.submission`) ?? '');
   const [submissionTasks, setSubmissionTasks] = useState<PersistedTask[]>([]);
+  const [controlledTasks, setControlledTasks] = useState<Record<string, PersistedTask>>({});
   const generationTasks = useMemo(() => {
     const merged = new Map(tasks.filter((task) => task.kind === 'generation').map((task) => [task.id, task]));
-    for (const task of submissionTasks) {
+    for (const task of [...submissionTasks, ...Object.values(controlledTasks)]) {
       if (!merged.has(task.id) || merged.get(task.id)!.updatedAt <= task.updatedAt) merged.set(task.id, task);
     }
     return [...merged.values()].sort((a, b) => b.createdAt - a.createdAt);
-  }, [tasks, submissionTasks]);
+  }, [tasks, submissionTasks, controlledTasks]);
   const latestGenerationTasks = (assetId: string) => {
     const assetTasks = generationTasks.filter((task) => task.assetId === assetId);
     const latest = assetTasks[0];
     return latest ? assetTasks.filter((task) => (task.payload.submissionId ?? task.payload.batchId) === (latest.payload.submissionId ?? latest.payload.batchId)) : [];
   };
   const isUnfinished = (task: PersistedTask) => !['completed', 'failed', 'canceled'].includes(task.status);
-  const generationActive = [...ids.map((id) => generationTasks.some((task) => task.assetId === id && isUnfinished(task))), ...promptItems.map((item) => (promptItemTasks[item.id] ?? []).some(isUnfinished))].every(Boolean);
+  const [queueControlBusy, setQueueControlBusy] = useState(false);
+  const queueAssetIds = new Set(ids);
+  const queuePromptIds = new Set(promptItems.map((item) => item.id));
+  const queueTasksById = new Map<string, PersistedTask>();
+  for (const task of [...generationTasks, ...promptItems.flatMap((item) => promptItemTasks[item.id] ?? []), ...Object.values(controlledTasks)]) {
+    if (!(task.assetId && queueAssetIds.has(task.assetId))
+      && !(typeof task.payload.textItemId === 'string' && queuePromptIds.has(task.payload.textItemId))) continue;
+    const previous = queueTasksById.get(task.id);
+    if (!previous || previous.updatedAt < task.updatedAt) queueTasksById.set(task.id, task);
+  }
+  const queueTasks = [...queueTasksById.values()].filter(isUnfinished);
+  const queueMode = queueTasks.length === 0 ? 'idle' : queueTasks.every((task) => task.status === 'paused') ? 'paused' : 'running';
   const batchCompleted = submissionTasks.filter((task) => task.status === 'completed').length;
   const batchFailed = submissionTasks.filter((task) => task.status === 'failed').length;
   const batchCanceled = submissionTasks.filter((task) => task.status === 'canceled').length;
@@ -5566,7 +5710,7 @@ function AiWorkflowPage({ photos: availablePhotos, focusId, workflowAssetIds, wo
   const openGeneratedViewer = async (candidate: GenerationResult) => {
     try {
       // Browse the same candidates shown in the queue, including earlier submissions.
-      const results = workflowPhotos.flatMap((photo) => (generationResults[photo.id] ?? []).slice(0, 8));
+      const results = workflowPhotos.flatMap((photo) => (generationResults[photo.id] ?? []).filter((result) => !deletedResultIds.has(result.id)));
       onOpenViewer(candidate.assetId, workflowAssetIds, { resultId: candidate.id, results });
     } catch { setNotice('无法读取该批生成图片，请稍后重试。'); }
   };
@@ -5685,22 +5829,53 @@ function AiWorkflowPage({ photos: availablePhotos, focusId, workflowAssetIds, wo
     } catch (error) { setNotice(`已提交 ${submittedCount} 个生成任务；${error instanceof Error ? error.message : String(error)}`); }
     finally { submitting.current = false; setBusy(false); }
   };
+  const controlQueue = async (action: 'pause' | 'resume' | 'cancel') => {
+    if (queueControlBusy || submitting.current) return;
+    const targets = queueTasks.filter((task) => action === 'resume' ? task.status === 'paused'
+      : action === 'pause' ? ['queued', 'preparing', 'uploading', 'processing', 'downloading'].includes(task.status)
+        : isUnfinished(task));
+    if (!targets.length) return;
+    setQueueControlBusy(true);
+    const updated: PersistedTask[] = [];
+    let failed = 0;
+    try {
+      for (let offset = 0; offset < targets.length; offset += 16) {
+        const results = await Promise.allSettled(targets.slice(offset, offset + 16).map((task) => action === 'pause'
+          ? window.desktopApi.pauseTask(task.id) : action === 'resume'
+            ? window.desktopApi.resumeTask(task.id) : window.desktopApi.cancelTask(task.id)));
+        for (const result of results) {
+          if (result.status === 'fulfilled') updated.push(result.value);
+          else failed += 1;
+        }
+        if (updated.length) {
+          const changed = new Map(updated.map((task) => [task.id, task]));
+          setControlledTasks((current) => ({ ...current, ...Object.fromEntries(changed) }));
+          setSubmissionTasks((current) => current.map((task) => changed.get(task.id) ?? task));
+          setPromptItemTasks((current) => Object.fromEntries(Object.entries(current).map(([id, items]) => [id, items.map((task) => changed.get(task.id) ?? task)])));
+        }
+      }
+      const verb = action === 'pause' ? '暂停' : action === 'resume' ? '继续' : '停止';
+      setNotice(failed ? `已${verb} ${updated.length} 项，${failed} 项未能处理；任务状态会继续更新。` : `已${verb} ${updated.length} 项生成任务。`);
+    } finally {
+      setQueueControlBusy(false);
+    }
+  };
   return <main className="ai-workflow-page batch-workspace" onDragOver={(event) => { if ((event.target as Element).closest('[data-workflow-asset-id], [data-prompt-generation-item]') && hasPhotoDrag(event)) { event.preventDefault(); event.dataTransfer.dropEffect = 'copy'; } }} onDrop={(event) => { const target = (event.target as Element).closest<HTMLElement>('[data-workflow-asset-id], [data-prompt-generation-item]'); const ids = photoDragIds(event); if (!target || !ids) return; event.preventDefault(); event.stopPropagation(); addReferences(target.dataset.promptGenerationItem ?? target.dataset.workflowAssetId!, ids, Boolean(target.dataset.promptGenerationItem)); finishPhotoDrag(); }} onFocusCapture={(event) => { const target = (event.target as HTMLElement).closest<HTMLElement>('[data-workflow-asset-id]'); const id = target?.dataset.workflowAssetId; if (id) { setLocalFocusId(id); onCurrentWorkflowItemChange(id); onFocusAsset(id); } }}>
-    <div className="workflow-body">
+    <div className="workflow-body" ref={queueViewportRef}>
       <section className="workflow-main">
-        <section className="batch-prompt-card"><div><span>批次整体提示词</span><label className="batch-model-choice"><select aria-label="本批生成模型" value={generationProfileId || (profiles.find((item) => item.purpose === 'generation' && item.enabled && item.isDefault) ?? profiles.find((item) => item.purpose === 'generation' && item.enabled))?.id || ''} onChange={(event) => setGenerationProfileId(event.target.value)}>{!profiles.some((item) => item.purpose === 'generation' && item.enabled) && <option value="">尚未配置生成模型</option>}{profiles.filter((item) => item.purpose === 'generation' && item.enabled).map((item) => <option key={item.id} value={item.id}>{item.name}{item.isDefault ? ' · 默认' : ''}</option>)}</select></label></div><div className="batch-prompt-editor" ref={promptEditorRef}>{enablePromptItems && <><button type="button" className="template-prompt-add" aria-label="插入提示词模板" title="组合提示词模板" aria-expanded={templatePickerOpen} onClick={() => setTemplatePickerOpen((value) => !value)}><Plus size={14} /></button>{selectedPromptTemplates.length > 0 && <div className="template-prompt-chips" aria-label="已选模板">{selectedPromptTemplates.map((item) => <span className="template-prompt-chip" key={item.id} title={templates.find((template) => template.id === item.id)?.name ?? item.id}>{templates.find((template) => template.id === item.id)?.name ?? item.id}</span>)}</div>}</>}<textarea aria-label="批次整体提示词" value={globalRules.filter((item) => item.enabled).map((item) => item.text).join('\n')} onChange={(event) => onGlobalRulesChange([{ id: 'batch-prompt', text: event.target.value, enabled: true }])} placeholder="描述所有照片共有的修图要求" />{enablePromptItems && templatePickerOpen && <div className="template-prompt-picker" role="dialog" aria-label="选择提示词模板"><header><strong>组合模板</strong><select aria-label="模板排序" value={templateOrder} onChange={(event) => { const order = event.target.value as typeof templateOrder; setTemplateOrder(order); try { localStorage.setItem('photoallisai.template-picker-order', order); } catch { /* in-memory order remains */ } }}><option value="recent">最近使用</option><option value="created">创建时间</option><option value="used">使用次数</option><option value="name">名称</option></select><button type="button" aria-label="关闭模板列表" onClick={() => setTemplatePickerOpen(false)}><X size={13} /></button></header><div className="template-prompt-options">{orderedPromptTemplates.map((template) => <label key={template.id}><input type="checkbox" checked={selectedPromptTemplates.some((item) => item.id === template.id)} onChange={() => togglePromptTemplate(template)} /><span><strong>{template.name}</strong><small>{template.category} · {template.description || '暂无描述'}</small></span></label>)}{templates.length === 0 && <p>暂无模板</p>}</div></div>}</div></section>
+        <section className="batch-prompt-card"><div><span>批次整体提示词</span><label className="batch-model-choice"><select aria-label="本批生成模型" value={generationProfileId || (profiles.find((item) => item.purpose === 'generation' && item.enabled && item.isDefault) ?? profiles.find((item) => item.purpose === 'generation' && item.enabled))?.id || ''} onChange={(event) => setGenerationProfileId(event.target.value)}>{!profiles.some((item) => item.purpose === 'generation' && item.enabled) && <option value="">尚未配置生成模型</option>}{profiles.filter((item) => item.purpose === 'generation' && item.enabled).map((item) => <option key={item.id} value={item.id}>{item.name}{item.isDefault ? ' · 默认' : ''}</option>)}</select></label></div><div className="batch-prompt-editor" ref={promptEditorRef}>{enablePromptItems && <><button type="button" className="template-prompt-add" aria-label="插入提示词模板" title="组合提示词模板" aria-expanded={templatePickerOpen} onClick={() => setTemplatePickerOpen((value) => !value)}><Plus size={14} /></button>{selectedPromptTemplates.length > 0 && <div className="template-prompt-chips" aria-label="已选模板">{selectedPromptTemplates.map((item) => { const name = templates.find((template) => template.id === item.id)?.name ?? item.id; return <span className="template-prompt-chip" key={item.id} title={name}><span>{name}</span><button type="button" aria-label={`移除模板 ${name}`} title={`移除模板 ${name}`} onClick={() => removePromptTemplate(item)}><X size={11} /></button></span>; })}</div>}</>}<textarea aria-label="批次整体提示词" value={globalRules.filter((item) => item.enabled).map((item) => item.text).join('\n')} onChange={(event) => onGlobalRulesChange([{ id: 'batch-prompt', text: event.target.value, enabled: true }])} placeholder="描述所有照片共有的修图要求" />{enablePromptItems && templatePickerOpen && <div className="template-prompt-picker" role="dialog" aria-label="选择提示词模板"><header><strong>组合模板</strong><select aria-label="模板排序" value={templateOrder} onChange={(event) => { const order = event.target.value as typeof templateOrder; setTemplateOrder(order); try { localStorage.setItem('photoallisai.template-picker-order', order); } catch { /* in-memory order remains */ } }}><option value="recent">最近使用</option><option value="created">创建时间</option><option value="used">使用次数</option><option value="name">名称</option></select><button type="button" aria-label="关闭模板列表" onClick={() => setTemplatePickerOpen(false)}><X size={13} /></button></header><div className="template-prompt-options">{orderedPromptTemplates.map((template) => <label key={template.id}><input type="checkbox" checked={selectedPromptTemplates.some((item) => item.id === template.id)} onChange={() => togglePromptTemplate(template)} /><span><strong>{template.name}</strong><small>{template.category} · {template.description || '暂无描述'}</small></span></label>)}{templates.length === 0 && <p>暂无模板</p>}</div></div>}</div></section>
         <div className="batch-queue-toolbar">
           <div className="batch-queue-heading" role="region" aria-label="本批生成进度" aria-live="polite">
-            <strong>处理队列</strong>
-            <span>{submissionTasks.length > 0 ? `${workflowPhotos.length} 张 · 完成 ${batchCompleted}/${submissionTasks.length}${batchFailed > 0 ? ` · 失败 ${batchFailed}` : ''}${batchCanceled > 0 ? ` · 取消 ${batchCanceled}` : ''}${batchRunning > 0 ? ` · 生成中 ${batchRunning}` : ''}${batchQueued > 0 ? ` · 排队 ${batchQueued}` : ''}${batchPaused > 0 ? ` · 暂停 ${batchPaused}` : ''}` : `${workflowPhotos.length} 张 · 待生成 ${workflowPhotos.length * generationCount} 个版本`}</span>
+            <strong>处理队列 <span>{workflowPhotos.length + promptItems.length} 项</span></strong>
+            <span>{submissionTasks.length > 0 ? `本轮任务：完成 ${batchCompleted}/${submissionTasks.length}${batchFailed > 0 ? ` · 失败 ${batchFailed}` : ''}${batchCanceled > 0 ? ` · 已停止 ${batchCanceled}` : ''}${batchRunning > 0 ? ` · 生成中 ${batchRunning}` : ''}${batchQueued > 0 ? ` · 排队 ${batchQueued}` : ''}${batchPaused > 0 ? ` · 已暂停 ${batchPaused}` : ''}` : '尚无本轮任务'}</span>
             {batchPending && <progress aria-label="本批已结束版本" value={batchCompleted + batchFailed + batchCanceled} max={submissionTasks.length} />}
             {batchFailed > 0 && <button className="quiet-button compact" type="button" disabled={busy || batchRunning > 0 || batchQueued > 0 || batchPaused > 0} onClick={() => void retryGeneration(submissionTasks.filter((task) => task.status === 'failed'))}>重试失败</button>}
             {enablePromptItems && <button className="quiet-button compact batch-add-prompt" type="button" aria-label="添加生图队列项" title={outputFolderId ? `在「${outputFolderName}」添加生图项` : '先在图库选择一个关联文件夹'} disabled={busy || !outputFolderId} onClick={() => { const id = crypto.randomUUID(); setPromptItems((items) => [...items, { id, outputFolderId: outputFolderId!, outputFolderName, prompt: '', referenceAssetIds: [] }]); onCurrentWorkflowItemChange(id); setNotice('已添加生图项，填写单独提示词或使用批次整体提示词。'); }}><Plus size={13} />生图</button>}
           </div>
-          <div className="batch-queue-toolbar-actions"><label><span>每项生成</span><input aria-label="默认生成数量" type="number" min="1" max="8" value={generationCount} onChange={(event) => setGenerationCount(clamp(Number(event.target.value) || 1, 1, 8))} /></label><button className="quiet-button compact" type="button" disabled={busy || workflowPhotos.length === 0} onClick={() => void analyze()}><Sparkles size={12} />视觉分析</button><button className="primary-action compact" type="button" disabled={busy || generationActive || generationResultsReadyKey !== idsKey || (workflowPhotos.length === 0 && promptItems.length === 0)} onClick={() => void generate()}><WandSparkles size={12} />{busy ? '正在提交…' : generationActive ? '全部运行中…' : generationResultsReadyKey !== idsKey ? '读取版本…' : '生成全部'}</button><button className="quiet-button compact" type="button" aria-label="清空处理列表" title="清空处理列表（后台任务继续运行）" disabled={workflowAssetIds.length === 0 && promptItems.length === 0} onClick={() => { onClearAssets(); setPromptItems([]); onCurrentWorkflowItemChange(null); setNotice('已清空处理列表。'); }}><X size={12} /></button></div>
+          <div className="batch-queue-toolbar-actions"><label><span>每项生成</span><input aria-label="默认生成数量" type="number" min="1" max="8" value={generationCount} onChange={(event) => setGenerationCount(clamp(Number(event.target.value) || 1, 1, 8))} /></label><button className="quiet-button compact" type="button" disabled={busy || workflowPhotos.length === 0} onClick={() => void analyze()}><Sparkles size={12} />视觉分析</button><button className={`primary-action compact batch-run-button${queueMode === 'running' ? ' is-running' : ''}`} type="button" aria-label={queueMode === 'running' ? '暂停运行' : queueMode === 'paused' ? '继续运行' : '全部运行'} disabled={busy || queueControlBusy || queueMode === 'idle' && (generationResultsReadyKey !== idsKey || workflowPhotos.length === 0 && promptItems.length === 0)} onClick={() => void (queueMode === 'idle' ? generate() : controlQueue(queueMode === 'running' ? 'pause' : 'resume'))}>{busy ? <><LoaderCircle size={12} className="batch-generation-spinner" />正在提交…</> : queueMode === 'running' ? <><span className="batch-run-status"><LoaderCircle size={12} className="batch-generation-spinner" />全部运行中</span><span className="batch-run-hover"><Pause size={12} />暂停运行</span></> : queueMode === 'paused' ? <><Play size={12} />继续运行</> : <><WandSparkles size={12} />{generationResultsReadyKey !== idsKey ? '读取版本…' : '全部运行'}</>}</button><button className="quiet-button compact" type="button" aria-label={queueMode === 'idle' ? '清空处理列表' : '停止全部生成'} title={queueMode === 'idle' ? '清空处理列表' : '停止当前处理队列的全部未完成生成任务'} disabled={busy || queueControlBusy || queueMode === 'idle' && workflowAssetIds.length === 0 && promptItems.length === 0} onClick={() => { if (queueMode !== 'idle') { void controlQueue('cancel'); return; } onClearAssets(); setPromptItems([]); onCurrentWorkflowItemChange(null); setNotice('已清空处理列表。'); }}>{queueMode === 'idle' ? <X size={12} /> : <Square size={12} fill="currentColor" />}</button></div>
         </div>
         {notice && <p className="workflow-notice" role="status">{notice}</p>}
-        {workflowPhotos.length === 0 && promptItems.length === 0 ? <div className="workflow-empty">从图库添加照片，或从已选文件夹添加生图项</div> : <div className="batch-queue-list">{workflowPhotos.map((photo) => {
+        {workflowPhotos.length === 0 && promptItems.length === 0 ? <div className="workflow-empty">从图库添加照片，或从已选文件夹添加生图项</div> : <div className="batch-queue-list" onClickCapture={(event) => { const button = (event.target as Element).closest<HTMLButtonElement>('.batch-queue-meta > div > button'); if (!button) return; const item = button.closest<HTMLElement>('.batch-queue-item'); if ((button.getAttribute('aria-label')?.startsWith('移除 ') && item?.dataset.workflowAssetId) || (button.getAttribute('aria-label') === '移除生图项' && item?.dataset.promptGenerationItem)) preserveQueuePosition(item.dataset.workflowAssetId ?? item.dataset.promptGenerationItem!); }}>{workflowPhotos.map((photo) => {
             const result = revisions[photo.id]?.result;
             const task = analysisTasks.get(photo.id);
             const imageTasks = latestGenerationTasks(photo.id);
@@ -5708,11 +5883,11 @@ function AiWorkflowPage({ photos: availablePhotos, focusId, workflowAssetIds, wo
             const failed = imageTasks.filter((item) => item.status === 'failed');
             const active = imageTasks.find((item) => isUnfinished(item) && !['queued', 'draft', 'paused'].includes(item.status));
             const pending = imageTasks.filter(isUnfinished);
-            const candidates = generationResults[photo.id] ?? [];
+            const candidates = (generationResults[photo.id] ?? []).filter((candidate) => !deletedResultIds.has(candidate.id));
             const state = imageTasks.length && (active || pending.length || failed.length || candidates.length === 0)
               ? `${active ? taskStage(active) : pending.length ? pending.every((item) => item.status === 'paused') ? '已暂停' : '等待生成' : failed.length ? '生成失败' : imageTasks.every((item) => item.status === 'canceled') ? '已取消' : '生成完成'} · ${completed}/${imageTasks.length}`
               : candidates.length > 0 ? `已生成 · ${candidates.length} 个版本` : task && isUnfinished(task) ? '视觉分析中' : '待生成';
-            return <article className={`batch-queue-item${photo.id === effectiveCurrentId ? ' is-active' : ''}`} style={{ '--reference-strip-width': `${Math.min(8, (referenceAssetIds[photo.id]?.length ?? 0) + 2) * 77}px` } as React.CSSProperties} data-workflow-asset-id={photo.id} key={photo.id} onClick={() => { setLocalFocusId(photo.id); onCurrentWorkflowItemChange(photo.id); onFocusAsset(photo.id); }} onContextMenu={(event) => { event.preventDefault(); setLocalFocusId(photo.id); onCurrentWorkflowItemChange(photo.id); onFocusAsset(photo.id); setBatchContextMenu({ x: event.clientX, y: event.clientY, assetId: photo.id }); }}><div className="batch-queue-source">{referenceStrip(photo.id, [photo.id, ...(referenceAssetIds[photo.id] ?? [])], false)}<span className="batch-queue-file"><strong>{photo.fileName}</strong><em>{active && <LoaderCircle size={12} className="batch-generation-spinner" />}{state}</em>{pending.length > 0 && <progress aria-label={`${photo.fileName} 已结束版本`} value={imageTasks.filter((item) => !isUnfinished(item)).length} max={imageTasks.length} />}</span></div><div className="batch-item-settings"><label className="batch-item-instruction"><textarea aria-label={`${photo.fileName} 本图补充要求`} value={(itemRules[photo.id] ?? []).filter((rule) => rule.enabled).map((rule) => rule.text).join('\n')} onClick={(event) => event.stopPropagation()} onChange={(event) => setItemRules((current) => ({ ...current, [photo.id]: [{ id: `prompt-${photo.id}`, text: event.target.value, enabled: true }] }))} placeholder="补充这张图片的独立要求" /></label></div><GenerationTree results={candidates} labelColor={photo.labelColor} onOpen={(candidate) => { void openGeneratedViewer(candidate); }} onContextMenu={(event, candidate) => setBatchContextMenu({ x: event.clientX, y: event.clientY, assetId: photo.id, resultId: candidate.id })} /><div className="batch-queue-meta"><span>{failed.length > 0 ? <span className="batch-generation-error" role="alert">{failed.length} 个版本失败 · {generationFailureMessage(failed[0]!.errorCode)} <code>{failed[0]!.errorCode}</code> <button type="button" aria-label="复制生成错误" title="复制生成错误" onClick={(event) => { event.stopPropagation(); void navigator.clipboard.writeText(failed.map((item) => `图片：${photo.fileName}\n错误码：${item.errorCode ?? '未知错误'}\n任务 ID：${item.id}`).join('\n\n')); }}><Copy size={13} /></button></span> : result?.catalog.shortDescription ?? ''}</span><div><button type="button" aria-label={`运行 ${photo.fileName}`} title="单独运行此项" disabled={busy || pending.length > 0 || generationResultsReadyKey !== idsKey} onClick={(event) => { event.stopPropagation(); void generate(photo.id); }}><Play size={12} /></button><button type="button" aria-label={`${failed.length ? '重试失败版本' : '再次生成'} ${photo.fileName}`} title={failed.length ? '仅重试失败版本' : '再次生成'} disabled={busy || pending.length > 0} onClick={(event) => { event.stopPropagation(); setLocalFocusId(photo.id); onFocusAsset(photo.id); void (failed.length ? retryGeneration(failed) : generate(photo.id, true)); }}><RotateCcw size={12} /></button><button type="button" aria-label={`移除 ${photo.fileName}`} onClick={(event) => { event.stopPropagation(); onRemoveAsset(photo.id); }}><X size={12} /></button></div></div></article>;
+            return <article className={`batch-queue-item${photo.id === effectiveCurrentId ? ' is-active' : ''}`} style={{ '--reference-strip-width': `${Math.min(8, (referenceAssetIds[photo.id]?.length ?? 0) + 2) * 77}px` } as React.CSSProperties} data-workflow-asset-id={photo.id} key={photo.id} onClick={() => { setLocalFocusId(photo.id); onCurrentWorkflowItemChange(photo.id); onFocusAsset(photo.id); }} onContextMenu={(event) => { event.preventDefault(); setLocalFocusId(photo.id); onCurrentWorkflowItemChange(photo.id); onFocusAsset(photo.id); setBatchContextMenu({ x: event.clientX, y: event.clientY, assetId: photo.id }); }}><div className="batch-queue-source">{referenceStrip(photo.id, [photo.id, ...(referenceAssetIds[photo.id] ?? [])], false)}<span className="batch-queue-file"><strong>{photo.fileName}</strong><em>{active && <LoaderCircle size={12} className="batch-generation-spinner" />}{state}</em>{pending.length > 0 && <progress aria-label={`${photo.fileName} 已结束版本`} value={imageTasks.filter((item) => !isUnfinished(item)).length} max={imageTasks.length} />}</span></div><div className="batch-item-settings"><label className="batch-item-instruction"><textarea aria-label={`${photo.fileName} 本图补充要求`} value={(itemRules[photo.id] ?? []).filter((rule) => rule.enabled).map((rule) => rule.text).join('\n')} onClick={(event) => event.stopPropagation()} onChange={(event) => setItemRules((current) => ({ ...current, [photo.id]: [{ id: `prompt-${photo.id}`, text: event.target.value, enabled: true }] }))} placeholder="补充这张图片的独立要求" /></label></div><GenerationTree results={candidates} labelColor={photo.labelColor} onOpen={(candidate) => { void openGeneratedViewer(candidate); }} onDelete={(candidate) => { void deleteGeneratedResult(candidate); }} deletingResultIds={deletingResultIds} onContextMenu={(event, candidate) => setBatchContextMenu({ x: event.clientX, y: event.clientY, assetId: photo.id, resultId: candidate.id })} /><div className="batch-queue-meta"><span>{failed.length > 0 ? <span className="batch-generation-error" role="alert">{failed.length} 个版本失败 · {generationFailureMessage(failed[0]!.errorCode)} <code>{failed[0]!.errorCode}</code> <button type="button" aria-label="复制生成错误" title="复制生成错误" onClick={(event) => { event.stopPropagation(); void navigator.clipboard.writeText(failed.map((item) => `图片：${photo.fileName}\n错误码：${item.errorCode ?? '未知错误'}\n任务 ID：${item.id}`).join('\n\n')); }}><Copy size={13} /></button></span> : result?.catalog.shortDescription ?? ''}</span><div><button type="button" aria-label={`运行 ${photo.fileName}`} title="单独运行此项" disabled={busy || pending.length > 0 || generationResultsReadyKey !== idsKey} onClick={(event) => { event.stopPropagation(); void generate(photo.id); }}><Play size={12} /></button><button type="button" aria-label={`${failed.length ? '重试失败版本' : '再次生成'} ${photo.fileName}`} title={failed.length ? '仅重试失败版本' : '再次生成'} disabled={busy || pending.length > 0} onClick={(event) => { event.stopPropagation(); setLocalFocusId(photo.id); onFocusAsset(photo.id); void (failed.length ? retryGeneration(failed) : generate(photo.id, true)); }}><RotateCcw size={12} /></button><button type="button" aria-label={`移除 ${photo.fileName}`} onClick={(event) => { event.stopPropagation(); onRemoveAsset(photo.id); }}><X size={12} /></button></div></div></article>;
 
           })}{promptItems.map((item) => {
             const itemTasks = promptItemTasks[item.id] ?? [];
@@ -5721,13 +5896,13 @@ function AiWorkflowPage({ photos: availablePhotos, focusId, workflowAssetIds, wo
             const active = pending.find((task) => !['queued', 'draft', 'paused'].includes(task.status));
             const candidates = itemTasks.flatMap((task) => {
               const parsed = generationResultSchema.safeParse(task.result?.generation);
-              return parsed.success ? [parsed.data] : [];
+            return parsed.success && !deletedResultIds.has(parsed.data.id) ? [parsed.data] : [];
             }).sort((a, b) => a.createdAt - b.createdAt);
             const done = itemTasks.filter((task) => !isUnfinished(task)).length;
             const state = active ? taskStage(active) : pending.length ? pending.every((task) => task.status === 'paused') ? '已暂停' : '等待生成' : failed.length ? '生成失败' : candidates.length ? `已生成 ${candidates.length} 张` : '待生成';
             return <article className={`batch-queue-item batch-prompt-item${currentWorkflowItemId === item.id ? ' is-active' : ''}`} key={item.id} data-prompt-generation-item={item.id} onClick={() => onCurrentWorkflowItemChange(item.id)}>
               <div className="batch-prompt-input-row" style={{ '--reference-strip-width': `${Math.min(8, item.referenceAssetIds.length + 1) * 77}px` } as React.CSSProperties}>{referenceStrip(item.id, item.referenceAssetIds, true)}<div className="batch-item-settings"><label className="batch-item-instruction"><textarea aria-label="生图提示词" value={item.prompt} onChange={(event) => setPromptItems((current) => current.map((entry) => entry.id === item.id ? { ...entry, prompt: event.target.value } : entry))} placeholder="描述要生成的图片，以及各参考图的用途" /></label></div></div>
-              <GenerationTree results={candidates} onOpen={(candidate) => onOpenViewer(candidate.assetId, [candidate.assetId], { resultId: candidate.id, results: candidates })} onContextMenu={(event) => event.preventDefault()} />
+              <GenerationTree results={candidates} onOpen={(candidate) => onOpenViewer(candidate.assetId, [candidate.assetId], { resultId: candidate.id, results: candidates })} onDelete={(candidate) => { void deleteGeneratedResult(candidate); }} deletingResultIds={deletingResultIds} onContextMenu={(event) => event.preventDefault()} />
               <div className="batch-queue-meta"><span>{failed.length ? <span className="batch-generation-error" role="alert">{failed.length} 个版本失败 · {generationFailureMessage(failed[0]!.errorCode)} <code>{failed[0]!.errorCode}</code></span> : `${state}${itemTasks.length ? ` · ${done}/${itemTasks.length}` : ''}`}</span><div><button type="button" aria-label="运行生图项" title="单独运行此项" disabled={busy || pending.length > 0} onClick={(event) => { event.stopPropagation(); void generatePromptItem(item); }}><Play size={12} /></button><button type="button" aria-label="再次生成生图" title="重新生成此项" disabled={busy || pending.length > 0} onClick={() => void generatePromptItem(item)}><RotateCcw size={12} /></button><button type="button" aria-label="移除生图项" title="移除队列项" onClick={() => setPromptItems((current) => current.filter((entry) => entry.id !== item.id))}><X size={12} /></button></div></div>
             </article>;
           })}</div>}
@@ -7686,7 +7861,7 @@ export function App(): React.JSX.Element {
       const accumulated = [...page.items];
       let cursor = page.nextCursor;
       while (preserveLoaded && cursor && accumulated.length < loadedCount) {
-        const nextPage = await window.desktopApi.listCatalogAssetPage({ ...catalogFilterInput, folderId: folderIds.length ? null : folderId, folderIds, tagId: selectedTagId, albumId: selectedAlbumId, smartCollection: selectedSmartCollection, favoriteOnly, sortBy, ...(sortDirection ? { sortDirection } : {}), query: searchQuery, cursor, limit: 500 });
+        const nextPage = await window.desktopApi.listCatalogAssetPage({ ...catalogFilterInput, folderId: folderIds.length ? null : folderId, folderIds, tagId: selectedTagId, albumId: selectedAlbumId, smartCollection: selectedSmartCollection, favoriteOnly, sortBy, ...(sortDirection ? { sortDirection } : {}), query: searchQuery, cursor, totalCountHint: page.totalCount, limit: 500 });
         if (request !== catalogRequest.current) return;
         accumulated.push(...nextPage.items);
         cursor = nextPage.nextCursor;
@@ -7952,6 +8127,7 @@ export function App(): React.JSX.Element {
         ...(sortDirection ? { sortDirection } : {}),
         query: searchQuery,
         cursor: nextCursor,
+        totalCountHint: catalogTotal,
         limit: 500
       });
       if (request !== catalogRequest.current) return;
@@ -7962,7 +8138,7 @@ export function App(): React.JSX.Element {
       });
       loadedCatalogCount.current += additions.length;
       if (additions.length > 0) setCatalogPhotos((current) => [...current, ...additions]);
-      setCatalogTotal(page.totalCount);
+      setCatalogTotal(Math.max(page.totalCount, loadedCatalogCount.current));
       setNextCursor(page.nextCursor);
     } catch (error) {
       setNavigationNotice(error instanceof Error ? error.message : '无法继续加载照片');
@@ -7970,7 +8146,7 @@ export function App(): React.JSX.Element {
       catalogPagePending.current = false;
       if (request === catalogRequest.current) setLoadingMore(false);
     }
-  }, [nextCursor, loadingMore, selectedFolderId, selectedFolderIds, selectedTagId, selectedAlbumId, selectedSmartCollection, favoriteOnly, catalogFilterInput, sortBy, sortDirection, searchQuery, setNavigationNotice]);
+  }, [nextCursor, loadingMore, selectedFolderId, selectedFolderIds, selectedTagId, selectedAlbumId, selectedSmartCollection, favoriteOnly, catalogFilterInput, sortBy, sortDirection, searchQuery, catalogTotal, setNavigationNotice]);
 
   useEffect(() => {
     if (activeTab !== 'library' || catalogDataScope !== selectionScope || !nextCursor || loadingMore || catalogPhotos.length >= 1_200) return;

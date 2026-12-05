@@ -74,6 +74,10 @@ describe('catalog image discovery', () => {
       expect(folders.find((folder) => folder.name === 'photos')?.assetCount).toBe(4);
       expect(folders.find((folder) => folder.name === 'A')?.assetCount).toBe(3);
       expect(folders.find((folder) => folder.name === 'B')?.assetCount).toBe(1);
+      await catalog.importFolders([path.join(photos, 'A')]);
+      const overlapping = catalog.listFolders(true);
+      expect(overlapping.find((folder) => folder.name === 'photos')?.assetCount).toBe(4);
+      expect(overlapping.filter((folder) => folder.name === 'A').every((folder) => folder.assetCount === 3)).toBe(true);
       const rawId = catalog.listAssets().find((item) => item.fileName === 'shot.CR3')!.id;
       expect(catalog.listAssetPage({ assetIds: [rawId], mergeRawPairs: true }).items[0]?.id).toBe(rawId);
     } finally { catalog.close(); }
@@ -329,6 +333,48 @@ describe('catalog image discovery', () => {
     const offlineId = catalog.listAssets().find((asset) => asset.fileName === 'one.jpg')!.id;
     expect(catalog.listAssetPage({ assetIds: [offlineId] }).items).toEqual([expect.objectContaining({ id: offlineId, offline: true })]);
     catalog.close();
+  });
+
+  it('keeps overlapping registered roots in sync without moving assets between views', async () => {
+    const root = await createTemporaryDirectory();
+    const parent = path.join(root, 'camera');
+    const child = path.join(parent, 'selected');
+    await mkdir(child, { recursive: true });
+    await writeFile(path.join(child, 'old.jpg'), 'old');
+    const catalog = new CatalogService(path.join(root, 'catalog.sqlite'));
+    try {
+      await catalog.importFolders([parent]);
+      const parentId = catalog.listFolders().find((folder) => folder.isRoot)!.id;
+      const nestedId = catalog.listFolders().find((folder) => folder.name === 'selected')!.id;
+      const original = catalog.listAssetPage({ folderId: nestedId, limit: 10 }).items[0]!;
+      await catalog.importFolders([child]);
+      const childId = catalog.listFolders().find((folder) => folder.isRoot && folder.name === 'selected')!.id;
+      const ids = (id: string) => catalog.listAssetPage({ folderId: id, limit: 10 }).items.map((item) => item.id);
+      expect(ids(parentId)).toEqual([original.id]);
+      expect(ids(nestedId)).toEqual([original.id]);
+      expect(ids(childId)).toEqual([original.id]);
+      await writeFile(path.join(child, 'new.jpg'), 'new');
+      await catalog.synchronizeFolder(parentId);
+      await catalog.synchronizeFolder(childId);
+      expect(ids(nestedId)).toEqual(ids(childId));
+      expect(catalog.listFolders().find((folder) => folder.id === nestedId)?.assetCount).toBe(2);
+      expect(catalog.listFolders().find((folder) => folder.id === childId)?.assetCount).toBe(2);
+      expect(new Set(ids(parentId)).size).toBe(2);
+
+      const oldFile = path.join(child, 'old.jpg');
+      const oldId = ids(childId).find((id) => catalog.resolveAssetFile(id)?.fileName === 'old.jpg')!;
+      const canonicalParent = await realpath(parent);
+      const canonicalOldFile = await realpath(oldFile);
+      await rm(oldFile);
+      await catalog.synchronizeImportedFile(canonicalParent, path.relative(canonicalParent, canonicalOldFile));
+      expect(catalog.listAssetPage({ assetIds: [oldId] }).items[0]).toMatchObject({ id: oldId, offline: true });
+      expect(catalog.listXmpMetadataPage({ folderId: parentId }).items.map((item) => item.id)).toContain(oldId);
+
+      await writeFile(oldFile, 'restored');
+      await catalog.synchronizeImportedFile(canonicalParent, path.relative(canonicalParent, canonicalOldFile));
+      expect(catalog.listAssetPage({ assetIds: [oldId] }).items[0]).toMatchObject({ id: oldId, offline: false });
+      expect(ids(parentId)).toHaveLength(2);
+    } finally { catalog.close(); }
   });
 
   it('moves a nested folder and preserves catalog asset identity', async () => {

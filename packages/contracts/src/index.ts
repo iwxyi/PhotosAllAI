@@ -176,15 +176,19 @@ export const workspaceTabSchema = z.union([
 export type WorkspaceTab = z.infer<typeof workspaceTabSchema>;
 
 export const videoEditInputSchema = z.object({
+  canvasAspect: z.number().finite().min(.1).max(10).optional(),
+  encoding: z.enum(['h264', 'ffv1']).optional(),
   segments: z.array(z.object({
     assetId: z.string().min(1),
+    kind: z.enum(['image', 'video']).optional(),
     start: z.number().finite().nonnegative(),
     end: z.number().finite().positive(),
-    crop: z.object({ x: z.number().min(0).max(1), y: z.number().min(0).max(1), width: z.number().positive().max(1), height: z.number().positive().max(1) })
+    crop: z.object({ x: z.number().min(0).max(1), y: z.number().min(0).max(1), width: z.number().positive().max(1), height: z.number().positive().max(1) }),
+    transform: z.object({ scale: z.number().min(.05).max(8), x: z.number().min(-10).max(10), y: z.number().min(-10).max(10) }).optional()
   }).refine((segment) => segment.end > segment.start && segment.crop.x + segment.crop.width <= 1.000001 && segment.crop.y + segment.crop.height <= 1.000001))
     .min(1).max(100),
   mode: z.enum(['new', 'replace'])
-});
+}).refine((input) => input.mode !== 'replace' || input.encoding !== 'ffv1', { message: '无损 FFV1 导出需要新增 MKV 文件', path: ['encoding'] });
 export type VideoEditInput = z.infer<typeof videoEditInputSchema>;
 export const videoEditRestoreInputSchema = z.object({ assetId: z.string().min(1), backupToken: z.string().uuid() });
 export type VideoEditRestoreInput = z.infer<typeof videoEditRestoreInputSchema>;
@@ -365,6 +369,7 @@ export const listCatalogAssetsInputSchema = z.object({
   query: z.string().max(500).default(''),
   workflow: z.boolean().default(true),
   cursor: catalogAssetCursorSchema.nullable().default(null),
+  totalCountHint: z.number().int().nonnegative().max(10_000_000).optional(),
   offset: z.number().int().nonnegative().max(10_000_000).optional(),
   limit: z.number().int().min(1).max(500).default(200)
 });
@@ -1413,6 +1418,9 @@ export interface DesktopApi {
   archivePromptTemplate(templateId: string): Promise<void>;
   listAnalysisRevisions(assetId: string): Promise<AnalysisRevision[]>;
   listGenerationResults(assetId: string): Promise<GenerationResult[]>;
+  listGenerationFamily(assetId: string): Promise<GenerationResult[]>;
+  listGenerationFamilyPage(assetIds: string[]): Promise<Record<string, GenerationResult[]>>;
+  countGenerationFamilies(assetIds: string[]): Promise<Record<string, number>>;
   listGenerationResultsPage(assetIds: string[]): Promise<Record<string, GenerationResult[]>>;
   onGenerationResultsChanged(listener: (assetId: string) => void): () => void;
   listTrashedGenerationResults(assetId: string): Promise<TrashedGenerationResult[]>;

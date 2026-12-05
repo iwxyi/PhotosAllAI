@@ -269,6 +269,11 @@ describe('large catalog pagination', () => {
       const first = catalog.listAssetPage({ folderId: 'folder-summary', sortBy, limit: 200 });
       return { sortBy, milliseconds: Math.round(performance.now() - start), count: first.items.length };
     });
+    const firstPage = catalog.listAssetPage({ folderId: 'folder-summary', sortBy: 'modifiedAt', limit: 200 });
+    const secondPage = catalog.listAssetPage({ folderId: 'folder-summary', sortBy: 'modifiedAt', cursor: firstPage.nextCursor,
+      totalCountHint: firstPage.totalCount, limit: 200 });
+    expect(secondPage.totalCount).toBe(firstPage.totalCount);
+    expect(new Set([...firstPage.items, ...secondPage.items].map((asset) => asset.id)).size).toBe(400);
     const deepPageTimings = (['fileName', 'rating', 'modifiedAt'] as const).map((sortBy) => {
       const start = performance.now();
       const cursor = { id: 'summary-90000', modifiedAt: 1, sortValue: sortBy === 'fileName' ? 'summary-90000.jpg' : 0 };

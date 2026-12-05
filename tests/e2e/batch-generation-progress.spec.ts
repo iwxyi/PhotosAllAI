@@ -77,10 +77,10 @@ test('direct generation shows batch and image progress, retains candidates and r
   await page.getByLabel('批次整体提示词').fill('水彩风格，保持人物身份');
   await items.first().locator('textarea').fill('FAIL_TEST 保留构图');
   await page.getByLabel('默认生成数量').fill('2');
-  await page.getByRole('button', { name: '生成全部', exact: true }).click();
+  await page.getByRole('button', { name: '全部运行', exact: true }).click();
   const progress = page.getByRole('region', { name: '本批生成进度' });
   await expect(progress).toBeVisible();
-  await expect(page.getByRole('button', { name: '全部运行中…', exact: true })).toBeDisabled();
+  await expect(page.getByRole('button', { name: '暂停运行', exact: true })).toBeEnabled();
   await page.getByRole('tab', { name: '图库', exact: true }).click();
   await expect(page.locator('.catalog-card')).toHaveCount(2);
   await page.locator('.catalog-card').first().dblclick();
@@ -107,7 +107,7 @@ test('direct generation shows batch and image progress, retains candidates and r
   await expect(page.locator('.batch-candidate')).toHaveCount(4);
   await expect(items.first().getByRole('button', { name: '运行 A.jpg' })).toBeEnabled();
   expect(requests).toHaveLength(6);
-  await expect(page.getByRole('button', { name: '生成全部', exact: true })).toBeEnabled();
+  await expect(page.getByRole('button', { name: '全部运行', exact: true })).toBeEnabled();
   await page.setViewportSize({ width: 1000, height: 760 });
   await expect(page.locator('.batch-workspace')).toBeVisible();
   const sourcePreview = await page.locator('.batch-reference-preview').first().evaluate((button) => {
@@ -127,7 +127,7 @@ test('direct generation shows batch and image progress, retains candidates and r
 test('viewer remembers one target, temporarily overrides task originals and navigates batch results', async () => {
   test.setTimeout(90_000);
   await page.getByLabel('默认生成数量').fill('2');
-  await page.getByRole('button', { name: '生成全部', exact: true }).click();
+  await page.getByRole('button', { name: '全部运行', exact: true }).click();
   await expect.poll(async () => page.evaluate(async () => {
     const assets = await window.desktopApi.listCatalogAssets();
     return (await Promise.all(assets.map((asset) => window.desktopApi.listGenerationResults(asset.id)))).flat().length;
@@ -266,11 +266,15 @@ test('viewer remembers one target, temporarily overrides task originals and navi
   const candidateSources = await candidates.locator('img').evaluateAll((images) => images.map((image) => image.getAttribute('src')));
   for (let index = 0; index < 8; index++) {
     const expectedSource = await candidates.nth(index).locator('img').getAttribute('src');
+    const queueVersion = (await candidates.nth(index).locator('small').innerText()).trim();
     await candidates.nth(index).dblclick();
     const resultStrip = page.getByRole('listbox', { name: '本批 AI 图片' });
     await expect(resultStrip.getByRole('option')).toHaveCount(candidateSources.length);
     expect(new Set(await resultStrip.getByRole('option').evaluateAll((items) => items.map((item) => `photoresult://result/${item.getAttribute('data-result-id')}`)))).toEqual(new Set(candidateSources));
     await expect(page.locator('.generated-layer img')).toHaveAttribute('src', expectedSource!);
+    const selectedResult = resultStrip.getByRole('option', { selected: true });
+    await expect(selectedResult.locator('.thumb-index')).toHaveText(queueVersion);
+    await expect(page.locator('.version-switcher .version-button.is-current')).toHaveText(queueVersion);
     await expect(page.locator('.viewer-result-position')).toContainText('AI 结果 ·');
     await page.locator('.canvas-wrap').focus();
     await page.keyboard.press('Escape');
@@ -295,6 +299,9 @@ test('viewer remembers one target, temporarily overrides task originals and navi
   })).toBe(0);
   const strip = page.getByRole('listbox', { name: '本批 AI 图片' });
   await expect(strip.getByRole('option')).toHaveCount(8);
+  const portrait = await strip.getByRole('option').first().boundingBox();
+  expect(portrait).toBeTruthy();
+  expect(portrait!.width).toBeLessThan(portrait!.height);
   const resultIds = await strip.getByRole('option').evaluateAll((elements) => elements.map((element) => element.getAttribute('data-result-id')));
   for (let index = 0; index < resultIds.length; index++) {
     if (index === 0) await strip.getByRole('option').first().click();
@@ -353,7 +360,7 @@ test('branches from a selected AI result and keeps the source relationship', asy
   await page.getByLabel('批次整体提示词').fill('自然修图');
   await page.getByLabel('默认生成数量').fill('1');
   if (await page.locator('.batch-candidate').count() === 0) {
-    await page.getByRole('button', { name: '生成全部', exact: true }).click();
+    await page.getByRole('button', { name: '全部运行', exact: true }).click();
     await expect(page.locator('.batch-candidate')).toHaveCount(1);
   }
   const item = page.locator('.batch-queue-item').first();
@@ -446,7 +453,7 @@ test('adds a text-to-image item to the batch queue and lists its results in the 
   await page.getByLabel('批次整体提示词').fill('高品质电影概念图');
   await page.getByLabel('默认生成数量').fill('2');
   const previousRequests = requests.length;
-  await page.getByRole('button', { name: '生成全部', exact: true }).click();
+  await page.getByRole('button', { name: '全部运行', exact: true }).click();
   const itemId = (await item.getAttribute('data-prompt-generation-item'))!;
   await expect.poll(() => page.evaluate((id) => window.desktopApi.listTaskBatch({ kind: 'generation', batchId: id }).then((tasks) => tasks.length), itemId), { timeout: 25_000 }).toBe(2);
   await expect(item.locator('.batch-candidate')).toHaveCount(2, { timeout: 25_000 });

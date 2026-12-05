@@ -203,6 +203,12 @@ const api: DesktopApi = {
     ipcRenderer.invoke('analysis.list.v1', { assetId }) as ReturnType<DesktopApi['listAnalysisRevisions']>,
   listGenerationResults: (assetId) =>
     ipcRenderer.invoke('generation.results.list.v1', { assetId }) as ReturnType<DesktopApi['listGenerationResults']>,
+  listGenerationFamily: (assetId) =>
+    ipcRenderer.invoke('generation.family.list.v1', { assetId }) as ReturnType<DesktopApi['listGenerationFamily']>,
+  listGenerationFamilyPage: (assetIds) =>
+    ipcRenderer.invoke('generation.family.page.v1', assetIds) as ReturnType<DesktopApi['listGenerationFamilyPage']>,
+  countGenerationFamilies: (assetIds) =>
+    ipcRenderer.invoke('generation.family.counts.v1', assetIds) as ReturnType<DesktopApi['countGenerationFamilies']>,
   listGenerationResultsPage: (assetIds) =>
     ipcRenderer.invoke('generation.results.page.v1', assetIds) as ReturnType<DesktopApi['listGenerationResultsPage']>,
   onGenerationResultsChanged: (listener) => {

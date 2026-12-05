@@ -146,7 +146,7 @@ test('analyzes, generates, compares, and persists managed and portable results',
   await page.getByRole('button', { name: '添加到 AI 修图', exact: true }).click();
   await page.getByRole('button', { name: '打开批量修图' }).click();
   await expect(page.locator('.batch-queue-item')).toHaveCount(1);
-  await page.getByRole('button', { name: '生成全部' }).click();
+  await page.getByRole('button', { name: '全部运行' }).click();
   await expect(page.getByText('V1', { exact: true })).toBeVisible({ timeout: 10_000 });
   await page.locator('.batch-candidate').first().dblclick();
   await expect(page.locator('.generated-layer img')).toBeVisible();
@@ -192,10 +192,12 @@ test('analyzes, generates, compares, and persists managed and portable results',
   await storageSection.getByRole('radio', { name: /原图旁便携目录/ }).check();
   await expect(storageSection.getByRole('status')).toContainText('存储策略已保存');
   await page.getByRole('tab', { name: '图库' }).click();
+  await expect(page.locator('.catalog-card').first().locator('.catalog-generation-count')).toHaveText('1');
   await page.locator('.catalog-card').first().dblclick();
+  await expect(page.locator('.version-switcher').getByRole('button', { name: 'V1', exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: '添加到 AI 修图' })).toBeVisible();
   await page.getByRole('button', { name: '打开批量修图' }).click();
-  await page.getByRole('button', { name: '生成全部' }).click();
+  await page.getByRole('button', { name: '全部运行' }).click();
   await expect(page.getByText('V2', { exact: true })).toBeVisible({ timeout: 10_000 });
   await page.locator('.batch-candidate').last().dblclick();
   await page.locator('.canvas-wrap').click({ button: 'right' });

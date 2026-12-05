@@ -1,9 +1,10 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { copyFile, mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
+import sharp from 'sharp';
 import { promisify } from 'node:util';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { exportVideoEdit, restoreVideoBackup } from './video-edit-service';
@@ -17,9 +18,20 @@ let directory: string;
 let first: string;
 let second: string;
 let portrait: string;
+let still: string;
 
 async function digest(filePath: string): Promise<string> {
   return createHash('sha256').update(await readFile(filePath)).digest('hex');
+}
+
+async function videoPacketHashes(filePath: string): Promise<string[]> {
+  const { stdout } = await run(ffprobe, ['-v', 'error', '-select_streams', 'v:0', '-show_packets', '-show_data_hash', 'sha256', '-show_entries', 'packet=data_hash', '-of', 'json', filePath]);
+  return (JSON.parse(stdout) as { packets: Array<{ data_hash: string }> }).packets.map((packet) => packet.data_hash);
+}
+
+async function videoFrameHashes(filePath: string): Promise<string[]> {
+  const { stdout } = await run(ffmpeg, ['-v', 'error', '-i', filePath, '-t', '1', '-map', '0:v:0', '-f', 'framemd5', '-']);
+  return stdout.split('\n').filter((line) => line && !line.startsWith('#')).map((line) => line.split(',').at(-1)!.trim());
 }
 
 async function inspect(filePath: string): Promise<{ duration: number; width: number; height: number }> {
@@ -35,7 +47,9 @@ describe('video edit export', () => {
     first = path.join(directory, 'first.mp4');
     second = path.join(directory, 'second.mp4');
     portrait = path.join(directory, 'portrait.mp4');
-    await run(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=15:duration=2', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=2', '-c:v', 'libx264', '-c:a', 'aac', '-shortest', first]);
+    still = path.join(directory, 'still.png');
+    await sharp({ create: { width: 320, height: 180, channels: 3, background: '#e22948' } }).png().toFile(still);
+    await run(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=15:duration=2', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=2', '-c:v', 'libx264', '-g', '15', '-keyint_min', '15', '-sc_threshold', '0', '-c:a', 'aac', '-shortest', first]);
     await run(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=15:duration=2', '-c:v', 'libx264', second]);
     await run(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=180x320:rate=15:duration=2', '-c:v', 'libx264', portrait]);
   }, 30_000);
@@ -49,7 +63,7 @@ describe('video edit export', () => {
       { assetId: 'second', start: .5, end: 1.5, crop: { x: .2, y: 0, width: .56, height: 1 } }
     ] }, (id) => id === 'first' ? first : second, result);
     const metadata = await inspect(result);
-    expect(metadata.width).toBe(178);
+    expect(metadata.width).toBe(320);
     expect(metadata.height).toBe(180);
     expect(metadata.duration).toBeGreaterThan(1.8);
     expect(metadata.duration).toBeLessThan(2.3);
@@ -76,6 +90,83 @@ describe('video edit export', () => {
     expect(metadata.duration).toBeLessThan(2.3);
   }, 60_000);
 
+  it('keeps a free crop inside the chosen black canvas', async () => {
+    const result = path.join(directory, 'free-crop-canvas.mp4');
+    await exportVideoEdit({ mode: 'new', canvasAspect: 9 / 16, segments: [
+      { assetId: 'first', start: 0, end: 1, crop: { x: .25, y: .1, width: .25, height: .4 } }
+    ] }, () => first, result);
+    const metadata = await inspect(result);
+    expect(metadata.width).toBe(320);
+    expect(metadata.height).toBe(570);
+    const { stdout } = await run(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-ss', '0.5', '-i', result, '-frames:v', '1', '-vf', 'crop=2:2:0:0,format=rgb24', '-f', 'rawvideo', '-'], { encoding: 'buffer' });
+    expect(Math.max(...Buffer.from(stdout).subarray(0, 12))).toBeLessThan(10);
+  }, 60_000);
+
+  it('exports a single crop at the cropped source dimensions without a canvas', async () => {
+    const result = path.join(directory, 'native-crop.mkv');
+    await exportVideoEdit({ mode: 'new', segments: [
+      { assetId: 'first', start: 0, end: 1, crop: { x: .25, y: .25, width: .25, height: .5 } }
+    ] }, () => first, result);
+    expect(await inspect(result)).toMatchObject({ width: 80, height: 90 });
+  }, 60_000);
+
+  it('exports transformed frames with a lossless FFV1 video stream in Matroska', async () => {
+    const result = path.join(directory, 'lossless.mkv');
+    await exportVideoEdit({ mode: 'new', encoding: 'ffv1', canvasAspect: 16 / 9, segments: [
+      { assetId: 'first', start: .25, end: 1.25, crop: { x: .2, y: 0, width: .56, height: 1 } }
+    ] }, () => first, result);
+    const { stdout } = await run(ffprobe, ['-v', 'error', '-show_entries', 'stream=codec_name,pix_fmt', '-of', 'json', result]);
+    const streams = JSON.parse(stdout) as { streams: Array<{ codec_name: string; pix_fmt: string }> };
+    expect(streams.streams[0]).toMatchObject({ codec_name: 'ffv1', pix_fmt: 'yuv444p' });
+    expect((await inspect(result)).width).toBe(320);
+  }, 60_000);
+
+  it('copies the original streams when extracting an unchanged clip from the start', async () => {
+    const result = path.join(directory, 'copied-clip.mkv');
+    await exportVideoEdit({ mode: 'new', encoding: 'ffv1', segments: [
+      { assetId: 'first', start: 0, end: 1, crop: fullCrop }
+    ] }, () => first, result);
+    const { stdout } = await run(ffprobe, ['-v', 'error', '-show_entries', 'stream=codec_name', '-of', 'json', result]);
+    const streams = JSON.parse(stdout) as { streams: Array<{ codec_name: string }> };
+    expect(streams.streams.map((stream) => stream.codec_name)).toEqual(['h264', 'aac']);
+    expect((await inspect(result)).duration).toBeGreaterThan(.9);
+    const copiedPackets = await videoPacketHashes(result);
+    const sourcePackets = await videoPacketHashes(first);
+    expect(copiedPackets.filter((hash) => sourcePackets.includes(hash)).length).toBeGreaterThanOrEqual(copiedPackets.length - 2);
+    expect(await videoFrameHashes(result)).toEqual(await videoFrameHashes(first));
+  }, 60_000);
+
+  it('concatenates multiple lossless Matroska segments', async () => {
+    const result = path.join(directory, 'lossless-joined.mkv');
+    await exportVideoEdit({ mode: 'new', encoding: 'ffv1', segments: [
+      { assetId: 'first', start: 0, end: .5, crop: fullCrop },
+      { assetId: 'second', start: .25, end: .75, crop: fullCrop }
+    ] }, (id) => id === 'first' ? first : second, result);
+    const { stdout } = await run(ffprobe, ['-v', 'error', '-show_entries', 'stream=codec_name', '-of', 'json', result]);
+    expect((JSON.parse(stdout) as { streams: Array<{ codec_name: string }> }).streams[0]?.codec_name).toBe('ffv1');
+    expect((await inspect(result)).duration).toBeGreaterThan(.8);
+  }, 60_000);
+
+  it('joins keyframe-aligned clips from one source without reencoding', async () => {
+    const result = path.join(directory, 'copied-joined.mkv');
+    await exportVideoEdit({ mode: 'new', encoding: 'ffv1', segments: [
+      { assetId: 'first', start: 0, end: .5, crop: fullCrop },
+      { assetId: 'first', start: 1, end: 1.5, crop: fullCrop }
+    ] }, () => first, result);
+    const { stdout } = await run(ffprobe, ['-v', 'error', '-show_entries', 'stream=codec_name', '-of', 'json', result]);
+    expect((JSON.parse(stdout) as { streams: Array<{ codec_name: string }> }).streams.map((stream) => stream.codec_name)).toEqual(['h264', 'aac']);
+    expect((await inspect(result)).duration).toBeGreaterThan(.8);
+  }, 60_000);
+
+  it('keeps the source frame rate and pixel format for a precise non-keyframe trim', async () => {
+    const result = path.join(directory, 'precise-trim.mkv');
+    await exportVideoEdit({ mode: 'new', encoding: 'ffv1', segments: [
+      { assetId: 'first', start: .25, end: 1.25, crop: fullCrop }
+    ] }, () => first, result);
+    const { stdout } = await run(ffprobe, ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=codec_name,pix_fmt,avg_frame_rate,width,height', '-of', 'json', result]);
+    expect((JSON.parse(stdout) as { streams: Array<Record<string, unknown>> }).streams[0]).toMatchObject({ codec_name: 'ffv1', pix_fmt: 'yuv420p', avg_frame_rate: '15/1', width: 320, height: 180 });
+  }, 60_000);
+
   it('replaces the source after successful export', async () => {
     const before = await digest(first);
     const result = await exportVideoEdit({ mode: 'replace', segments: [{ assetId: 'first', start: .5, end: 1.5, crop: fullCrop }] }, () => first, first);
@@ -86,5 +177,54 @@ describe('video edit export', () => {
     expect(await digest(result.backupPath!)).toBe(before);
     await restoreVideoBackup(first, result.backupPath!);
     expect(await digest(first)).toBe(before);
+  }, 60_000);
+
+  it('replaces a single cropped MP4 at the cropped dimensions', async () => {
+    const result = path.join(directory, 'replace-crop.mp4');
+    await copyFile(first, result);
+    const exported = await exportVideoEdit({ mode: 'replace', encoding: 'h264', segments: [
+      { assetId: 'result', start: 0, end: 1, crop: { x: .25, y: .25, width: .5, height: .5 } }
+    ] }, () => result, result);
+    expect(await inspect(result)).toMatchObject({ width: 160, height: 90 });
+    expect(exported.backupPath).toBeTruthy();
+  }, 60_000);
+
+  it('exports a still image at its chosen duration', async () => {
+    const result = path.join(directory, 'still.mkv');
+    await exportVideoEdit({ mode: 'new', segments: [{ assetId: 'still', kind: 'image', start: 0, end: 2.4, crop: fullCrop }] }, () => still, result);
+    const metadata = await inspect(result);
+    expect(metadata).toMatchObject({ width: 320, height: 180 });
+    expect(metadata.duration).toBeGreaterThan(2.3);
+    expect(metadata.duration).toBeLessThan(2.6);
+  }, 60_000);
+
+  it('joins a video clip and an image clip with silence for the image', async () => {
+    const result = path.join(directory, 'video-still.mkv');
+    await exportVideoEdit({ mode: 'new', segments: [
+      { assetId: 'first', start: 0, end: 1, crop: fullCrop },
+      { assetId: 'still', kind: 'image', start: 0, end: 2, crop: fullCrop }
+    ] }, (id) => id === 'still' ? still : first, result);
+    const metadata = await inspect(result);
+    expect(metadata.duration).toBeGreaterThan(2.8);
+    expect(metadata.duration).toBeLessThan(3.2);
+    const { stdout } = await run(ffprobe, ['-v', 'error', '-show_entries', 'stream=codec_name', '-of', 'json', result]);
+    expect((JSON.parse(stdout) as { streams: Array<{ codec_name: string }> }).streams.map((stream) => stream.codec_name)).toEqual(['ffv1', 'pcm_s24le']);
+    const frame = await run(ffmpeg, ['-v', 'error', '-ss', '2', '-i', result, '-frames:v', '1', '-vf', 'crop=1:1:160:90,format=rgb24', '-f', 'rawvideo', '-'], { encoding: 'buffer' });
+    const [red, green, blue] = Buffer.from(frame.stdout);
+    expect(red).toBeGreaterThan(170);
+    expect(green).toBeLessThan(90);
+    expect(blue).toBeLessThan(130);
+  }, 60_000);
+
+  it('joins an image first and a video second', async () => {
+    const result = path.join(directory, 'still-video.mkv');
+    await exportVideoEdit({ mode: 'new', segments: [
+      { assetId: 'still', kind: 'image', start: 0, end: 1.5, crop: fullCrop },
+      { assetId: 'first', start: 0, end: 1, crop: fullCrop }
+    ] }, (id) => id === 'still' ? still : first, result);
+    const metadata = await inspect(result);
+    expect(metadata).toMatchObject({ width: 320, height: 180 });
+    expect(metadata.duration).toBeGreaterThan(2.3);
+    expect(metadata.duration).toBeLessThan(2.7);
   }, 60_000);
 });

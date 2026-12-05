@@ -15,7 +15,7 @@ const allItems = ['title', 'count', 'date', 'folder', ...dimensions.filter((id) 
 const orderKey = 'photoallisai.catalog-toolbar-order.v2';
 const visibleToolsKey = 'photoallisai.catalog-toolbar-tools.v3';
 const isDecoration = (id: string) => id.startsWith('spacer-') || id.startsWith('separator-');
-const labelFor = (id: string) => isDecoration(id) ? (id.startsWith('spacer-') ? '弹性空白' : '分割线') : toolLabels[id] ?? `分组:${browseLabels[id as BrowseDimension]}`;
+const labelFor = (id: string) => isDecoration(id) ? (id.startsWith('spacer-') ? '弹性空白' : '分割线') : toolLabels[id] ?? `分组:${id === 'mediaType' ? '媒体' : browseLabels[id as BrowseDimension]}`;
 const isDimension = (id: string): id is BrowseDimension => dimensions.includes(id as BrowseDimension);
 
 function SortableFacet({ id, active, children }: { id: string; active: boolean; children: ReactNode }): React.JSX.Element {

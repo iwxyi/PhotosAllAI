@@ -599,11 +599,8 @@ export class CatalogService {
     const directory = this.#resolveDirectory(folderId);
     if (!directory) throw new Error('FOLDER_NOT_FOUND');
     const absolute = path.join(directory.rootPath, directory.relativePath);
-    const rows = directory.relativePath
-      ? this.#database.prepare("SELECT id FROM assets WHERE removed_at IS NULL AND folder_id = ? AND (path = ? OR path LIKE ? ESCAPE '\\')")
-        .all(directory.rootId, absolute, `${escapeLike(absolute + path.sep)}%`) as Array<{ id: string }>
-      : this.#database.prepare('SELECT id FROM assets WHERE removed_at IS NULL AND folder_id = ?')
-        .all(directory.rootId) as Array<{ id: string }>;
+    const rows = this.#database.prepare('SELECT id FROM assets WHERE removed_at IS NULL AND path >= ? AND path < ? ORDER BY path')
+      .all(...directoryAssetRange(absolute)) as Array<{ id: string }>;
     return rows.map((row) => row.id);
   }
 
@@ -611,10 +608,8 @@ export class CatalogService {
     const directory = this.#resolveDirectory(input.folderId);
     if (!directory) throw new Error('FOLDER_NOT_FOUND');
     const absolute = path.join(directory.rootPath, directory.relativePath);
-    const range = directory.relativePath ? directoryAssetRange(absolute) : null;
-    const conditions = ['removed_at IS NULL', 'folder_id = ?'];
-    const values: (string | number)[] = [directory.rootId];
-    if (range) { conditions.push('path >= ? AND path < ?'); values.push(...range); }
+    const conditions = ['removed_at IS NULL', 'path >= ? AND path < ?'];
+    const values: (string | number)[] = directoryAssetRange(absolute);
     if (input.cursorPath) { conditions.push('path > ?'); values.push(input.cursorPath); }
     const limit = Math.max(1, Math.min(500, input.limit ?? 200));
     const rows = this.#database.prepare(`SELECT id, path, rating, label_color AS labelColor FROM assets WHERE ${conditions.join(' AND ')} ORDER BY path LIMIT ?`)
@@ -653,6 +648,7 @@ export class CatalogService {
     const baseConditions: string[] = ['removed_at IS NULL'];
     const baseValues: (string | number)[] = [];
     let pathScopedFolder = false;
+    let largePathScopedFolder = false;
     const indexedDimensionsCondition = `EXISTS (
         SELECT 1 FROM asset_exif indexed_dimensions
         WHERE indexed_dimensions.asset_id = assets.id
@@ -678,15 +674,11 @@ export class CatalogService {
     }
     if (input.folderId) {
       const directory = this.#resolveDirectory(input.folderId);
-      if (directory?.relativePath) {
-        const absolute = path.join(directory.rootPath, directory.relativePath);
-        pathScopedFolder = true;
-        baseConditions.push('folder_id = ? AND path >= ? AND path < ?');
-        baseValues.push(directory.rootId, ...directoryAssetRange(absolute));
-      } else {
-        baseConditions.push('folder_id = ?');
-        baseValues.push(directory?.rootId ?? input.folderId);
-      }
+      const absolute = directory ? path.join(directory.rootPath, directory.relativePath) : null;
+      pathScopedFolder = true;
+      largePathScopedFolder = (this.#folderCache?.find((folder) => folder.id === input.folderId)?.assetCount ?? 0) >= 50_000;
+      baseConditions.push('path >= ? AND path < ?');
+      baseValues.push(...directoryAssetRange(absolute ?? input.folderId));
     }
     if (input.tagId) {
       baseConditions.push('id IN (SELECT asset_id FROM asset_tags WHERE tag_id = ?)');
@@ -708,13 +700,8 @@ export class CatalogService {
       for (const id of input.folderIds) {
         const directory = this.#resolveDirectory(id);
         if (!directory) continue;
-        if (!directory.relativePath) {
-          directories.push('folder_id = ?');
-          baseValues.push(directory.rootId);
-        } else {
-          directories.push('(folder_id = ? AND id IN (SELECT id FROM assets WHERE path >= ? AND path < ?))');
-          baseValues.push(directory.rootId, ...directoryAssetRange(path.join(directory.rootPath, directory.relativePath)));
-        }
+        directories.push('(path >= ? AND path < ?)');
+        baseValues.push(...directoryAssetRange(path.join(directory.rootPath, directory.relativePath)));
       }
       baseConditions.push(directories.length ? `(${directories.join(' OR ')})` : '0');
     }
@@ -803,7 +790,7 @@ export class CatalogService {
     const broadIndexedCatalog = this.#requireIndexedDimensions && !input.assetIds && !input.folderId
       && input.folderIds.length === 0 && !input.tagId && !input.albumId
       && (!input.smartCollection || input.smartCollection === 'recent')
-      && !input.mergeRawPairs && !input.favoriteOnly && !input.query.trim()
+      && !input.favoriteOnly && !input.query.trim()
       && input.mediaType === 'all' && !input.formats.length && !input.months.length && !input.flags.length && !input.colors.length
       && input.minimumRating === null && input.dateFrom === null && input.dateTo === null;
     const browseIndex = plainFolder
@@ -811,7 +798,17 @@ export class CatalogService {
       : plainCatalog || broadIndexedCatalog
         ? input.sortBy === 'fileName' ? `assets_browse_all_natural_name_${browseDirection}_idx` : `assets_browse_all_${browseField}_${browseDirection}_idx`
         : null;
-    const indexedBy = pathScopedFolder ? 'INDEXED BY sqlite_autoindex_assets_2' : browseIndex ? `INDEXED BY ${browseIndex}` : '';
+    const broadFolderBrowse = largePathScopedFolder && !input.query.trim() && !input.tagId && !input.albumId
+      && !input.smartCollection && !input.favoriteOnly && !input.folderIds.length && !input.assetIds
+      && !input.formats.length && !input.months.length && !input.flags.length && !input.colors.length
+      && input.minimumRating === null && input.dateFrom === null && input.dateTo === null;
+    const sortIndex = broadFolderBrowse
+      ? input.sortBy === 'fileName' ? `assets_browse_all_natural_name_${browseDirection}_idx` : `assets_browse_all_${browseField}_${browseDirection}_idx`
+      : browseIndex;
+    const availableSortIndex = sortIndex && this.#database.prepare('SELECT 1 FROM sqlite_master WHERE type = ? AND name = ?').get('index', sortIndex)
+      ? sortIndex : input.sortBy === 'modifiedAt' ? 'assets_modified_at_idx' : null;
+    const indexedBy = pathScopedFolder && !broadFolderBrowse ? 'INDEXED BY sqlite_autoindex_assets_2'
+      : availableSortIndex ? `INDEXED BY ${availableSortIndex}` : '';
     const rows = this.#database.prepare(`
       SELECT id, folder_id, path, file_name, extension, size_bytes, modified_at, rating, label_color, flag, favorite, offline_at,
         (SELECT width FROM asset_exif WHERE asset_id = assets.id AND source_size = assets.size_bytes AND source_modified_at = assets.modified_at AND dimension_version = 1) AS width,
@@ -825,7 +822,9 @@ export class CatalogService {
     const indexedFirst = this.#requireIndexedDimensions && input.mediaType === 'image' && !input.assetIds && !input.folderId && input.folderIds.length === 0 && !input.tagId && !input.albumId;
     const countConditions = indexedFirst ? baseConditions.filter((condition) => condition !== indexedDimensionsCondition) : baseConditions;
     const countWhere = countConditions.length > 0 ? `WHERE ${countConditions.join(' AND ')}` : '';
-    const totalCount = this.#countAssets(countWhere, baseValues, pathScopedFolder ? 'sqlite_autoindex_assets_2' : undefined, indexedFirst);
+    const totalCount = input.cursor && input.totalCountHint !== undefined
+      ? input.totalCountHint
+      : this.#countAssets(countWhere, baseValues, pathScopedFolder ? 'sqlite_autoindex_assets_2' : undefined, indexedFirst);
     const last = pageRows.at(-1);
     const sortValue = last
       ? input.sortBy === 'fileName'
@@ -860,28 +859,33 @@ export class CatalogService {
       const version = this.#folderTreeVersion();
       if (this.#mergedFolderCache && this.#mergedFolderCacheVersion === version) return this.#mergedFolderCache;
       const folders = this.listFolders();
-      const paired = this.#database.prepare(`SELECT assets.folder_id, assets.path, assets.offline_at FROM assets
+      const paired = this.#database.prepare(`SELECT assets.path, assets.offline_at FROM assets
         ${this.#requireIndexedDimensions ? `JOIN asset_exif ON asset_exif.asset_id = assets.id
           AND asset_exif.source_size = assets.size_bytes AND asset_exif.source_modified_at = assets.modified_at
           AND asset_exif.width > 0 AND asset_exif.height > 0` : ''}
         WHERE assets.removed_at IS NULL AND ${pairedRawSql}`)
-        .all() as Array<{ folder_id: string; path: string; offline_at: number | null }>;
+        .all() as Array<{ path: string; offline_at: number | null }>;
       const reductions = new Map<string, { total: number; offline: number }>();
-      const roots = new Map(folders.filter((folder) => folder.isRoot).map((folder) => [folder.id, this.resolveFolderPath(folder.id)]));
+      const idsByPath = new Map<string, string[]>();
+      for (const folder of folders) {
+        const folderPath = this.resolveFolderPath(folder.id);
+        if (!folderPath) continue;
+        const ids = idsByPath.get(folderPath) ?? [];
+        ids.push(folder.id);
+        idsByPath.set(folderPath, ids);
+      }
       for (const asset of paired) {
-        const root = roots.get(asset.folder_id);
-        if (!root) continue;
-        const relative = path.relative(root, path.dirname(asset.path));
-        const ids = [asset.folder_id];
-        if (relative && relative !== '.' && !relative.startsWith('..') && !path.isAbsolute(relative)) {
-          const parts = relative.split(path.sep);
-          for (let depth = 1; depth <= parts.length; depth += 1) ids.push(stableDirectoryId(asset.folder_id, parts.slice(0, depth).join(path.sep)));
-        }
-        for (const id of ids) {
-          const count = reductions.get(id) ?? { total: 0, offline: 0 };
-          count.total += 1;
-          if (asset.offline_at !== null) count.offline += 1;
-          reductions.set(id, count);
+        let currentPath = path.dirname(asset.path);
+        while (true) {
+          for (const id of idsByPath.get(currentPath) ?? []) {
+            const count = reductions.get(id) ?? { total: 0, offline: 0 };
+            count.total += 1;
+            if (asset.offline_at !== null) count.offline += 1;
+            reductions.set(id, count);
+          }
+          const parentPath = path.dirname(currentPath);
+          if (parentPath === currentPath) break;
+          currentPath = parentPath;
         }
       }
       this.#mergedFolderCache = folders.map((folder) => ({ ...folder, assetCount: folder.assetCount - (reductions.get(folder.id)?.total ?? 0), offlineCount: folder.offlineCount - (reductions.get(folder.id)?.offline ?? 0) }));
@@ -894,27 +898,24 @@ export class CatalogService {
       SELECT id, path, name FROM folders WHERE removed_at IS NULL
       ORDER BY name COLLATE NOCASE ASC, id ASC
     `).all() as { id: string; path: string; name: string }[];
-    const rootCounts = new Map((this.#database.prepare(`
-      SELECT assets.folder_id, COUNT(*) AS asset_count,
+    const countsForPath = this.#database.prepare(`SELECT COUNT(*) AS asset_count,
         SUM(CASE WHEN assets.offline_at IS NOT NULL THEN 1 ELSE 0 END) AS offline_count
       FROM assets ${this.#requireIndexedDimensions ? `JOIN asset_exif ON asset_exif.asset_id = assets.id
         AND asset_exif.source_size = assets.size_bytes
         AND asset_exif.source_modified_at = assets.modified_at
         AND asset_exif.width > 0 AND asset_exif.height > 0` : ''}
-      WHERE assets.removed_at IS NULL GROUP BY assets.folder_id
-    `).all() as { folder_id: string; asset_count: number; offline_count: number }[])
-      .map((row) => [row.folder_id, row]));
+      WHERE assets.path >= ? AND assets.path < ? AND assets.removed_at IS NULL`);
     const paths = this.#database.prepare(`SELECT assets.path, assets.offline_at FROM assets
       ${this.#requireIndexedDimensions ? `JOIN asset_exif ON asset_exif.asset_id = assets.id
         AND asset_exif.source_size = assets.size_bytes
         AND asset_exif.source_modified_at = assets.modified_at
         AND asset_exif.width > 0 AND asset_exif.height > 0` : ''}
-      WHERE assets.folder_id = ? AND assets.removed_at IS NULL`);
+      WHERE assets.path >= ? AND assets.path < ? AND assets.removed_at IS NULL`);
     const result: CatalogFolder[] = [];
     const lookup = new Map<string, { rootId: string; rootPath: string; relativePath: string }>();
     for (const root of roots) {
       lookup.set(root.id, { rootId: root.id, rootPath: root.path, relativePath: '' });
-      const counts = rootCounts.get(root.id);
+      const counts = countsForPath.get(...directoryAssetRange(root.path)) as { asset_count: number; offline_count: number };
       result.push(catalogFolderSchema.parse({ id: root.id, name: root.name, assetCount: counts?.asset_count ?? 0, offlineCount: counts?.offline_count ?? 0, parentId: null, rootId: root.id, depth: 0, isRoot: true }));
       const directories = new Map<string, { assetCount: number; offlineCount: number }>();
       for (const item of this.#database.prepare('SELECT path FROM created_directories WHERE root_id = ?').all(root.id) as { path: string }[]) {
@@ -924,7 +925,7 @@ export class CatalogService {
           relative = path.dirname(relative);
         }
       }
-      for (const asset of paths.iterate(root.id) as Iterable<{ path: string; offline_at: number | null }>) {
+      for (const asset of paths.iterate(...directoryAssetRange(root.path)) as Iterable<{ path: string; offline_at: number | null }>) {
         const relativeDirectory = path.relative(root.path, path.dirname(asset.path));
         if (!relativeDirectory || relativeDirectory === '.' || relativeDirectory.startsWith(`..${path.sep}`) || path.isAbsolute(relativeDirectory)) continue;
         const parts = relativeDirectory.split(path.sep).filter(Boolean);
@@ -1182,8 +1183,10 @@ export class CatalogService {
     }
     const relinked = this.listFolders().find((item) => item.id === folderId);
     if (!relinked) throw new Error('CATALOG_FOLDER_NOT_FOUND');
+    const offline = (this.#database.prepare('SELECT COUNT(*) AS value FROM assets WHERE folder_id = ? AND removed_at IS NULL AND offline_at IS NOT NULL')
+      .get(folderId) as { value: number }).value;
     return {
-      ...relinkCatalogFolderResultSchema.parse({ folder: relinked, matched, discovered, offline: relinked.offlineCount }),
+      ...relinkCatalogFolderResultSchema.parse({ folder: relinked, matched, discovered, offline }),
       relocations
     };
   }
@@ -1487,10 +1490,9 @@ export class CatalogService {
 
   listDimensionIndexCandidates(limit = 4, priorityFolderId?: string | null, afterId = '', recentFirst = false): string[] {
     const directory = priorityFolderId ? this.#resolveDirectory(priorityFolderId) : null;
-    const priority = directory?.rootId ?? priorityFolderId ?? '';
-    const pathRange = directory?.relativePath ? directoryAssetRange(path.join(directory.rootPath, directory.relativePath)) : null;
+    const pathRange = priorityFolderId ? (directory ? directoryAssetRange(path.join(directory.rootPath, directory.relativePath)) : ['', '']) : null;
     return (this.#database.prepare(`
-      SELECT assets.id FROM assets ${recentFirst ? 'INDEXED BY assets_modified_at_idx' : !priorityFolderId ? 'INDEXED BY sqlite_autoindex_assets_1' : ''}
+      SELECT assets.id FROM assets ${pathRange ? 'INDEXED BY sqlite_autoindex_assets_2' : recentFirst ? 'INDEXED BY assets_modified_at_idx' : 'INDEXED BY sqlite_autoindex_assets_1'}
       LEFT JOIN asset_exif indexed_dimensions ON indexed_dimensions.asset_id = assets.id
         AND indexed_dimensions.source_size = assets.size_bytes
         AND indexed_dimensions.source_modified_at = assets.modified_at
@@ -1498,26 +1500,24 @@ export class CatalogService {
       WHERE assets.removed_at IS NULL AND assets.offline_at IS NULL AND indexed_dimensions.asset_id IS NULL
         AND ${recentFirst ? `(? = '' OR assets.modified_at < (SELECT modified_at FROM assets WHERE id = ?)
           OR (assets.modified_at = (SELECT modified_at FROM assets WHERE id = ?) AND assets.id < ?))` : 'assets.id > ?'}
-        AND (? = '' OR assets.folder_id = ?)
         ${pathRange ? 'AND assets.path >= ? AND assets.path < ?' : ''}
       ORDER BY ${recentFirst ? 'assets.modified_at DESC, assets.id DESC' : 'assets.id'}
       LIMIT ?
-    `).all(...(recentFirst ? [afterId, afterId, afterId, afterId] : [afterId]), priority, priority, ...(pathRange ?? []), Math.max(1, Math.min(32, Math.trunc(limit)))) as Array<{ id: string }>).map((row) => row.id);
+    `).all(...(recentFirst ? [afterId, afterId, afterId, afterId] : [afterId]), ...(pathRange ?? []), Math.max(1, Math.min(32, Math.trunc(limit)))) as Array<{ id: string }>).map((row) => row.id);
   }
 
   countUnindexedDimensions(folderId?: string | null): number {
     const directory = folderId ? this.#resolveDirectory(folderId) : null;
-    const pathRange = directory?.relativePath ? directoryAssetRange(path.join(directory.rootPath, directory.relativePath)) : null;
+    const pathRange = folderId ? (directory ? directoryAssetRange(path.join(directory.rootPath, directory.relativePath)) : ['', '']) : null;
     return (this.#database.prepare(`
-      SELECT COUNT(*) AS value FROM assets
+      SELECT COUNT(*) AS value FROM assets ${pathRange ? 'INDEXED BY sqlite_autoindex_assets_2' : ''}
       LEFT JOIN asset_exif indexed_dimensions ON indexed_dimensions.asset_id = assets.id
         AND indexed_dimensions.source_size = assets.size_bytes
         AND indexed_dimensions.source_modified_at = assets.modified_at
         AND indexed_dimensions.dimension_version = 1
       WHERE assets.removed_at IS NULL AND assets.offline_at IS NULL AND indexed_dimensions.asset_id IS NULL
-        ${folderId ? 'AND assets.folder_id = ?' : ''}
         ${pathRange ? 'AND assets.path >= ? AND assets.path < ?' : ''}
-    `).get(...(folderId ? [directory?.rootId ?? folderId] : []), ...(pathRange ?? [])) as { value: number }).value;
+    `).get(...(pathRange ?? [])) as { value: number }).value;
   }
 
   saveExifDetails(assetId: string, details: FileDetails): void {
@@ -1649,14 +1649,8 @@ export class CatalogService {
     for (const id of rule.scope.folderIds) {
       const directory = this.#resolveDirectory(id);
       if (!directory) continue;
-      if (!directory.relativePath) {
-        scopeParts.push('folder_id = ?');
-        values.push(directory.rootId);
-      } else {
-        const absolute = path.join(directory.rootPath, directory.relativePath);
-        scopeParts.push("(folder_id = ? AND (path LIKE ? ESCAPE '\\' OR path = ?))");
-        values.push(directory.rootId, `${escapeLike(absolute + path.sep)}%`, absolute);
-      }
+      scopeParts.push('(path >= ? AND path < ?)');
+      values.push(...directoryAssetRange(path.join(directory.rootPath, directory.relativePath)));
     }
     if (rule.scope.albumIds.length) {
       scopeParts.push(`id IN (SELECT asset_id FROM album_assets WHERE album_id IN (${rule.scope.albumIds.map(() => '?').join(',')}))`);
@@ -1740,10 +1734,8 @@ export class CatalogService {
         const ids = folders.map((folder) => folder.id);
         const clauses = ids.map((id) => {
           const directory = this.#resolveDirectory(id)!;
-          if (!directory.relativePath) { values.push(directory.rootId); return 'folder_id = ?'; }
-          const absolute = path.join(directory.rootPath, directory.relativePath);
-          values.push(directory.rootId, `${escapeLike(absolute + path.sep)}%`);
-          return "(folder_id = ? AND path LIKE ? ESCAPE '\\')";
+          values.push(...directoryAssetRange(path.join(directory.rootPath, directory.relativePath)));
+          return '(path >= ? AND path < ?)';
         });
         conditions.push(`${operator === 'ne' || operator === 'notContains' ? 'NOT ' : ''}(${clauses.length ? clauses.join(' OR ') : '0'})`);
       }
@@ -1933,7 +1925,7 @@ export class CatalogService {
 
       const folderId = scope?.rootId ?? stableFolderId(folderPath);
       const now = Date.now();
-      const findExisting = this.#database.prepare('SELECT size_bytes, modified_at, offline_at, removed_at, trashed_at FROM assets WHERE path = ? LIMIT 1');
+      const findExisting = this.#database.prepare('SELECT folder_id, size_bytes, modified_at, offline_at, removed_at, trashed_at FROM assets WHERE path = ? LIMIT 1');
       if (!scope) this.#database
         .prepare(`
           INSERT INTO folders (id, path, name, imported_at)
@@ -1941,6 +1933,9 @@ export class CatalogService {
           ON CONFLICT(path) DO UPDATE SET name = excluded.name, removed_at = NULL
         `)
         .run(folderId, folderPath, path.basename(folderPath), now);
+
+      const registeredRoots = (this.#database.prepare('SELECT id, path FROM folders WHERE removed_at IS NULL ORDER BY LENGTH(path) DESC').all() as Array<{ id: string; path: string }>);
+      const rootForPath = (filePath: string) => registeredRoots.find((root) => filePath === root.path || filePath.startsWith(root.path + path.sep));
 
       const upsert = this.#database.prepare(`
         INSERT INTO assets (
@@ -1984,8 +1979,10 @@ export class CatalogService {
         this.#database.exec('BEGIN IMMEDIATE');
         try {
           for (const file of batch) {
-            const existing = findExisting.get(file.path) as { size_bytes: number; modified_at: number; offline_at: number | null; removed_at: number | null; trashed_at: number | null } | undefined;
-            if (!existing || existing.size_bytes !== file.size || existing.modified_at !== file.modifiedAt
+            const owner = rootForPath(file.path);
+            if (owner && owner.id !== folderId) continue;
+            const existing = findExisting.get(file.path) as { folder_id: string; size_bytes: number; modified_at: number; offline_at: number | null; removed_at: number | null; trashed_at: number | null } | undefined;
+            if (!existing || existing.folder_id !== folderId || existing.size_bytes !== file.size || existing.modified_at !== file.modifiedAt
               || existing.offline_at !== null || existing.removed_at !== null || existing.trashed_at !== null) {
               upsert.run(
                 randomUUID(),
@@ -2090,16 +2087,19 @@ export class CatalogService {
     if (relativePath.split(/[\\/]/u).some((part) => part.startsWith('.') || IGNORED_DIRECTORIES.has(part))) return;
     const filePath = path.resolve(rootPath, relativePath);
     if (!filePath.startsWith(rootPath + path.sep) || !isSupportedBrowseMedia(filePath)) return;
+    const owner = (this.#database.prepare('SELECT id, path FROM folders WHERE removed_at IS NULL ORDER BY LENGTH(path) DESC').all() as Array<{ id: string; path: string }>)
+      .find((item) => filePath.startsWith(item.path + path.sep));
+    const ownerId = owner?.id ?? root.id;
     const metadata = await stat(filePath).catch(() => null);
     if (!metadata?.isFile()) {
-      this.#database.prepare('UPDATE assets SET offline_at = ? WHERE folder_id = ? AND path = ? AND removed_at IS NULL AND offline_at IS NULL')
-        .run(Date.now(), root.id, filePath);
+      this.#database.prepare('UPDATE assets SET offline_at = ? WHERE path = ? AND removed_at IS NULL AND offline_at IS NULL')
+        .run(Date.now(), filePath);
       return;
     }
     const modifiedAt = Math.trunc(metadata.mtimeMs);
     const existing = this.#database.prepare('SELECT folder_id, size_bytes, modified_at, offline_at, removed_at, trashed_at FROM assets WHERE path = ?')
       .get(filePath) as { folder_id: string; size_bytes: number; modified_at: number; offline_at: number | null; removed_at: number | null; trashed_at: number | null } | undefined;
-    if (existing?.folder_id === root.id && existing.size_bytes === metadata.size && existing.modified_at === modifiedAt
+    if (existing?.folder_id === ownerId && existing.size_bytes === metadata.size && existing.modified_at === modifiedAt
       && existing.offline_at === null && existing.removed_at === null && existing.trashed_at === null) return;
     this.#database.prepare(`
       INSERT INTO assets (id, folder_id, path, file_name, name_sort_key, extension, size_bytes, modified_at, imported_at, offline_at)
@@ -2111,7 +2111,7 @@ export class CatalogService {
         content_hash = CASE WHEN assets.size_bytes = excluded.size_bytes AND assets.modified_at = excluded.modified_at THEN assets.content_hash ELSE NULL END,
         size_bytes = excluded.size_bytes, modified_at = excluded.modified_at,
         removed_at = NULL, trashed_at = NULL, offline_at = NULL
-    `).run(randomUUID(), root.id, filePath, path.basename(filePath), naturalSortKey(path.basename(filePath)), path.extname(filePath).toLowerCase(), metadata.size, modifiedAt, Date.now());
+    `).run(randomUUID(), ownerId, filePath, path.basename(filePath), naturalSortKey(path.basename(filePath)), path.extname(filePath).toLowerCase(), metadata.size, modifiedAt, Date.now());
   }
 
   async synchronizeExportedFile(filePath: string): Promise<void> {
@@ -2132,8 +2132,8 @@ export class CatalogService {
       const parts = path.relative(rootPath, changedPath).split(path.sep);
       if (parts.some((part) => part.startsWith('.') || IGNORED_DIRECTORIES.has(part))) return true;
       if (this.#pendingExternalDirectoryMoves.has(root.id)) return false;
-      const existing = this.#database.prepare('SELECT 1 FROM assets WHERE folder_id = ? AND path >= ? AND path < ? AND removed_at IS NULL LIMIT 1')
-        .get(root.id, changedPath + path.sep, changedPath + path.sep + '\uffff');
+      const existing = this.#database.prepare('SELECT 1 FROM assets WHERE path >= ? AND path < ? AND removed_at IS NULL LIMIT 1')
+        .get(...directoryAssetRange(changedPath));
       if (existing) return false;
       await this.importFolders([changedPath], undefined, undefined, { rootId: root.id });
       this.#database.prepare('INSERT OR IGNORE INTO created_directories (root_id, path) VALUES (?, ?)').run(root.id, changedPath);
@@ -2144,7 +2144,6 @@ export class CatalogService {
     const directoryRelative = path.relative(rootPath, directory);
     if (directoryRelative.split(path.sep).some((part) => part.startsWith('.') || IGNORED_DIRECTORIES.has(part))) return true;
 
-    const prefix = directory + path.sep;
     const known = new Set<string>();
     const nestedPrefix = changedPath + path.sep;
     if (this.#database.prepare('SELECT 1 FROM created_directories WHERE root_id = ? AND (path = ? OR (path >= ? AND path < ?)) LIMIT 1')
@@ -2152,14 +2151,14 @@ export class CatalogService {
       this.#pendingExternalDirectoryMoves.add(root.id);
       return false;
     }
-    if (this.#database.prepare('SELECT 1 FROM assets WHERE folder_id = ? AND path >= ? AND path < ? AND removed_at IS NULL LIMIT 1')
-      .get(root.id, nestedPrefix, nestedPrefix + '\uffff')) {
+    if (this.#database.prepare('SELECT 1 FROM assets WHERE path >= ? AND path < ? AND removed_at IS NULL LIMIT 1')
+      .get(...directoryAssetRange(changedPath))) {
       this.#pendingExternalDirectoryMoves.add(root.id);
       return false;
     }
     for (const row of this.#database.prepare(`
-      SELECT path FROM assets WHERE folder_id = ? AND path >= ? AND path < ? AND removed_at IS NULL
-    `).iterate(root.id, prefix, prefix + '\uffff') as Iterable<{ path: string }>) {
+      SELECT path FROM assets WHERE path >= ? AND path < ? AND removed_at IS NULL
+    `).iterate(...directoryAssetRange(directory)) as Iterable<{ path: string }>) {
       if (path.dirname(row.path) === directory) known.add(row.path);
     }
 
@@ -2172,8 +2171,8 @@ export class CatalogService {
       if (entry.isFile() && isSupportedBrowseMedia(entry.name)) found.add(entry.name);
     }
     for (const name of found) await this.synchronizeImportedFile(rootPath, path.relative(rootPath, path.join(directory, name)));
-    const markOffline = this.#database.prepare('UPDATE assets SET offline_at = ? WHERE folder_id = ? AND path = ? AND removed_at IS NULL AND offline_at IS NULL');
-    for (const file of known) if (!found.has(path.basename(file))) markOffline.run(Date.now(), root.id, file);
+    const markOffline = this.#database.prepare('UPDATE assets SET offline_at = ? WHERE path = ? AND removed_at IS NULL AND offline_at IS NULL');
+    for (const file of known) if (!found.has(path.basename(file))) markOffline.run(Date.now(), file);
     return true;
   }
 
@@ -2203,19 +2202,19 @@ export class CatalogService {
     const seenPaths = new Set<string>();
     try {
       discovered = await this.importFolders([selectedPath], seenPaths, undefined, { rootId: directory.rootId });
-      await this.#markMissingAssetsOffline(directory.rootId, selectedPath, seenPaths);
+      await this.#markMissingAssetsOffline(selectedPath, seenPaths);
     } catch {
       // A missing root is offline. A partially scanned root keeps its last
       // known state, since it is unsafe to infer which files disappeared.
       if (!await stat(selectedPath).then((item) => item.isDirectory()).catch(() => false)) {
-        await this.#markMissingAssetsOffline(directory.rootId, selectedPath, seenPaths);
+        await this.#markMissingAssetsOffline(selectedPath, seenPaths);
       }
     }
     if (discovered > 0 && !directory.relativePath) discovered -= await this.#reconcileExternalFolderRenames(directory.rootId, directory.rootPath, scanStartedAt);
     const row = this.#database.prepare(`
       SELECT COUNT(*) AS value FROM assets
-      WHERE folder_id = ? AND path >= ? AND path < ? AND offline_at IS NOT NULL AND removed_at IS NULL
-    `).get(directory.rootId, ...directoryAssetRange(selectedPath)) as { value: number };
+      WHERE path >= ? AND path < ? AND offline_at IS NOT NULL AND removed_at IS NULL
+    `).get(...directoryAssetRange(selectedPath)) as { value: number };
     if (!directory.relativePath) this.#pendingExternalDirectoryMoves.delete(directory.rootId);
     return { discovered, offline: row.value };
   }
@@ -2304,14 +2303,14 @@ export class CatalogService {
     return relocations.length;
   }
 
-  async #markMissingAssetsOffline(rootId: string, directoryPath: string, seenPaths: ReadonlySet<string>): Promise<void> {
+  async #markMissingAssetsOffline(directoryPath: string, seenPaths: ReadonlySet<string>): Promise<void> {
     const [start, end] = directoryAssetRange(directoryPath);
-    const select = this.#database.prepare('SELECT id, path FROM assets INDEXED BY sqlite_autoindex_assets_2 WHERE folder_id = ? AND path >= ? AND path < ? AND removed_at IS NULL AND path > ? ORDER BY path LIMIT ?');
+    const select = this.#database.prepare('SELECT id, path FROM assets INDEXED BY sqlite_autoindex_assets_2 WHERE path >= ? AND path < ? AND removed_at IS NULL AND path > ? ORDER BY path LIMIT ?');
     const mark = this.#database.prepare('UPDATE assets SET offline_at = ? WHERE id = ? AND offline_at IS NULL');
     const now = Date.now();
     let cursor = '';
     while (true) {
-      const rows = select.all(rootId, start, end, cursor, RECONCILE_BATCH_SIZE) as Array<{ id: string; path: string }>;
+      const rows = select.all(start, end, cursor, RECONCILE_BATCH_SIZE) as Array<{ id: string; path: string }>;
       if (!rows.length) break;
       this.#database.exec('BEGIN IMMEDIATE');
       try {

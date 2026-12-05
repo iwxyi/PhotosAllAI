@@ -181,6 +181,14 @@ export class GenerationService {
     if (!columns.some((column) => column.name === 'input_sources')) {
       this.#database.exec('ALTER TABLE generation_results ADD COLUMN input_sources TEXT');
     }
+    this.#database.exec(`
+      CREATE INDEX IF NOT EXISTS generation_primary_asset_idx
+        ON generation_results(json_extract(input_sources, '$[0].assetId'))
+        WHERE trashed_at IS NULL AND json_extract(input_sources, '$[0].kind') = 'asset';
+      CREATE INDEX IF NOT EXISTS generation_primary_result_idx
+        ON generation_results(json_extract(input_sources, '$[0].resultId'))
+        WHERE trashed_at IS NULL AND json_extract(input_sources, '$[0].kind') = 'result';
+    `);
     if (!columns.some((column) => column.name === 'task_id')) {
       this.#database.exec('ALTER TABLE generation_results ADD COLUMN task_id TEXT');
     }
@@ -217,6 +225,47 @@ export class GenerationService {
         ORDER BY asset_id, version DESC
       `).all(...ids) as ResultRow[];
       for (const row of rows) result[row.asset_id]!.push(this.#toResult(row));
+    }
+    return result;
+  }
+
+  listFamilyPage(assetIds: readonly string[]): Record<string, GenerationResult[]> {
+    const result: Record<string, GenerationResult[]> = Object.fromEntries(assetIds.map((id) => [id, []]));
+    for (let offset = 0; offset < assetIds.length; offset += 300) {
+      const ids = [...new Set(assetIds.slice(offset, offset + 300))];
+      if (!ids.length) continue;
+      const roots = ids.map(() => '(?)').join(',');
+      const rows = this.#database.prepare(`
+        WITH RECURSIVE roots(id) AS (VALUES ${roots}), family(root_id, kind, id) AS (
+          SELECT roots.id, 'asset', roots.id FROM roots
+          UNION
+          SELECT family.root_id, 'result', generated.id
+          FROM family JOIN generation_results generated ON generated.asset_id = family.id
+          WHERE family.kind = 'asset' AND generated.trashed_at IS NULL
+          UNION
+          SELECT family.root_id, 'result', generated.id
+          FROM family JOIN generation_results generated
+            ON json_extract(generated.input_sources, '$[0].assetId') = family.id
+          WHERE family.kind = 'asset' AND generated.trashed_at IS NULL
+            AND json_extract(generated.input_sources, '$[0].kind') = 'asset'
+          UNION
+          SELECT family.root_id, 'result', generated.id
+          FROM family JOIN generation_results generated
+            ON json_extract(generated.input_sources, '$[0].resultId') = family.id
+          WHERE family.kind = 'result' AND generated.trashed_at IS NULL
+            AND json_extract(generated.input_sources, '$[0].kind') = 'result'
+          UNION
+          SELECT family.root_id, 'asset', generated.asset_id
+          FROM family JOIN generation_results generated ON generated.id = family.id
+          WHERE family.kind = 'result' AND generated.output_folder_id IS NOT NULL
+        )
+        SELECT family.root_id, generated.* FROM family
+        JOIN generation_results generated ON generated.id = family.id
+        WHERE family.kind = 'result'
+          AND NOT (family.root_id = generated.asset_id AND generated.output_folder_id IS NOT NULL)
+        ORDER BY family.root_id, generated.created_at DESC, generated.version DESC
+      `).all(...ids) as Array<ResultRow & { root_id: string }>;
+      for (const row of rows) result[row.root_id]!.push(this.#toResult(row));
     }
     return result;
   }

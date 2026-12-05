@@ -109,6 +109,41 @@ function payload(resultIndex = 1) {
 }
 
 describe('managed generation results', () => {
+  it('finds every active descendant from the primary image without including reference-only results', async () => {
+    const { service, directory, closeCatalog } = await fixture(() => ({ data: [{ b64_json: png.toString('base64') }] }));
+    const database = new DatabaseSync(path.join(directory, 'catalog.sqlite'));
+    const root = 'original-image';
+    const childAsset = 'generated-image';
+    const referenceAsset = 'reference-only';
+    const first = '11111111-1111-4111-8111-111111111111';
+    const second = '22222222-2222-4222-8222-222222222222';
+    const third = '33333333-3333-4333-8333-333333333333';
+    const reference = '44444444-4444-4444-8444-444444444444';
+    const trashed = '55555555-5555-4555-8555-555555555555';
+    const insert = database.prepare(`
+      INSERT INTO generation_results
+        (id, asset_id, batch_id, version, file_name, file_path, prompt, provider_profile_id, created_at, input_sources, output_folder_id, trashed_at)
+      VALUES (?, ?, ?, ?, ?, ?, 'test', ?, ?, ?, ?, ?)
+    `);
+    const add = (id: string, assetId: string, version: number, sources: unknown[], outputFolderId: string | null = null, trashedAt: number | null = null) =>
+      insert.run(id, assetId, batchId, version, `${id}.png`, path.join(directory, `${id}.png`), providerId, Number(id[0]), JSON.stringify(sources), outputFolderId, trashedAt);
+    try {
+      add(first, root, 1, [{ kind: 'asset', assetId: root }]);
+      add(second, childAsset, 1, [{ kind: 'result', resultId: first }], 'output-folder');
+      add(third, childAsset, 2, [{ kind: 'asset', assetId: childAsset }]);
+      add(reference, referenceAsset, 1, [{ kind: 'asset', assetId: referenceAsset }, { kind: 'asset', assetId: root }]);
+      add(trashed, root, 2, [{ kind: 'result', resultId: first }], null, Date.now());
+      const families = service.listFamilyPage([root, childAsset, referenceAsset]);
+      expect(families[root]?.map((result) => result.id)).toEqual([third, second, first]);
+      expect(families[childAsset]?.map((result) => result.id)).toEqual([third]);
+      expect(families[referenceAsset]?.map((result) => result.id)).toEqual([reference]);
+    } finally {
+      database.close();
+      service.close();
+      closeCatalog();
+    }
+  });
+
   it('creates text-to-image results directly in the selected catalog folder without image inputs', async () => {
     let requestPath = '';
     let requestBody = '';
