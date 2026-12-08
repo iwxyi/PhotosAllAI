@@ -67,8 +67,10 @@ const api: DesktopApi = {
     ipcRenderer.invoke('catalog.assets.list.v1') as ReturnType<DesktopApi['listCatalogAssets']>,
   listCatalogAssetPage: (input) =>
     ipcRenderer.invoke('catalog.assets.page.v1', input) as ReturnType<DesktopApi['listCatalogAssetPage']>,
-  listCatalogFolders: () =>
-    ipcRenderer.invoke('catalog.folders.list.v1') as ReturnType<DesktopApi['listCatalogFolders']>,
+  listCatalogFolders: (input) =>
+    ipcRenderer.invoke('catalog.folders.list.v1', input) as ReturnType<DesktopApi['listCatalogFolders']>,
+  listCatalogFolderNavigation: (input) =>
+    ipcRenderer.invoke('catalog.folders.navigation.v1', input) as ReturnType<DesktopApi['listCatalogFolderNavigation']>,
   listCatalogTags: () =>
     ipcRenderer.invoke('catalog.tags.list.v1') as ReturnType<DesktopApi['listCatalogTags']>,
   deleteCatalogTag: (tagId) =>

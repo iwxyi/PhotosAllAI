@@ -71,5 +71,6 @@ describe('catalog browsing', () => {
     expect(groupCatalogPhotos(samples, ['orientation'], folders, {}, metadata).map((group) => group.title)).toEqual(['横图', '方图', '竖图', '未知方向']);
     expect(groupCatalogPhotos(samples, ['orientation'], folders, { orientation: 'asc' }, metadata).map((group) => group.title)).toEqual(['竖图', '方图', '横图', '未知方向']);
     expect(groupCatalogPhotos(samples, ['orientation', 'aspectRatio'], folders, {}, metadata).map((group) => group.title)).toEqual(['横图 · 5:2', '横图 · 3:2', '方图 · 1:1', '竖图 · 4:5', '竖图 · 7:10', '竖图 · 2:5', '未知方向 · 未知比例']);
+    expect(groupCatalogPhotos([{ ...samples[0]!, width: 2500, height: 1000 }], ['orientation', 'aspectRatio'], folders)[0]?.title).toBe('横图 · 5:2');
   });
 });

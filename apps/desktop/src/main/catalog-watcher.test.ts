@@ -15,6 +15,45 @@ afterEach(() => {
 });
 
 describe('catalog watcher', () => {
+  it('checks the restored active folder after the initial display delay', async () => {
+    vi.useFakeTimers();
+    const synchronizeFolder = vi.fn().mockResolvedValue({ discovered: 0, offline: 0 });
+    const watcher = new CatalogWatcher(
+      { synchronizeFolder, synchronizeImportedRoot: vi.fn(), synchronizeImportedFile, synchronizeImportedDirectory },
+      { debounceMs: 10, watchFactory: () => new FakeWatcher() }
+    );
+    watcher.watchFolders(['/photos']);
+    watcher.setActiveFolders([{ id: 'child', path: '/photos/child', rootPath: '/photos' }]);
+    watcher.verifyActiveFolders(1_500);
+    await vi.advanceTimersByTimeAsync(1_499);
+    expect(synchronizeFolder).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(11);
+    expect(synchronizeFolder).toHaveBeenCalledExactlyOnceWith('child');
+    watcher.verifyActiveFolders(1_500);
+    await vi.advanceTimersByTimeAsync(1_510);
+    expect(synchronizeFolder).toHaveBeenCalledTimes(1);
+    watcher.stop();
+  });
+
+  it('defers an active-folder scan while browsing is busy', async () => {
+    vi.useFakeTimers();
+    let idle = false;
+    const synchronizeFolder = vi.fn().mockResolvedValue({ discovered: 0, offline: 0 });
+    const watcher = new CatalogWatcher(
+      { synchronizeFolder, synchronizeImportedRoot: vi.fn(), synchronizeImportedFile, synchronizeImportedDirectory },
+      { debounceMs: 10, canRunBackgroundScan: () => idle, watchFactory: () => new FakeWatcher() }
+    );
+    watcher.watchFolders(['/photos']);
+    watcher.setActiveFolders([{ id: 'child', path: '/photos/child', rootPath: '/photos' }]);
+    watcher.verifyActiveFolders(10);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(synchronizeFolder).not.toHaveBeenCalled();
+    idle = true;
+    await vi.advanceTimersByTimeAsync(5_010);
+    expect(synchronizeFolder).toHaveBeenCalledExactlyOnceWith('child');
+    watcher.stop();
+  });
+
   it('only scans the active child folder after selection and watcher errors', async () => {
     vi.useFakeTimers();
     let notify: (eventType?: string, filename?: string | Buffer | null) => void = () => undefined;

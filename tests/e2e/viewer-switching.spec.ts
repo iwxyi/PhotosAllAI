@@ -119,3 +119,165 @@ test('holding an arrow advances the focused viewer and gallery', async () => {
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test('arrow navigation paints the next decoded image promptly', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'photo-viewer-latency-'));
+  const app = await electron.launch({ args: [path.resolve('apps/desktop/out/main/index.js')], env: { ...process.env, PHOTOALLISAI_USER_DATA: directory, PHOTOALLISAI_E2E_DEMO: '1' } });
+  try {
+    const page = await app.firstWindow();
+    await page.locator('.catalog-card').first().dblclick();
+    const viewer = page.getByRole('region', { name: '看图', exact: true });
+    await expect(viewer.locator('.base-image')).toHaveClass(/is-ready/);
+    await viewer.locator('.canvas-wrap').focus();
+    const durations: number[] = [];
+    for (const key of ['ArrowRight', 'ArrowRight', 'ArrowLeft', 'ArrowRight']) {
+      const duration = await page.evaluate(async (direction) => {
+        const canvas = document.querySelector<HTMLElement>('.inline-photo-viewer .canvas-wrap')!;
+        const previous = document.querySelector<HTMLImageElement>('.inline-photo-viewer .base-image')!.src;
+        const start = performance.now();
+        canvas.dispatchEvent(new KeyboardEvent('keydown', { key: direction, code: direction, bubbles: true }));
+        return await new Promise<number>((resolve, reject) => {
+          const deadline = window.setTimeout(() => reject(new Error('Next image did not become visible')), 2_000);
+          const check = () => {
+            const image = document.querySelector<HTMLImageElement>('.inline-photo-viewer .base-image');
+            if (image && image.src !== previous && image.complete && image.naturalHeight > 0 && getComputedStyle(image).opacity !== '0') {
+              window.clearTimeout(deadline);
+              resolve(performance.now() - start);
+            } else requestAnimationFrame(check);
+          };
+          requestAnimationFrame(check);
+        });
+      }, key);
+      durations.push(duration);
+    }
+    console.log(`Viewer arrow-to-visible-image: ${durations.map((value) => value.toFixed(1)).join(', ')} ms`);
+    expect(Math.max(...durations)).toBeLessThan(500);
+  } finally {
+    await app.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('rating and color saves do not stall immediate viewer navigation', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'photo-viewer-metadata-latency-'));
+  const userData = path.join(directory, 'user-data');
+  const photos = path.join(directory, 'photos');
+  await mkdir(path.join(userData, 'library'), { recursive: true });
+  await mkdir(photos);
+  const fixture = path.resolve('apps/desktop/src/renderer/public/demo/portrait.jpg');
+  for (const name of ['A.jpg', 'B.jpg', 'C.jpg']) await copyFile(fixture, path.join(photos, name));
+  const catalog = new CatalogService(path.join(userData, 'library', 'catalog.sqlite'));
+  await catalog.importFolders([photos]);
+  catalog.close();
+  const app = await electron.launch({ args: [path.resolve('apps/desktop/out/main/index.js')], env: { ...process.env, PHOTOALLISAI_USER_DATA: userData } });
+  try {
+    const page = await app.firstWindow();
+    await page.getByRole('treeitem', { name: /^photos / }).click();
+    await expect(page.locator('.catalog-card')).toHaveCount(3);
+    await page.locator('.catalog-card').first().dblclick();
+    const viewer = page.getByRole('region', { name: '看图', exact: true });
+    await expect(viewer.locator('.base-image')).toHaveClass(/is-ready/);
+    const id = await viewer.locator('.thumb.is-selected').getAttribute('data-asset-id');
+    expect(id).toBeTruthy();
+    const measurements: Array<{ saved: number; title: number; image: number }> = [];
+    for (const update of [{ rating: 5 }, { labelColor: 'red' as const }]) {
+      const result = await page.evaluate(async ({ assetId, change }) => {
+        const canvas = document.querySelector<HTMLElement>('.inline-photo-viewer .canvas-wrap')!;
+        canvas.focus();
+        const before = document.querySelector<HTMLImageElement>('.inline-photo-viewer .base-image')!.alt;
+        const start = performance.now();
+        let saved = -1;
+        void window.desktopApi.updateCatalogMetadata({ assetIds: [assetId], ...change }).then(() => { saved = performance.now() - start; });
+        await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+        const pressed = performance.now();
+        canvas.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', code: 'ArrowRight', bubbles: true }));
+        return await new Promise<{ saved: number; title: number; image: number }>((resolve, reject) => {
+          let title = -1;
+          const deadline = window.setTimeout(() => reject(new Error('Viewer navigation stalled after metadata save')), 3_000);
+          const check = () => {
+            const image = document.querySelector<HTMLImageElement>('.inline-photo-viewer .base-image');
+            const name = document.querySelector<HTMLElement>('.inline-photo-viewer .viewer-title span')?.textContent;
+            if (title < 0 && name && name !== before) title = performance.now() - pressed;
+            if (image?.alt !== before && image?.complete && image.naturalHeight > 0 && getComputedStyle(image).opacity !== '0') {
+              window.clearTimeout(deadline);
+              resolve({ saved, title, image: performance.now() - pressed });
+            } else requestAnimationFrame(check);
+          };
+          requestAnimationFrame(check);
+        });
+      }, { assetId: id!, change: update });
+      measurements.push(result);
+    }
+    console.log('Viewer metadata-save navigation:', measurements);
+    for (const result of measurements) {
+      expect(result.title).toBeLessThan(500);
+      expect(result.image).toBeLessThan(500);
+    }
+  } finally {
+    await app.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('viewer pages forward and backward through a bounded filmstrip window', async () => {
+  test.setTimeout(120_000);
+  const directory = await mkdtemp(path.join(tmpdir(), 'photo-viewer-window-'));
+  const userData = path.join(directory, 'user-data');
+  const photos = path.join(directory, 'photos');
+  await mkdir(path.join(userData, 'library'), { recursive: true });
+  await mkdir(photos);
+  const fixture = path.resolve('apps/desktop/src/renderer/public/demo/portrait.jpg');
+  for (let index = 0; index < 425; index += 1) {
+    await copyFile(fixture, path.join(photos, `P${String(index).padStart(4, '0')}.jpg`));
+  }
+  const catalog = new CatalogService(path.join(userData, 'library', 'catalog.sqlite'));
+  await catalog.importFolders([photos]);
+  catalog.close();
+  const app = await electron.launch({ args: [path.resolve('apps/desktop/out/main/index.js')], env: { ...process.env, PHOTOALLISAI_USER_DATA: userData } });
+  try {
+    const page = await app.firstWindow();
+    await expect(page.locator('.catalog-main')).toHaveAttribute('data-loaded-count', '200', { timeout: 60_000 });
+    await page.locator('.catalog-grid').evaluate((element) => { element.scrollTop = 0; });
+    await page.locator('.catalog-card').first().dblclick();
+    const viewer = page.getByRole('region', { name: '看图', exact: true });
+    await expect.poll(() => viewer.getAttribute('data-window-count').then(Number)).toBeLessThanOrEqual(200);
+    await expect.poll(() => viewer.getAttribute('data-window-count').then(Number)).toBeGreaterThan(0);
+    await viewer.locator('.canvas-wrap').focus();
+    await expect(viewer.locator('.thumb.is-selected')).toHaveCount(1);
+    const visited = await page.evaluate(async () => {
+      const selectedId = () => document.querySelector('.inline-photo-viewer .thumb.is-selected')?.getAttribute('data-asset-id');
+      const ids = [selectedId()!];
+      for (let step = 1; step <= 420; step += 1) {
+        const forward = step <= 210;
+        const key = forward ? 'ArrowRight' : 'ArrowLeft';
+        const previous = selectedId();
+        document.querySelector<HTMLElement>('.inline-photo-viewer .canvas-wrap')!
+          .dispatchEvent(new KeyboardEvent('keydown', { key, code: key, bubbles: true }));
+        await new Promise<void>((resolve, reject) => {
+          const deadline = window.setTimeout(() => reject(new Error(JSON.stringify({
+            step, previous, title: document.querySelector('.inline-photo-viewer .viewer-title')?.textContent,
+            selected: selectedId(),
+            loaded: document.querySelector('.catalog-main')?.getAttribute('data-loaded-count')
+          }))), 2_000);
+          const check = () => {
+            if (selectedId() && selectedId() !== previous) {
+              window.clearTimeout(deadline);
+              resolve();
+            } else requestAnimationFrame(check);
+          };
+          requestAnimationFrame(check);
+        });
+        if (Number(document.querySelector('.inline-photo-viewer')?.getAttribute('data-window-count')) > 200) throw new Error('Viewer window exceeded 200 photos');
+        if (forward) ids.push(selectedId()!);
+        else if (selectedId() !== ids[420 - step]) throw new Error(`Backward navigation skipped at step ${step}`);
+        await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+      }
+      return ids;
+    });
+    expect(new Set(visited).size).toBe(211);
+    await expect(viewer).toHaveAttribute('data-window-count', '200');
+  } finally {
+    await app.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});

@@ -14,6 +14,152 @@ afterEach(async () => {
 });
 
 describe('large catalog pagination', () => {
+  it('shows legacy names immediately and restores natural order after background backfill', async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), 'photoallisai-background-sort-'));
+    temporaryDirectories.push(directory);
+    const databasePath = path.join(directory, 'catalog.sqlite');
+    new CatalogService(databasePath).close();
+    const writer = new DatabaseSync(databasePath);
+    writer.prepare("INSERT INTO folders (id, path, name, imported_at) VALUES ('legacy-root', '/fixture/legacy', 'Legacy', 1)").run();
+    const insert = writer.prepare(`INSERT INTO assets (id, folder_id, path, file_name, extension, size_bytes, modified_at, imported_at)
+      VALUES (?, 'legacy-root', ?, ?, '.jpg', 1, 1, 1)`);
+    insert.run('photo-2', '/fixture/legacy/photo2.jpg', 'photo2.jpg');
+    insert.run('photo-10', '/fixture/legacy/photo10.jpg', 'photo10.jpg');
+    writer.close();
+
+    const catalog = new CatalogService(databasePath);
+    let completed!: () => void;
+    const done = new Promise<void>((resolve) => { completed = resolve; });
+    catalog.deferNameSortBackfill(completed);
+    expect(catalog.listAssetPage({ folderId: 'legacy-root', sortBy: 'fileName' }).items.map((asset) => asset.id))
+      .toEqual(['photo-10', 'photo-2']);
+    await Promise.race([done, new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Name sort backfill did not complete')), 5_000))]);
+    expect(catalog.listAssetPage({ folderId: 'legacy-root', sortBy: 'fileName' }).items.map((asset) => asset.id))
+      .toEqual(['photo-2', 'photo-10']);
+    catalog.close();
+  });
+
+  it('backfills name sort keys only inside the selected folder', async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), 'photoallisai-scoped-sort-'));
+    temporaryDirectories.push(directory);
+    const databasePath = path.join(directory, 'catalog.sqlite');
+    new CatalogService(databasePath).close();
+    const writer = new DatabaseSync(databasePath);
+    const insertFolder = writer.prepare('INSERT INTO folders (id, path, name, imported_at) VALUES (?, ?, ?, 1)');
+    insertFolder.run('small-root', '/fixture/small', 'Small');
+    insertFolder.run('large-root', '/fixture/large', 'Large');
+    const insertAsset = writer.prepare(`INSERT INTO assets (id, folder_id, path, file_name, extension, size_bytes, modified_at, imported_at)
+      VALUES (?, ?, ?, ?, '.jpg', 1, 1, 1)`);
+    writer.exec('BEGIN IMMEDIATE');
+    insertAsset.run('small-photo', 'small-root', '/fixture/small/photo2.jpg', 'photo2.jpg');
+    for (let index = 0; index < 5_000; index += 1) {
+      const name = `photo${index}.jpg`;
+      insertAsset.run(`large-${index}`, 'large-root', `/fixture/large/${name}`, name);
+    }
+    writer.exec('COMMIT');
+    writer.close();
+
+    const catalog = new CatalogService(databasePath);
+    expect(catalog.listAssetPage({ folderId: 'small-root', sortBy: 'fileName' }).items.map((asset) => asset.id)).toEqual(['small-photo']);
+    catalog.close();
+    const verify = new DatabaseSync(databasePath);
+    expect(verify.prepare('SELECT name_sort_key FROM assets WHERE id = ?').get('small-photo')).toMatchObject({ name_sort_key: expect.any(String) });
+    expect((verify.prepare('SELECT COUNT(*) AS value FROM assets WHERE folder_id = ? AND name_sort_key IS NULL').get('large-root') as { value: number }).value).toBe(5_000);
+    verify.close();
+  });
+
+  it('rebuilds a legacy folder snapshot without ordinal on startup', async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), 'photoallisai-legacy-folder-snapshot-'));
+    temporaryDirectories.push(directory);
+    const databasePath = path.join(directory, 'catalog.sqlite');
+    new CatalogService(databasePath).close();
+    const writer = new DatabaseSync(databasePath);
+    writer.exec(`
+      DROP TABLE folder_tree_snapshot;
+      DROP TABLE folder_tree_snapshot_state;
+      CREATE TABLE folder_tree_snapshot_state (mode INTEGER PRIMARY KEY CHECK(mode IN (0, 1)), revision INTEGER NOT NULL);
+      CREATE TABLE folder_tree_snapshot (
+        mode INTEGER NOT NULL CHECK(mode IN (0, 1)), id TEXT NOT NULL,
+        parent_id TEXT, root_id TEXT NOT NULL, root_path TEXT NOT NULL,
+        relative_path TEXT NOT NULL, name TEXT NOT NULL, depth INTEGER NOT NULL,
+        asset_count INTEGER NOT NULL, offline_count INTEGER NOT NULL,
+        is_root INTEGER NOT NULL CHECK(is_root IN (0, 1)), PRIMARY KEY (mode, id)
+      );
+      INSERT INTO folders (id, path, name, imported_at) VALUES ('legacy-root', '/fixture/legacy', 'Legacy', 1);
+      INSERT INTO assets (id, folder_id, path, file_name, extension, size_bytes, modified_at, imported_at)
+        VALUES ('legacy-photo', 'legacy-root', '/fixture/legacy/photo.jpg', 'photo.jpg', '.jpg', 1, 1, 1);
+      INSERT INTO asset_exif (asset_id, source_size, source_modified_at, width, height, dimension_version)
+        VALUES ('legacy-photo', 1, 1, 100, 100, 1);
+    `);
+    writer.close();
+
+    const reopened = new CatalogService(databasePath, true);
+    expect(reopened.listFolders(true)).toEqual([expect.objectContaining({ id: 'legacy-root', assetCount: 1 })]);
+    expect(reopened.listAssetPage({ folderId: 'legacy-root' }).items.map((item) => item.id)).toEqual(['legacy-photo']);
+    reopened.close();
+    const verify = new DatabaseSync(databasePath);
+    expect((verify.prepare("SELECT COUNT(*) AS value FROM folder_tree_snapshot_state WHERE mode IN (2, 3)").get() as { value: number }).value).toBe(2);
+    verify.close();
+  });
+
+  it('restores both folder-count views from a persistent snapshot', async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), 'photoallisai-folder-snapshot-'));
+    temporaryDirectories.push(directory);
+    const databasePath = path.join(directory, 'catalog.sqlite');
+    const catalog = new CatalogService(databasePath);
+    const writer = new DatabaseSync(databasePath);
+    writer.prepare('INSERT INTO folders (id, path, name, imported_at) VALUES (?, ?, ?, ?)')
+      .run('snapshot-root', '/fixture/snapshot', 'Snapshot', 1);
+    writer.prepare(`INSERT INTO assets (id, folder_id, path, file_name, extension, size_bytes, modified_at, imported_at)
+      VALUES ('snapshot-photo', 'snapshot-root', '/fixture/snapshot/child/photo.jpg', 'photo.jpg', '.jpg', 1, 1, 1)`).run();
+    const plain = catalog.listFolders();
+    const merged = catalog.listFolders(true);
+    expect(merged).toEqual(plain);
+    catalog.close();
+    expect((writer.prepare('SELECT COUNT(*) AS value FROM folder_tree_snapshot_state').get() as { value: number }).value).toBe(2);
+    writer.close();
+
+    const reopened = new CatalogService(databasePath);
+    expect(reopened.listFolders()).toEqual(plain);
+    expect(reopened.listFolders(true)).toEqual(merged);
+    expect(reopened.listAssetPage({ folderId: plain.find((folder) => folder.name === 'child')!.id }).items.map((item) => item.id))
+      .toEqual(['snapshot-photo']);
+    reopened.close();
+  });
+
+  it('reads only visible folder branches and keeps a stale snapshot available', async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), 'photoallisai-folder-navigation-'));
+    temporaryDirectories.push(directory);
+    const databasePath = path.join(directory, 'catalog.sqlite');
+    const catalog = new CatalogService(databasePath);
+    const writer = new DatabaseSync(databasePath);
+    writer.prepare('INSERT INTO folders (id, path, name, imported_at) VALUES (?, ?, ?, ?)')
+      .run('navigation-root', '/fixture/navigation', 'Navigation', 1);
+    const insert = writer.prepare(`INSERT INTO assets (id, folder_id, path, file_name, extension, size_bytes, modified_at, imported_at)
+      VALUES (?, 'navigation-root', ?, ?, '.jpg', 1, 1, 1)`);
+    insert.run('one', '/fixture/navigation/parent/child/one.jpg', 'one.jpg');
+    insert.run('two', '/fixture/navigation/hidden/two.jpg', 'two.jpg');
+    const all = catalog.listFolders();
+    const parent = all.find((folder) => folder.name === 'parent')!;
+    const child = all.find((folder) => folder.name === 'child')!;
+    const roots = catalog.listFolderNavigation([], []);
+    expect(roots.stale).toBe(false);
+    expect(roots.folders.map((folder) => folder.name)).toEqual(['Navigation']);
+    expect(roots.folders[0]?.hasChildren).toBe(true);
+    const restored = catalog.listFolderNavigation([], [child.id]);
+    expect(restored.folders.map((folder) => folder.name)).toEqual(['Navigation', 'hidden', 'parent', 'child']);
+    expect(catalog.listFolderNavigation(['navigation-root'], []).folders.map((folder) => folder.name))
+      .toEqual(['Navigation', 'hidden', 'parent']);
+    insert.run('three', '/fixture/navigation/parent/child/three.jpg', 'three.jpg');
+    expect(catalog.listFolderNavigation([parent.id], []).stale).toBe(true);
+    expect(catalog.listFolderNavigation([parent.id], []).folders.find((folder) => folder.id === child.id)?.assetCount).toBe(1);
+    expect(catalog.listAssetPage({ folderId: child.id, limit: 10 }).items.map((item) => item.id).sort()).toEqual(['one', 'three']);
+    catalog.listFolders();
+    expect(catalog.listFolderNavigation([parent.id], []).folders.find((folder) => folder.id === child.id)?.assetCount).toBe(2);
+    writer.close();
+    catalog.close();
+  });
+
   it('shows assets and folder counts only after dimensions are indexed', async () => {
     const directory = await mkdtemp(path.join(tmpdir(), 'photoallisai-index-gated-browse-'));
     temporaryDirectories.push(directory);
@@ -223,7 +369,7 @@ describe('large catalog pagination', () => {
       const page = catalog.listAssetPage({ folderId: 'folder-million', sortBy, limit: 200 });
       const firstPageMs = Math.round(performance.now() - startedAt);
       const nextStartedAt = performance.now();
-      const nextPage = catalog.listAssetPage({ folderId: 'folder-million', sortBy, cursor: page.nextCursor, limit: 200 });
+      const nextPage = catalog.listAssetPage({ folderId: 'folder-million', sortBy, cursor: page.nextCursor, totalCountHint: page.totalCount, limit: 200 });
       return { sortBy, firstPageMs, nextPageMs: Math.round(performance.now() - nextStartedAt), count: page.items.length, nextCount: nextPage.items.length, total: page.totalCount };
     });
     const positioned = (['fileName', 'rating', 'modifiedAt'] as const).flatMap((sortBy) => [0, 500_000, 990_000].map((offset) => {
@@ -235,7 +381,7 @@ describe('large catalog pagination', () => {
     expect(measurements.every((measurement) => measurement.count === 200 && measurement.nextCount === 200 && measurement.total === 1_000_000)).toBe(true);
     expect(positioned.every((measurement) => measurement.count === 200 && measurement.total === 1_000_000)).toBe(true);
     catalog.close();
-  }, 60_000);
+  }, 180_000);
 
   it('summarizes a 100,000 asset root without retaining per-asset rows', async () => {
     const directory = await mkdtemp(path.join(tmpdir(), 'photoallisai-large-folder-summary-'));

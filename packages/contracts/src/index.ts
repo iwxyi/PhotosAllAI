@@ -369,6 +369,7 @@ export const listCatalogAssetsInputSchema = z.object({
   query: z.string().max(500).default(''),
   workflow: z.boolean().default(true),
   cursor: catalogAssetCursorSchema.nullable().default(null),
+  cursorDirection: z.enum(['after', 'before']).default('after'),
   totalCountHint: z.number().int().nonnegative().max(10_000_000).optional(),
   offset: z.number().int().nonnegative().max(10_000_000).optional(),
   limit: z.number().int().min(1).max(500).default(200)
@@ -397,6 +398,8 @@ export const catalogFolderSchema = z.object({
 });
 
 export type CatalogFolder = z.infer<typeof catalogFolderSchema>;
+export type CatalogNavigationFolder = CatalogFolder & { hasChildren: boolean };
+export type CatalogFolderNavigation = { folders: CatalogNavigationFolder[]; stale: boolean };
 
 export const renameCatalogFolderInputSchema = z.object({
   folderId: z.string().regex(/^[a-f0-9]{32}$/u),
@@ -1332,7 +1335,8 @@ export interface DesktopApi {
   saveWorkspaceSession(session: WorkspaceSession): Promise<WorkspaceSession>;
   listCatalogAssets(): Promise<CatalogAsset[]>;
   listCatalogAssetPage(input: ListCatalogAssetsInput): Promise<CatalogAssetPage>;
-  listCatalogFolders(): Promise<CatalogFolder[]>;
+  listCatalogFolders(input?: { background?: boolean }): Promise<CatalogFolder[]>;
+  listCatalogFolderNavigation(input: { expandedIds: string[]; selectedFolderIds: string[] }): Promise<CatalogFolderNavigation>;
   listCatalogTags(): Promise<CatalogTag[]>;
   deleteCatalogTag(tagId: DeleteCatalogTagInput): Promise<void>;
   listCatalogAlbums(): Promise<CatalogAlbum[]>;

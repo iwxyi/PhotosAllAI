@@ -473,7 +473,7 @@ describe('catalog image discovery', () => {
     const root = await createTemporaryDirectory();
     const photosDirectory = path.join(root, 'photos');
     await mkdir(photosDirectory, { recursive: true });
-    for (const fileName of ['a.jpg', 'A.jpg', 'b.jpg', 'B.jpg', 'c.jpg', 'C.jpg']) {
+    for (const fileName of ['a1.jpg', 'a2.jpg', 'b1.jpg', 'b2.jpg', 'c1.jpg', 'c2.jpg']) {
       await writeFile(path.join(photosDirectory, fileName), fileName);
     }
     const catalog = new CatalogService(path.join(root, 'catalog.sqlite'));
@@ -492,9 +492,18 @@ describe('catalog image discovery', () => {
             cursor = page.nextCursor;
           } while (cursor);
           expect(actual).toEqual(expected);
+          const anchor = catalog.listAssetPage({ folderId, sortBy, sortDirection, offset: 4, limit: 1 }).items[0]!;
+          const before = catalog.listAssetPage({ folderId, sortBy, sortDirection, limit: 2,
+            cursorDirection: 'before', cursor: { id: anchor.id, modifiedAt: anchor.modifiedAt,
+              sortValue: sortBy === 'fileName' ? anchor.fileName : sortBy === 'rating' ? anchor.rating : anchor.modifiedAt } });
+          expect(before.items.map((asset) => asset.id)).toEqual(expected.slice(2, 4));
+          expect(before.nextCursor).not.toBeNull();
+          expect(catalog.listAssetPage({ folderId, sortBy, sortDirection, limit: 2,
+            cursorDirection: 'before', cursor: before.nextCursor }).items.map((asset) => asset.id)).toEqual(expected.slice(0, 2));
         }
       }
     }
+    expect(() => catalog.listAssetPage({ cursorDirection: 'before' })).toThrow('A cursor is required');
     catalog.close();
   });
 

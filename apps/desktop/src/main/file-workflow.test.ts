@@ -1,7 +1,7 @@
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_FILE_WORKFLOW, fileWorkflowConfigSchema, type FileWorkflowConfig } from '@photoallisai/contracts';
 import { CatalogService } from './catalog-service';
 import { FileWorkflowService, resolveFileWorkflow } from './file-workflow-service';
@@ -31,6 +31,14 @@ describe('folder workflow matching', () => {
     expect(conflict[0]).toMatchObject({ group: null, conflict: true });
     await expect(matchWorkflowFilesIsolated([{ ...file('a'.repeat(40) + '!'), preset: { ...DEFAULT_FILE_WORKFLOW, steps: [{ ...first, pattern: '^(?<key>a+)+$' }] } }], 100)).rejects.toThrow('超时');
     expect(fileWorkflowConfigSchema.safeParse({ presets: [{ ...DEFAULT_FILE_WORKFLOW, steps: [{ ...first, pattern: '(' }] }] }).success).toBe(false);
+  });
+
+  it('matches large scopes in bounded isolated batches', async () => {
+    const files = Array.from({ length: 4_050 }, (_, index) => file(`原图/${index}.jpg`));
+    const matches = await matchWorkflowFilesIsolated(files);
+    expect(matches).toHaveLength(files.length);
+    expect(matches[0]?.group).not.toBeNull();
+    expect(matches.at(-1)?.id).toBe(files.at(-1)?.id);
   });
 
   it('groups the complete scope before pagination and keeps full membership under filters', async () => {
@@ -73,6 +81,38 @@ describe('folder workflow matching', () => {
       const withAlbum = { ...local, albums: { [album.id]: { mode: 'preset' as const, presetId: DEFAULT_FILE_WORKFLOW.id } } };
       expect(resolveFileWorkflow(withAlbum, folders, child.id, album.id).preset?.id).toBe(DEFAULT_FILE_WORKFLOW.id);
       expect((await service.page({}, local)).totalCount).toBe(521);
+    } finally { catalog.close(); }
+  });
+
+  it('shares one expensive workflow projection between concurrent directional page requests', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'photo-workflow-concurrent-')); roots.push(root);
+    const source = path.join(root, 'photos');
+    await Promise.all(['原图', '调色'].map((directory) => mkdir(path.join(source, directory), { recursive: true })));
+    await Promise.all(Array.from({ length: 80 }, (_, index) => ['原图', '调色'].map((directory) => writeFile(path.join(source, directory, `${String(index).padStart(3, '0')}${directory === '调色' ? '-调色' : ''}.jpg`), 'fixture'))).flat());
+    const catalog = new CatalogService(path.join(root, 'catalog.sqlite'));
+    try {
+      await catalog.importFolders([source]);
+      const service = new FileWorkflowService(path.join(root, 'config.json'), catalog);
+      await service.save(config());
+      const anchor = catalog.listAssetPage({ sortBy: 'fileName', offset: 70, limit: 1 }).items[0]!;
+      const listPage = vi.spyOn(catalog, 'listAssetPage');
+      const cursor = { id: anchor.id, modifiedAt: anchor.modifiedAt, sortValue: anchor.fileName };
+      const [before, after] = await Promise.all([
+        service.page({ sortBy: 'fileName', limit: 20, cursor, cursorDirection: 'before' }),
+        service.page({ sortBy: 'fileName', limit: 20, cursor, cursorDirection: 'after' })
+      ]);
+      expect(before.items).toHaveLength(20);
+      expect(after.items).toHaveLength(20);
+      expect(before.totalCount).toBe(80);
+      expect(after.totalCount).toBe(80);
+      // One projection reads the two 160-asset passes in bounded DB pages.
+      expect(listPage).toHaveBeenCalledTimes(2);
+      const additional = await service.page({ sortBy: 'fileName', limit: 20, cursor: after.nextCursor });
+      expect(additional.items).toHaveLength(20);
+      expect(listPage).toHaveBeenCalledTimes(2);
+      catalog.updateMetadata({ assetIds: [after.items[0]!.id], rating: 5 });
+      await service.page({ sortBy: 'fileName', limit: 20 });
+      expect(listPage).toHaveBeenCalledTimes(4);
     } finally { catalog.close(); }
   });
 

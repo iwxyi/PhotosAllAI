@@ -77,6 +77,11 @@ async function showView(mode: '列表视图' | '网格视图' | '瀑布流视图
   await button.click();
 }
 
+async function selectManyPhotos() {
+  await page.getByRole('tree', { name: '关联文件夹' }).getByRole('treeitem', { name: /Many Photos/ }).click();
+  await expect(page.locator('.catalog-toolbar-count')).toContainText('1200 张');
+}
+
 test('preloads subsequent catalog pages without scrolling', async () => {
   await expect.poll(() => page.locator('.catalog-grid, .catalog-list-view').first().getAttribute('data-loaded-count')).toBe('1200');
 });
@@ -165,12 +170,14 @@ test('keeps grouped list headings and rows windowed across months', async () => 
 });
 
 test('keeps a high-cardinality daily grouping windowed', async () => {
+  await selectManyPhotos();
   await showView('列表视图');
   await page.getByRole('button', { name: '配置图库工具栏', exact: true }).click();
   await page.getByRole('checkbox', { name: '分组:日期', exact: true }).check();
   await page.keyboard.press('Escape');
   await page.getByRole('button', { name: '按日期分组', exact: true }).click();
   const list = page.locator('.catalog-list-view');
+  await expect(page.locator('.catalog-main')).toHaveAttribute('data-loaded-count', '1200');
   for (const fraction of [0, 0.1, 0.3, 0.5, 0.7, 0.9, 1]) {
     await list.evaluate((element, position) => { element.scrollTop = element.scrollHeight * position; }, fraction);
     await expect.poll(() => list.locator('.catalog-group-heading').count()).toBeGreaterThan(0);
@@ -182,6 +189,7 @@ test('keeps a high-cardinality daily grouping windowed', async () => {
 });
 
 test('keeps grouped grid cards and headings windowed during large jumps', async () => {
+  await selectManyPhotos();
   await showView('网格视图');
   const grid = page.getByRole('listbox', { name: '图库照片' });
   for (let pageIndex = 0; pageIndex < 12; pageIndex += 1) {
@@ -194,6 +202,7 @@ test('keeps grouped grid cards and headings windowed during large jumps', async 
   await page.keyboard.press('Escape');
   await page.getByRole('button', { name: '按日期分组', exact: true }).click();
   await expect(grid).toHaveClass(/is-windowed/);
+  await expect(page.locator('.catalog-main')).toHaveAttribute('data-loaded-count', '1200');
   const scrollHeight = await grid.evaluate((element) => element.scrollHeight);
   for (const fraction of [0, 0.15, 0.4, 0.7, 1]) {
     await grid.evaluate((element, position) => { element.scrollTop = element.scrollHeight * position; }, fraction);
@@ -224,6 +233,7 @@ test('keeps grouped grid cards and headings windowed during large jumps', async 
 });
 
 test('keeps daily grouped masonry cards and headings windowed', async () => {
+  await selectManyPhotos();
   await showView('瀑布流视图');
   const grid = page.getByRole('listbox', { name: '图库照片' });
   for (let pageIndex = 0; pageIndex < 12; pageIndex += 1) {
@@ -236,6 +246,7 @@ test('keeps daily grouped masonry cards and headings windowed', async () => {
   await page.keyboard.press('Escape');
   await page.getByRole('button', { name: '按日期分组', exact: true }).click();
   await expect(grid).toHaveClass(/is-windowed/);
+  await expect(page.locator('.catalog-main')).toHaveAttribute('data-loaded-count', '1200');
   const height = await grid.evaluate((element) => element.scrollHeight);
   for (const fraction of [0, 0.2, 0.5, 0.8, 1]) {
     await grid.evaluate((element, position) => { element.scrollTop = element.scrollHeight * position; }, fraction);
@@ -272,6 +283,7 @@ test('keeps daily grouped masonry cards and headings windowed', async () => {
 });
 
 test('keeps a bounded grid DOM while scrolling a loaded catalog', async () => {
+  await selectManyPhotos();
   await showView('网格视图');
   const grid = page.getByRole('listbox', { name: '图库照片' });
   await expect(grid).toBeVisible();

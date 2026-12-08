@@ -25,7 +25,7 @@ export function matchWorkflowFiles(files: WorkflowMatchFile[]): WorkflowMatch[] 
   });
 }
 
-export async function matchWorkflowFilesIsolated(files: WorkflowMatchFile[], timeoutMs = 2000): Promise<WorkflowMatch[]> {
+async function matchWorkflowBatchIsolated(files: WorkflowMatchFile[], timeoutMs: number): Promise<WorkflowMatch[]> {
   if (files.length === 0) return [];
   const worker = new Worker(`const { parentPort, workerData } = require('node:worker_threads');
     parentPort.postMessage((${matchWorkflowFiles.toString()})(workerData));`, { eval: true, workerData: files });
@@ -43,4 +43,12 @@ export async function matchWorkflowFilesIsolated(files: WorkflowMatchFile[], tim
     worker.once('error', () => finish(new Error('流程规则执行失败，请检查正则表达式。')));
     worker.once('exit', (code) => { if (!finished) finish(new Error(`流程匹配意外退出（${code}）。`)); });
   });
+}
+
+export async function matchWorkflowFilesIsolated(files: WorkflowMatchFile[], timeoutMs = 2000): Promise<WorkflowMatch[]> {
+  const results: WorkflowMatch[] = [];
+  for (let offset = 0; offset < files.length; offset += 2_000) {
+    results.push(...await matchWorkflowBatchIsolated(files.slice(offset, offset + 2_000), timeoutMs));
+  }
+  return results;
 }

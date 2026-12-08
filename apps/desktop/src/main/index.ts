@@ -143,6 +143,10 @@ import { classifyAutomaticBackupFailure, classifyAutomaticBackupResult, type Aut
 import { settleBeforeShutdown } from './shutdown-coordinator';
 import { createStartupFailureDialog, writeStartupFailureLog } from './startup-failure';
 import { getWindowChromeOptions } from './window-chrome';
+import { ignoreClosedStdioPipe } from './stdio-pipe';
+
+ignoreClosedStdioPipe(process.stdout);
+ignoreClosedStdioPipe(process.stderr);
 
 const APP_ORIGIN = 'app://photoallisai';
 const APPLICATION_SCHEMA_VERSION = 4;
@@ -403,6 +407,14 @@ let dimensionIndexResumeWaiter: (() => void) | null = null;
 let dimensionIndexForegroundRemaining = 0;
 let lastDimensionIndexStartAt = 0;
 let lastDimensionIndexForegroundAt = 0;
+let dimensionIndexScheduleTimer: ReturnType<typeof setTimeout> | null = null;
+function queueCatalogDimensionIndex(priorityFolderId?: string | null, foreground = false): void {
+  if (dimensionIndexScheduleTimer) clearTimeout(dimensionIndexScheduleTimer);
+  dimensionIndexScheduleTimer = setTimeout(() => {
+    dimensionIndexScheduleTimer = null;
+    if (!shuttingDown) scheduleCatalogDimensionIndex(priorityFolderId, foreground);
+  }, 500);
+}
 function scheduleCatalogDimensionIndex(priorityFolderId?: string | null, foreground = false, refreshPriority = false): void {
   if (priorityFolderId) {
     if (dimensionIndexSelectedFolderId !== priorityFolderId || !dimensionIndexHasFolderSelection || refreshPriority) dimensionIndexSelectionRevision += 1;
@@ -622,10 +634,13 @@ function registerIpc(): void {
   });
   ipcMain.handle('image.details.page.v1', async (_event, rawIds: unknown) => {
     const ids = fileDetailsPageInputSchema.parse(rawIds);
+    const cached = catalog.getCachedFileDetails(ids);
     const details: Record<string, Awaited<ReturnType<typeof imageFiles.details>> | null> = {};
-    for (let offset = 0; offset < ids.length; offset += 6) {
-      const entries = await Promise.all(ids.slice(offset, offset + 6).map(async (id) =>
-        [id, await imageFiles.details(id).then((item) => { catalog.saveExifDetails(id, item); return item; }).catch(() => null)] as const));
+    for (let offset = 0; offset < ids.length; offset += 24) {
+      const entries = await Promise.all(ids.slice(offset, offset + 24).map(async (id) => {
+        if (cached[id]) return [id, cached[id]] as const;
+        return [id, await imageFiles.details(id).then((item) => { catalog.saveExifDetails(id, item); return item; }).catch(() => null)] as const;
+      }));
       Object.assign(details, Object.fromEntries(entries));
     }
     return fileDetailsPageSchema.parse(details);
@@ -838,17 +853,34 @@ function registerIpc(): void {
   ipcMain.handle('catalog.assets.page.v1', async (_event, input: unknown) => {
     const settings = await appSettings.get();
     const parsed = listCatalogAssetsInputSchema.parse(input);
-    if (parsed.folderId && dimensionIndexHasFolderSelection && parsed.folderId === dimensionIndexSelectedFolderId) {
-      scheduleCatalogDimensionIndex(parsed.folderId);
-    } else if (!parsed.folderId && !dimensionIndexHasFolderSelection) {
-      scheduleCatalogDimensionIndex(null, !parsed.cursor);
-    }
     const page = await fileWorkflows.page({ ...parsed, mergeRawPairs: settings.mergeRawPairs && !parsed.assetIds });
+    if (parsed.folderId && dimensionIndexHasFolderSelection && parsed.folderId === dimensionIndexSelectedFolderId) {
+      queueCatalogDimensionIndex(parsed.folderId);
+    } else if (!parsed.folderId && !dimensionIndexHasFolderSelection && !parsed.cursor) {
+      queueCatalogDimensionIndex(null, true);
+    }
     return page;
   });
-  ipcMain.handle('catalog.folders.list.v1', async () => {
+  let backgroundFolderList: Promise<ReturnType<CatalogService['listFolders']>> | null = null;
+  ipcMain.handle('catalog.folders.list.v1', async (_event, input: unknown) => {
     scheduleCatalogDimensionIndex();
+    if (input && typeof input === 'object' && (input as { background?: unknown }).background === true) {
+      if (!backgroundFolderList) backgroundFolderList = (async () => {
+        while (!shuttingDown && (Date.now() - lastUserActivityAt < 3_000 || tasks.hasActiveTasks() || catalogWatcher.getStats().reconciling)) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 1_000));
+        }
+        if (shuttingDown) return [];
+        return catalog.listFolders((await appSettings.get()).mergeRawPairs);
+      })().finally(() => { backgroundFolderList = null; });
+      return backgroundFolderList;
+    }
     return catalog.listFolders((await appSettings.get()).mergeRawPairs);
+  });
+  ipcMain.handle('catalog.folders.navigation.v1', async (_event, input: unknown) => {
+    const request = input && typeof input === 'object' ? input as { expandedIds?: unknown; selectedFolderIds?: unknown } : {};
+    const ids = (values: unknown) => Array.isArray(values) ? values.filter((id): id is string => typeof id === 'string' && id.length > 0 && id.length <= 128 && !id.includes('\0')).slice(0, 256) : [];
+    const settings = await appSettings.get();
+    return catalog.listFolderNavigation(ids(request.expandedIds), ids(request.selectedFolderIds), settings.mergeRawPairs);
   });
   ipcMain.handle('catalog.tags.list.v1', () => catalog.listTags());
   ipcMain.handle('catalog.tags.delete.v1', (_event, input: unknown) => {
@@ -1125,8 +1157,9 @@ function registerIpc(): void {
       return rootPath ? [{ id, path: folderPath, rootPath }] : [];
     });
     catalogWatcher.setActiveFolders(scopes);
-    if (selected[0]) scheduleCatalogDimensionIndex(selected[0]);
-    else scheduleCatalogDimensionIndex(null, true);
+    if (scopes.length) catalogWatcher.verifyActiveFolders();
+    if (selected[0]) queueCatalogDimensionIndex(selected[0]);
+    else queueCatalogDimensionIndex(null, true);
   });
   ipcMain.handle('catalog.folder.reveal.v1', (_event, input: unknown) => {
     const folderId = String(input);
@@ -1657,12 +1690,16 @@ app.whenReady().then(async () => {
   databaseBackup = new DatabaseBackupService(databasePath);
   enterStartupStage('初始化图库');
   catalog = new CatalogService(databasePath, true);
+  catalog.deferNameSortBackfill(() => {
+    if (!shuttingDown) for (const window of BrowserWindow.getAllWindows()) window.webContents.send('catalog.changed.v1');
+  });
   xmpMetadata = new XmpMetadataService(catalog);
   temporaryMediaIndex = new TemporaryMediaIndex();
   imageFiles = new ImageFileService(catalog, temporaryMediaIndex);
   fileWorkflows = new FileWorkflowService(join(app.getPath('userData'), 'settings', 'file-workflows.json'), catalog);
   enterStartupStage('准备关联文件夹监听');
   catalogWatcher = new CatalogWatcher(catalog, {
+    canRunBackgroundScan: () => !shuttingDown && Date.now() - lastUserActivityAt >= 3_000 && !tasks?.hasActiveTasks(),
     onXmpChanged: async (filePath) => (await xmpMetadata.importChangedFile(filePath)) > 0,
     onFullScanStart: (folder) => { watcherTaskIds.set(folder, backgroundFileTasks.start(`复查文件夹：${basename(folder)}`)); },
     onFullScanEnd: (folder, error) => {

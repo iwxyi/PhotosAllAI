@@ -33,6 +33,9 @@ test.beforeAll(async () => {
   }
   database.exec('COMMIT');
   database.close();
+  const indexed = new CatalogService(databasePath);
+  for (let index = 0; index < 205; index += 1) indexed.saveDimensions(`asset-page-${String(index).padStart(3, '0')}`, 1200, 800);
+  indexed.close();
 
   electronApp = await electron.launch({
     args: [path.resolve('apps/desktop/out/main/index.js')],
@@ -47,7 +50,7 @@ test.afterAll(async () => {
   await rm(testRoot, { recursive: true, force: true });
 });
 
-test('loads cursor pages automatically near the gallery end', async () => {
+test('keeps catalog actions working after later pages load', async () => {
   await page.locator('.catalog-card').first().dblclick();
   await page.keyboard.press('Escape');
   await expect(page.locator('[data-catalog-tool="count"]')).toContainText('205 张');
@@ -69,35 +72,35 @@ test('loads cursor pages automatically near the gallery end', async () => {
   await expect(page.getByRole('button', { name: /收藏 2/ })).toBeVisible();
   await page.screenshot({ path: 'test-results/catalog-batch-favorite.png', animations: 'disabled' });
   const gallery = page.locator('.catalog-grid');
-  await expect(options).toHaveCount(200);
+  await expect(gallery).toHaveAttribute('data-loaded-count', '205');
   await gallery.evaluate((element) => { element.scrollTop = element.scrollHeight; });
-  await expect(options).toHaveCount(205);
   await expect(options.filter({ hasText: 'PAGE_204.jpg' })).toHaveCount(1);
 });
 
-test('grouping keeps later pages deferred until the gallery is scrolled', async () => {
+test('grouping includes photos from later pages', async () => {
   await page.reload();
-  await expect(page.locator('.catalog-card')).toHaveCount(200);
+  const gallery = page.locator('.catalog-grid');
+  await expect(gallery.locator('.catalog-card').first()).toBeVisible();
   await page.getByRole('button', { name: '配置图库工具栏', exact: true }).click();
   await page.getByRole('checkbox', { name: '分组:月份', exact: true }).click();
   await page.keyboard.press('Escape');
   await page.getByRole('button', { name: '按月份分组', exact: true }).click();
-  await expect(page.locator('.catalog-card')).toHaveCount(200);
+  await expect(gallery).toHaveAttribute('data-loaded-count', '205');
   await expect(page.locator('.catalog-photo-group')).toHaveCount(1);
   await expect(page.locator('.catalog-group-heading')).toContainText('1970-01');
-  await page.locator('.catalog-grid').evaluate((element) => { element.scrollTop = element.scrollHeight; });
-  await expect(page.locator('.catalog-card')).toHaveCount(205);
+  await gallery.evaluate((element) => { element.scrollTop = element.scrollHeight; });
+  await expect(page.locator('.catalog-card').filter({ hasText: 'PAGE_204.jpg' })).toHaveCount(1);
   await page.getByRole('button', { name: '按月份分组', exact: true }).click();
 });
 
 test('loads the next page in list view without a manual button click', async () => {
   await page.reload();
-  await expect(page.locator('.catalog-card')).toHaveCount(200);
+  await expect(page.locator('.catalog-card').first()).toBeVisible();
   await page.getByRole('button', { name: '配置图库工具栏', exact: true }).click();
   await page.getByRole('checkbox', { name: '视图', exact: true }).check();
   await page.keyboard.press('Escape');
   await page.getByRole('button', { name: '列表视图', exact: true }).click();
-  await expect(page.locator('.catalog-list-row')).toHaveCount(200);
+  await expect(page.locator('.catalog-list-row').first()).toBeVisible();
   await page.locator('.catalog-list-view').evaluate((element) => { element.scrollTop = element.scrollHeight; });
-  await expect(page.locator('.catalog-list-row')).toHaveCount(205);
+  await expect(page.locator('.catalog-list-row').filter({ hasText: 'PAGE_204.jpg' })).toHaveCount(1);
 });

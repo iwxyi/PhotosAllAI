@@ -82,6 +82,7 @@ test('gallery dimensions group the complete folder with independent masonry sect
       return trace.states;
     });
     expect(titleTrace.flatMap((state) => state.titles)).not.toContain('A');
+    expect(titleTrace.flatMap((state) => state.titles).every((title) => !title.includes('未知'))).toBe(true);
     expect(titleTrace.every((state) => state.cards > 0)).toBe(true);
     await page.getByRole('button', { name: /所有照片 6/ }).click();
     await page.getByRole('button', { name: '按文件夹分组', exact: true }).click();

@@ -1,7 +1,6 @@
 import { Worker } from 'node:worker_threads';
 
-function countInWorker(databasePath: string, assetIds: string[]): Record<string, number> {
-  const { DatabaseSync } = require('node:sqlite') as typeof import('node:sqlite');
+function countInWorker(databasePath: string, assetIds: string[], DatabaseSync: typeof import('node:sqlite').DatabaseSync): Record<string, number> {
   const database = new DatabaseSync(databasePath);
   try {
     database.exec(`
@@ -82,7 +81,8 @@ export function countGenerationFamilies(databasePath: string, assetIds: string[]
   if (!ids.length) return Promise.resolve({});
   const worker = new Worker(`
     const { parentPort, workerData } = require('node:worker_threads');
-    try { parentPort.postMessage({ counts: (${countInWorker.toString()})(workerData.path, workerData.ids) }); }
+    const { DatabaseSync } = require('node:sqlite');
+    try { parentPort.postMessage({ counts: (${countInWorker.toString()})(workerData.path, workerData.ids, DatabaseSync) }); }
     catch (error) { parentPort.postMessage({ error: String(error) }); }
   `, { eval: true, workerData: { path: databasePath, ids } });
   return new Promise((resolve, reject) => {

@@ -24,6 +24,7 @@ export class CatalogWatcher {
   readonly #enabled: boolean;
   readonly #onFullScanStart: ((folder: string) => void) | undefined;
   readonly #onFullScanEnd: ((folder: string, error?: unknown) => void) | undefined;
+  readonly #canRunBackgroundScan: () => boolean;
   readonly #watchers = new Map<string, WatchHandle>();
   readonly #folders = new Set<string>();
   #debounceTimer: NodeJS.Timeout | null = null;
@@ -44,7 +45,7 @@ export class CatalogWatcher {
 
   constructor(
     catalog: CatalogReconciler,
-    options: { enabled?: boolean; watchFactory?: WatchFactory; debounceMs?: number; retryMs?: number; onChanged?: () => void | Promise<void>; onXmpChanged?: (filePath: string) => boolean | void | Promise<boolean | void>; onFullScanStart?: (folder: string) => void; onFullScanEnd?: (folder: string, error?: unknown) => void } = {}
+    options: { enabled?: boolean; watchFactory?: WatchFactory; debounceMs?: number; retryMs?: number; canRunBackgroundScan?: () => boolean; onChanged?: () => void | Promise<void>; onXmpChanged?: (filePath: string) => boolean | void | Promise<boolean | void>; onFullScanStart?: (folder: string) => void; onFullScanEnd?: (folder: string, error?: unknown) => void } = {}
   ) {
     this.#catalog = catalog;
     this.#enabled = options.enabled ?? true;
@@ -55,6 +56,7 @@ export class CatalogWatcher {
     this.#onXmpChanged = options.onXmpChanged;
     this.#onFullScanStart = options.onFullScanStart;
     this.#onFullScanEnd = options.onFullScanEnd;
+    this.#canRunBackgroundScan = options.canRunBackgroundScan ?? (() => true);
   }
 
   watchFolders(folders: readonly string[]): void {
@@ -87,6 +89,14 @@ export class CatalogWatcher {
       if (!next.get(pending.root)?.some((scope) => scope.id === id)) this.#pendingScopes.delete(id);
     }
     if (this.#dirtyFolders.size || this.#dirtyFiles.size || this.#dirtyRenames.size || this.#pendingScopes.size) this.#scheduleReconciliation();
+  }
+
+  verifyActiveFolders(delayMs = 1_500): void {
+    if (!this.#active || !this.#activeScopes) return;
+    for (const [root, scopes] of this.#activeScopes) {
+      for (const scope of scopes) this.#queueScope(root, scope.id, false, delayMs);
+    }
+    this.#scheduleReconciliation();
   }
 
   stop(): void {
@@ -179,10 +189,10 @@ export class CatalogWatcher {
     }, delay);
   }
 
-  #queueScope(root: string, id: string, changed: boolean): void {
+  #queueScope(root: string, id: string, changed: boolean, delayMs = 0): void {
     const last = this.#lastScopeScans.get(id);
     if (!changed && last !== undefined && Date.now() - last < SCAN_COOLDOWN_MS) return;
-    const dueAt = Math.max(Date.now(), (last ?? -Infinity) + SCAN_COOLDOWN_MS);
+    const dueAt = Math.max(Date.now() + delayMs, (last ?? -Infinity) + SCAN_COOLDOWN_MS);
     const pending = this.#pendingScopes.get(id);
     if (!pending || dueAt < pending.dueAt) this.#pendingScopes.set(id, { root, dueAt });
   }
@@ -234,6 +244,10 @@ export class CatalogWatcher {
           const ready = [...this.#pendingScopes].find(([, pending]) => pending.dueAt <= Date.now());
           if (!ready) break;
           const [id, pending] = ready;
+          if (!this.#canRunBackgroundScan()) {
+            this.#pendingScopes.set(id, { ...pending, dueAt: Date.now() + 5_000 });
+            break;
+          }
           this.#pendingScopes.delete(id);
           if (!this.#folders.has(pending.root) || !this.#activeScopes.get(pending.root)?.some((scope) => scope.id === id)) continue;
           const startedAt = performance.now();
