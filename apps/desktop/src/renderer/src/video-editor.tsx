@@ -389,7 +389,7 @@ export function VideoEditor({ initialAsset, onClose }: { initialAsset: VideoAsse
       left += width + clipGap;
       elapsed += duration;
     }
-  }, [pixelsPerSecond]);
+  }, [pixelsPerSecond, clips]);
 
   useLayoutEffect(() => {
     const anchor = previewZoomAnchor.current;

@@ -4931,11 +4931,11 @@ function PopulatedLibraryWorkspace(props: PopulatedLibraryWorkspaceProps): React
     setOperationNotice(`已将 ${targetIds.length} 张照片加入分析队列。`);
   }, [selected.id, selection.selectedIds, setOperationNotice, visionProfiles]);
 
-  const rateSelection = async (rating: number) => {
+  const rateSelection = useCallback(async (rating: number) => {
     if (isDemo) return;
     const assetIds = selection.selectedIds.size > 0 ? [...selection.selectedIds] : [selected.id];
     await window.desktopApi.updateCatalogMetadata({ assetIds, rating });
-  };
+  }, [isDemo, selection.selectedIds, selected.id]);
 
   const setLabelColor = async (labelColor: Photo['labelColor']) => {
     if (isDemo) return;
@@ -4943,12 +4943,12 @@ function PopulatedLibraryWorkspace(props: PopulatedLibraryWorkspaceProps): React
     await window.desktopApi.updateCatalogMetadata({ assetIds, labelColor });
   };
 
-  const favoriteSelection = async (favorite: boolean) => {
+  const favoriteSelection = useCallback(async (favorite: boolean) => {
     if (isDemo) return;
     const assetIds = selection.selectedIds.size > 0 ? [...selection.selectedIds] : [selected.id];
     await window.desktopApi.updateCatalogMetadata({ assetIds, favorite });
     setOperationNotice(favorite ? `已收藏 ${assetIds.length} 张照片。` : `已取消收藏 ${assetIds.length} 张照片。`);
-  };
+  }, [isDemo, selection.selectedIds, selected.id, setOperationNotice]);
 
   const generateSelection = useCallback(async ({
     providerProfileId,
