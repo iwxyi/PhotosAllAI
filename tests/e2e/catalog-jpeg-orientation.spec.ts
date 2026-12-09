@@ -1,3 +1,4 @@
+import type Sharp from '../../apps/desktop/node_modules/sharp';
 import path from 'node:path';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -8,7 +9,7 @@ import { CatalogService } from '../../apps/desktop/src/main/catalog-service';
 import { ImageFileService } from '../../apps/desktop/src/main/image-file-service';
 import { galleryInspectionScript } from '../../apps/desktop/src/main/gallery-inspection';
 
-const sharp = createRequire(path.resolve('apps/desktop/package.json'))('sharp') as typeof import('../../apps/desktop/node_modules/sharp');
+const sharp = createRequire(path.resolve('apps/desktop/package.json'))('sharp') as typeof Sharp;
 
 test('legacy sideways JPEG dimensions are repaired before a portrait enters the waterfall', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'photo-jpeg-orientation-'));

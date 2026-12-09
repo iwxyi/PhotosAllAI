@@ -1,6 +1,7 @@
+import type { DatabaseSync as SQLiteDatabaseSync } from 'node:sqlite';
 import { Worker } from 'node:worker_threads';
 
-function countInWorker(databasePath: string, assetIds: string[], DatabaseSync: typeof import('node:sqlite').DatabaseSync): Record<string, number> {
+function countInWorker(databasePath: string, assetIds: string[], DatabaseSync: typeof SQLiteDatabaseSync): Record<string, number> {
   const database = new DatabaseSync(databasePath);
   try {
     database.exec(`

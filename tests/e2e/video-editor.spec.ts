@@ -1,3 +1,4 @@
+import type Sharp from '../../apps/desktop/node_modules/sharp';
 import { mkdtemp, mkdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { createRequire } from 'node:module';
@@ -12,7 +13,7 @@ test('opens the video editor from the viewer and lays out appended clips on the 
   await mkdir(path.join(userData, 'library'), { recursive: true });
   await mkdir(media);
   const ffmpeg = (createRequire(path.resolve('apps/desktop/package.json'))('@ffmpeg-installer/ffmpeg') as { path: string }).path;
-  const sharp = createRequire(path.resolve('apps/desktop/package.json'))('sharp') as typeof import('../../apps/desktop/node_modules/sharp');
+  const sharp = createRequire(path.resolve('apps/desktop/package.json'))('sharp') as typeof Sharp;
   const { execFile } = await import('node:child_process');
   const { promisify } = await import('node:util');
   const run = promisify(execFile);

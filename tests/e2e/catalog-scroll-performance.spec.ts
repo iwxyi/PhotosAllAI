@@ -1,3 +1,5 @@
+import type { monitorEventLoopDelay } from 'node:perf_hooks';
+import type { Session, Profiler } from 'node:inspector';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { randomUUID } from 'node:crypto';
@@ -210,13 +212,13 @@ suite('real photo gallery scrolling', () => {
         const cpu = await session.send('Profiler.stop');
         await session.detach();
         const mainLoopDelay = await app.evaluate(() => {
-          const histogram = (globalThis as typeof globalThis & { scrollDelay: ReturnType<typeof import('node:perf_hooks').monitorEventLoopDelay> }).scrollDelay;
+          const histogram = (globalThis as typeof globalThis & { scrollDelay: ReturnType<typeof monitorEventLoopDelay> }).scrollDelay;
           histogram.disable();
           return { maxMs: histogram.max / 1_000_000, meanMs: histogram.mean / 1_000_000 };
         });
         const mainTop = await app.evaluate(async () => {
-          const session = (globalThis as typeof globalThis & { mainProfile: import('node:inspector').Session }).mainProfile;
-          const profile = await new Promise<import('node:inspector').Profiler.Profile>((resolve, reject) => {
+          const session = (globalThis as typeof globalThis & { mainProfile: Session }).mainProfile;
+          const profile = await new Promise<Profiler.Profile>((resolve, reject) => {
             session.post('Profiler.stop', (error, result) => error ? reject(error) : resolve(result.profile));
           });
           session.disconnect();
@@ -274,7 +276,7 @@ suite('real photo gallery scrolling', () => {
           await page.waitForTimeout(500);
           const cpu = await session.send('Profiler.stop');
           const mainLoopDelay = await app.evaluate(() => {
-            const histogram = (globalThis as typeof globalThis & { scrollDelay: ReturnType<typeof import('node:perf_hooks').monitorEventLoopDelay> }).scrollDelay;
+            const histogram = (globalThis as typeof globalThis & { scrollDelay: ReturnType<typeof monitorEventLoopDelay> }).scrollDelay;
             histogram.disable();
             return { maxMs: histogram.max / 1_000_000, meanMs: histogram.mean / 1_000_000 };
           });

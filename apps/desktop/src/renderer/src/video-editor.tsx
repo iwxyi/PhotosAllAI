@@ -60,12 +60,6 @@ function readDraft(id: string): { clips: Clip[]; ratio: string } | null {
   } catch { return null; }
 }
 
-function cropToAspect(info: MediaInfo, desiredAspect: number): CropArea {
-  const sourceAspect = info.width / info.height;
-  const width = Math.min(1, desiredAspect / sourceAspect);
-  const height = Math.min(1, sourceAspect / desiredAspect);
-  return { x: (1 - width) / 2, y: (1 - height) / 2, width, height };
-}
 
 function timelineClipWidth(clip: Clip, pixelsPerSecond: number): number {
   return Math.max(28, (clip.end - clip.start) * pixelsPerSecond);
@@ -187,7 +181,7 @@ export function VideoEditor({ initialAsset, onClose }: { initialAsset: VideoAsse
 
   useEffect(() => {
     try { localStorage.setItem(timelineZoomKey, String(pixelsPerSecond)); } catch { /* Keep the current editor state. */ }
-  }, [pixelsPerSecond]);
+  }, [pixelsPerSecond, clips]);
 
   useEffect(() => {
     try { localStorage.setItem(timelineHeightKey, String(timelineHeight)); } catch { /* Keep the current editor state. */ }
@@ -395,7 +389,7 @@ export function VideoEditor({ initialAsset, onClose }: { initialAsset: VideoAsse
       left += width + clipGap;
       elapsed += duration;
     }
-  }, [pixelsPerSecond]);
+  }, [pixelsPerSecond, clips]);
 
   useLayoutEffect(() => {
     const anchor = previewZoomAnchor.current;
@@ -859,6 +853,7 @@ export function VideoEditor({ initialAsset, onClose }: { initialAsset: VideoAsse
   const finishClipReorder = (event: React.PointerEvent<HTMLDivElement>) => {
     if (reorderPointer.current?.pointerId === event.pointerId) reorderPointer.current = null;
   };
+  const clipOrderKey = clips.map((clip) => clip.key).join('|');
   useLayoutEffect(() => {
     const nextRects = new Map<string, DOMRect>();
     for (const [key, element] of clipElements.current) {
@@ -875,7 +870,7 @@ export function VideoEditor({ initialAsset, onClose }: { initialAsset: VideoAsse
       nextRects.set(key, next);
     }
     previousClipRects.current = nextRects;
-  }, [clips.map((clip) => clip.key).join('|')]);
+  }, [clipOrderKey]);
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.repeat || event.target instanceof Element && event.target.closest('input, textarea, select, [contenteditable="true"], [role="menu"], [role="dialog"]')) return;
@@ -1083,7 +1078,6 @@ export function VideoEditor({ initialAsset, onClose }: { initialAsset: VideoAsse
         {clips.map((clip) => {
           const clipDuration = Math.max(.05, clip.end - clip.start);
           const asset = assets.find((item) => item.id === clip.assetId);
-          const signature = `${clip.assetId}:${clip.start}:${clip.end}:${asset?.modifiedAt ?? 0}:${asset?.sizeBytes ?? 0}`;
           const frames = thumbnails[clip.key]?.frames ?? [];
           const activeVisual = trimVisual?.key === clip.key ? trimVisual : null;
           const frameOffset = activeVisual && frames.length ? (activeVisual.start - activeVisual.sourceStart) * pixelsPerSecond : 0;

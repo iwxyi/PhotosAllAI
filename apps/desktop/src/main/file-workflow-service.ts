@@ -164,13 +164,4 @@ export class FileWorkflowService {
     return { items: projected, status };
   }
 
-  #slicePage(projected: CatalogAsset[], status: CatalogAssetPage['workflowStatus'], input: ListCatalogAssetsInput): CatalogAssetPage {
-    if (input.cursorDirection === 'before' && !input.cursor) throw new RangeError('A cursor is required for backward catalog paging');
-    const cursorIndex = input.cursor ? projected.findIndex((asset) => asset.id === input.cursor!.id) : -1;
-    const start = input.cursorDirection === 'before' ? Math.max(0, cursorIndex - (input.limit ?? 200)) : input.offset ?? cursorIndex + 1;
-    const items = projected.slice(start, start + (input.limit ?? 200));
-    const edge = input.cursorDirection === 'before' ? items[0] : items.at(-1);
-    const hasMore = input.cursorDirection === 'before' ? start > 0 : start + items.length < projected.length;
-    return { items, totalCount: projected.length, nextCursor: hasMore && edge ? { id: edge.id, modifiedAt: edge.modifiedAt } : null, workflowStatus: status };
-  }
 }
