@@ -3932,7 +3932,7 @@ function CatalogWorkspace(props: LibraryWorkspaceProps & { onOpenPhotoContextMen
       groups.push({ key: group.key, title: group.title, count: group.items.length, items: group.items.slice(start, end), showHeader });
     }
     return { groups, before, after: Math.max(0, (listGroupLayout.at(-1)?.end ?? 0) - renderedEnd) };
-  }, [viewMode, props.availablePhotos.length, grouped, listViewport.top, listViewport.height, listGroupLayout]);
+  }, [viewMode, grouped, listViewport.top, listViewport.height, listGroupLayout]);
   const visibleAnalysisPhotos = useMemo(() => analysisColumnsVisible
     ? listWindow ? listWindow.groups.flatMap((group) => group.items) : props.availablePhotos
     : [], [analysisColumnsVisible, props.availablePhotos, listWindow]);
@@ -4075,13 +4075,16 @@ function CatalogWorkspace(props: LibraryWorkspaceProps & { onOpenPhotoContextMen
   }, [scrollKey]);
   const { view: workspaceView, loadingMore: scrollLoadingMore, hasMore: scrollHasMore, onLoadMore: loadNextScrollPage } = props;
   const scrollPhotoCount = props.availablePhotos.length;
+  const initializedScrollKey = useRef<string | null>(null);
   useLayoutEffect(() => {
+    if (initializedScrollKey.current === scrollKey) return;
+    initializedScrollKey.current = scrollKey;
     if (scrollSaveTimer.current !== null) window.clearTimeout(scrollSaveTimer.current);
     scrollSaveTimer.current = null;
     scrollRestore.current = { key: scrollKey, top: readCatalogScroll(scrollKey) };
     scrollRestoredKey.current = null;
     if (gridRef.current && props.catalogDataScope === dataScope) gridRef.current.scrollTop = 0;
-  }, [scrollKey]);
+  }, [scrollKey, props.catalogDataScope, dataScope]);
   useLayoutEffect(() => {
     if (workspaceView !== 'library' || (viewMode !== 'list' && gridWidth <= 0)) return;
     const element = gridRef.current;
@@ -4309,7 +4312,7 @@ function CatalogWorkspace(props: LibraryWorkspaceProps & { onOpenPhotoContextMen
       groups.push({ key: group.key, title: group.title, count: group.items.length, items: group.items.slice(startRow * gridColumns, endRow * gridColumns), showHeader });
     }
     return { groups, before, after: Math.max(0, totalHeight - renderedEnd) };
-  }, [groupedGridLayout, props.availablePhotos.length, listViewport.top, listViewport.height, gridColumns, gridRowStride, preloadRows]);
+  }, [groupedGridLayout, listViewport.top, listViewport.height, gridColumns, gridRowStride, preloadRows]);
   const gridWindow = useMemo(() => {
     if (viewMode !== 'grid' || grouped || gridWidth <= 0) return null;
     const totalRows = Math.ceil(props.availablePhotos.length / gridColumns);
@@ -4336,7 +4339,7 @@ function CatalogWorkspace(props: LibraryWorkspaceProps & { onOpenPhotoContextMen
     const visible = rows.slice(start, low);
     const headings = justifiedLayout.headings.filter((heading) => heading.top + 42 > startY && heading.top < endY);
     return { rows: visible, headings, height: total };
-  }, [viewMode, props.availablePhotos.length, justifiedLayout, listViewport.top, listViewport.height]);
+  }, [viewMode, justifiedLayout, listViewport.top, listViewport.height]);
   const masonryWindow = useMemo(() => {
     if (!masonryLayout) return null;
     const startY = Math.max(0, listViewport.top - 1_000);
@@ -4363,7 +4366,7 @@ function CatalogWorkspace(props: LibraryWorkspaceProps & { onOpenPhotoContextMen
     while (headingEnd < masonryLayout.headings.length && masonryLayout.headings[headingEnd]!.top < endY) headingEnd += 1;
     visible.sort((left, right) => left.index - right.index);
     return { photos: visible.map((item) => item.photo), headings: masonryLayout.headings.slice(headingStart, headingEnd) };
-  }, [masonryLayout, props.availablePhotos.length, photoGroups, listViewport.top, listViewport.height]);
+  }, [masonryLayout, listViewport.top, listViewport.height]);
   const rawLayoutReady = props.isDemo || versionTarget !== 'raw' || props.availablePhotos.every((photo) => isRawPhoto(photo)
     || photo.workflow?.members.some((member) => isRawPhoto(member.asset) && !member.asset.offline)
     || resolvedRawCompanionIds.has(photo.id));
@@ -4656,7 +4659,7 @@ function PopulatedLibraryWorkspace(props: PopulatedLibraryWorkspaceProps): React
     setSelectedExportPresetId(exportPresets[0]?.id ?? null);
   }, [exportPresets, selectedExportPresetId]);
 
-  const { active: viewerActive, resultSequence, initialResultId, onSelectViewerResult } = props;
+  const { active: viewerActive, resultSequence, initialResultId, onSelectViewerResult, onNavigateViewerBoundary } = props;
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (viewerActive === false) return;
@@ -4737,7 +4740,7 @@ function PopulatedLibraryWorkspace(props: PopulatedLibraryWorkspaceProps): React
         const nextId = orderedIds[clamp(currentIndex < 0 ? (previousPressed ? orderedIds.length - 1 : 0) : currentIndex + (previousPressed ? -1 : 1), 0, orderedIds.length - 1)];
         const nextPhoto = availablePhotos.find((photo) => photo.id === nextId);
         if (!nextPhoto || nextPhoto.id === navigationId.current) {
-          if (view === 'viewer') props.onNavigateViewerBoundary?.(previousPressed ? -1 : 1);
+          if (view === 'viewer') onNavigateViewerBoundary?.(previousPressed ? -1 : 1);
           return;
         }
         navigationId.current = nextPhoto.id;
@@ -4748,7 +4751,7 @@ function PopulatedLibraryWorkspace(props: PopulatedLibraryWorkspaceProps): React
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [viewerActive, resultSequence, initialResultId, onSelectViewerResult, availablePhotos, isDemo, onRefreshCatalog, onSelectedAssetChange, orderedIds, selected.id, selected.format, selection.selectedIds, setSelection, view]);
+  }, [viewerActive, resultSequence, initialResultId, onSelectViewerResult, onNavigateViewerBoundary, availablePhotos, isDemo, onSelectedAssetChange, orderedIds, selected.id, selected.format, selection.selectedIds, setSelection, view]);
 
   useEffect(() => {
     if (isDemo) return;
@@ -5180,10 +5183,10 @@ function PopulatedLibraryWorkspace(props: PopulatedLibraryWorkspaceProps): React
     }
   };
 
-  const openRenameDialog = () => {
+  const openRenameDialog = useCallback(() => {
     setRenameDraft(selected.fileName);
     setRenameDialogOpen(true);
-  };
+  }, [selected.fileName]);
   useEffect(() => {
     if (props.active === false) return;
     const shortcut = (event: KeyboardEvent) => {
@@ -5213,7 +5216,7 @@ function PopulatedLibraryWorkspace(props: PopulatedLibraryWorkspaceProps): React
     };
     window.addEventListener('keydown', shortcut);
     return () => window.removeEventListener('keydown', shortcut);
-  }, [props.active, isDemo, availablePhotos, selection.selectedIds, selected.id, analyzeSelection, generateSelection, generationProfiles, onAddAssetsToBatch, favoriteSelection, rateSelection]);
+  }, [props.active, isDemo, availablePhotos, selection.selectedIds, selected.id, analyzeSelection, generateSelection, generationProfiles, onAddAssetsToBatch, favoriteSelection, rateSelection, openRenameDialog]);
 
   const renameSelected = async () => {
     if (!renameDraft || renameBusy) return;
@@ -7208,7 +7211,7 @@ function InlinePhotoViewer({ workspace, photo, items, totalCount, onPhotoChange,
   const selectionPhotoId = useRef(photo.id);
   selectionPhotoId.current = photo.id;
   useEffect(() => {
-    const visible = new Set(items.map((item) => item.id));
+    const visible = new Set<string>(JSON.parse(itemIdsKey) as string[]);
     const id = selectionPhotoId.current;
     setSelection((current) => {
       const selectedIds = new Set([...current.selectedIds].filter((selected) => visible.has(selected)));
@@ -7973,7 +7976,7 @@ export function App(): React.JSX.Element {
       if (request === catalogRequest.current) catalogRefreshInFlight.current = false;
       if (request === catalogRequest.current && !catalogPagePending.current) setLoadingMore(false);
     }
-  }, [favoriteOnly, catalogFilterInput, searchQuery, selectedAlbumId, selectedFolderId, selectedFolderIds, selectedSmartCollection, selectedTagId, sortBy, sortDirection, selectionScope, groupedBrowse, setNavigationNotice, closeViewer]);
+  }, [favoriteOnly, catalogFilterInput, searchQuery, selectedAlbumId, selectedFolderId, selectedFolderIds, selectedSmartCollection, selectedTagId, sortBy, sortDirection, selectionScope, groupedBrowse]);
 
   useEffect(() => {
     if (!sessionReady) return;
@@ -8574,7 +8577,6 @@ export function App(): React.JSX.Element {
         sourcePhotos = [...mapCatalogAssets(beforePage.items), photo, ...mapCatalogAssets(afterPage.items)];
         viewerPaging.current = { input, totalCount: afterPage.totalCount, before: beforePage.nextCursor !== null, after: afterPage.nextCursor !== null, pending: {} };
       }
-      const selectedPosition = sourcePhotos.findIndex((item) => item.id === photo.id);
       const windowSource = sourcePhotos;
       if (!catalogSequence) viewerPaging.current = null;
       viewerSourcePhotos.current = windowSource;
