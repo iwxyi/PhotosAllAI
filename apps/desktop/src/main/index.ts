@@ -6,6 +6,7 @@ import { Readable } from 'node:stream';
 import { basename, dirname, extname, isAbsolute, join, relative, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { imageSizeFromFile } from 'image-size/fromFile';
+import { z } from 'zod';
 
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, net, protocol, safeStorage, shell, type MenuItemConstructorOptions } from 'electron';
 import {
@@ -108,7 +109,7 @@ import { XmpMetadataService } from './xmp-metadata-service';
 import { AnalysisService } from './analysis-service';
 import { ImageCacheService, type ImageVariant } from './image-cache-service';
 import { GenerationService } from './generation-service';
-import { countGenerationFamilies } from './generation-family-counts';
+import { countGenerationFamilies, refreshGenerationFamilyCounts } from './generation-family-counts';
 import { ExportService } from './export-service';
 import { ExportPresetService } from './export-preset-service';
 import { FileOperationService } from './file-operation-service';
@@ -1255,14 +1256,14 @@ function registerIpc(): void {
     return task ? toRendererTask(task) : null;
   });
   ipcMain.handle('agent.sessions.create.v1', (_event, input: unknown) => agentRuntime.create(createAgentSessionSchema.parse(input).assetIds));
-  ipcMain.handle('agent.sessions.list.v1', () => agentRuntime.list());
+  ipcMain.handle('agent.sessions.list.v1', () => agentRuntime.listSummaries());
   ipcMain.handle('agent.mcp.status.v1', () => agentMcp.status());
   ipcMain.handle('agent.mcp.enable.v1', (_event, enabled: unknown) => {
     if (typeof enabled !== 'boolean') throw new Error('INVALID_MCP_ENABLED');
     return agentMcp.setEnabled(enabled);
   });
   ipcMain.handle('agent.sessions.get.v1', (_event, id: unknown) => agentRuntime.get(agentSessionIdSchema.parse(id)));
-  ipcMain.handle('agent.sessions.delete.v1', (_event, id: unknown) => { agentRuntime.delete(agentSessionIdSchema.parse(id)); });
+  ipcMain.handle('agent.sessions.delete.v1', (_event, id: unknown) => agentRuntime.delete(agentSessionIdSchema.parse(id)));
   ipcMain.handle('agent.sessions.send.v1', (_event, input: unknown) => { const value = agentSendSchema.parse(input); return agentRuntime.send(value.sessionId, value.text, value.assetIds); });
   ipcMain.handle('agent.sessions.control.v1', (_event, input: unknown) => { const value = agentControlSchema.parse(input); return agentRuntime.control(value.sessionId, value.action, value.callId); });
   ipcMain.handle('tasks.enqueue.v1', async (_event, input: unknown) => {
@@ -1394,6 +1395,10 @@ function registerIpc(): void {
     const templateId = String(input);
     if (!/^[0-9a-f-]{36}$/iu.test(templateId)) throw new Error('INVALID_TEMPLATE_ID');
     templates.archive(templateId);
+  });
+  ipcMain.handle('templates.category.move.v1', (_event, input: unknown) => {
+    const value = z.object({ from: z.string().trim().min(1).max(100), to: z.string().trim().min(1).max(100) }).strict().parse(input);
+    return templates.recategorize(value.from, value.to);
   });
   ipcMain.handle('analysis.list.v1', (_event, input: unknown) => {
     const { assetId } = listAnalysisInputSchema.parse(input);
@@ -1734,6 +1739,7 @@ app.whenReady().then(async () => {
     decrypt: (value) => safeStorage.decryptString(Buffer.from(value, 'base64'))
   });
   analysis = new AnalysisService(databasePath, providers, imageCache, async () => (await appSettings.get()).locale);
+  let countRefresh = Promise.resolve();
   generation = new GenerationService(
     databasePath,
     join(libraryDirectory, 'generated'),
@@ -1742,8 +1748,15 @@ app.whenReady().then(async () => {
     catalog,
     undefined,
     undefined,
-    (assetId) => {
-      for (const window of BrowserWindow.getAllWindows()) window.webContents.send('generation.results.changed.v1', assetId);
+    (assetId, resultId) => {
+      const notify = () => {
+        for (const window of BrowserWindow.getAllWindows()) window.webContents.send('generation.results.changed.v1', assetId);
+      };
+      if (!resultId) { notify(); return; }
+      countRefresh = countRefresh.then(() => refreshGenerationFamilyCounts(databasePath, resultId)).catch((error) => {
+        console.error('Failed to refresh generation family counts', error);
+      });
+      void countRefresh.then(notify);
     }
   );
   catalogWatcher.watchFolders(catalog.listFolderPaths());

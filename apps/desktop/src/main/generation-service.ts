@@ -110,7 +110,7 @@ export class GenerationService {
   readonly #catalog: CatalogSource;
   readonly #publishTemporaryFile: TemporaryFilePublisher;
   readonly #moveFile: VerifiedFileMover;
-  readonly #onResultChanged: (assetId: string) => void;
+  readonly #onResultChanged: (assetId: string, resultId?: string) => void;
 
   constructor(
     databasePath: string,
@@ -120,7 +120,7 @@ export class GenerationService {
     catalog: CatalogSource,
     publishTemporaryFile: TemporaryFilePublisher = publishTemporaryFileSafely,
     moveFile: VerifiedFileMover = moveFileVerified,
-    onResultChanged: (assetId: string) => void = () => undefined
+    onResultChanged: (assetId: string, resultId?: string) => void = () => undefined
   ) {
     this.#onResultChanged = onResultChanged;
     this.#generatedDirectory = generatedDirectory;
@@ -239,6 +239,12 @@ export class GenerationService {
         WITH RECURSIVE roots(id) AS (VALUES ${roots}), family(root_id, kind, id) AS (
           SELECT roots.id, 'asset', roots.id FROM roots
           UNION
+          SELECT roots.id, 'asset', duplicate.id
+          FROM roots JOIN assets original ON original.id = roots.id
+          JOIN assets duplicate ON duplicate.content_hash = original.content_hash
+          WHERE original.content_hash IS NOT NULL
+            AND duplicate.removed_at IS NULL AND duplicate.trashed_at IS NULL
+          UNION
           SELECT family.root_id, 'result', generated.id
           FROM family JOIN generation_results generated ON generated.asset_id = family.id
           WHERE family.kind = 'asset' AND generated.trashed_at IS NULL
@@ -345,7 +351,7 @@ export class GenerationService {
       }
       throw error;
     }
-    this.#onResultChanged(row.asset_id);
+    this.#onResultChanged(row.asset_id, resultId);
     return trashedGenerationResultSchema.parse({ ...this.#toResult(row), trashedAt });
   }
 
@@ -380,7 +386,7 @@ export class GenerationService {
       throw error;
     }
     await rmdir(path.dirname(row.trash_path)).catch(() => undefined);
-    this.#onResultChanged(row.asset_id);
+    this.#onResultChanged(row.asset_id, row.id);
     return this.#toResult({ ...row, trashed_at: null, trash_path: null });
   }
 
@@ -795,7 +801,7 @@ export class GenerationService {
       templateVersion: payload.templateVersion, storageMode: payload.storageMode,
       reviewState: 'undecided', createdAt
     });
-    this.#onResultChanged(assetId);
+    this.#onResultChanged(assetId, id);
     return result;
   }
 
@@ -868,7 +874,7 @@ export class GenerationService {
         providerProfileId: payload.providerProfileId, templateId: payload.templateId,
         templateVersion: payload.templateVersion, storageMode: 'managed', reviewState: 'undecided', createdAt
       });
-      this.#onResultChanged(outputAssetId);
+      this.#onResultChanged(outputAssetId, id);
       return result;
     } catch (error) {
       if (!published) {

@@ -201,6 +201,8 @@ const api: DesktopApi = {
     ipcRenderer.invoke('templates.save.v1', input) as ReturnType<DesktopApi['savePromptTemplate']>,
   archivePromptTemplate: (templateId) =>
     ipcRenderer.invoke('templates.archive.v1', templateId) as ReturnType<DesktopApi['archivePromptTemplate']>,
+  movePromptTemplateCategory: (input) =>
+    ipcRenderer.invoke('templates.category.move.v1', input) as ReturnType<DesktopApi['movePromptTemplateCategory']>,
   listAnalysisRevisions: (assetId) =>
     ipcRenderer.invoke('analysis.list.v1', { assetId }) as ReturnType<DesktopApi['listAnalysisRevisions']>,
   listGenerationResults: (assetId) =>

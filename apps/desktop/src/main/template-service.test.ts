@@ -43,4 +43,25 @@ describe('prompt template versions', () => {
     expect(() => templates.save({ id: 'c01c942f-75e5-4fdd-884b-9f31d328ea6f', name: 'Unknown', description: '未知模板', category: '临时', body: 'Body' })).toThrow('TEMPLATE_NOT_FOUND');
     templates.close();
   });
+  it('moves a category atomically while retaining templates and earlier versions', async () => {
+    const templates = await service();
+    const first = templates.save({ name: '甲', description: '说明', category: '旧分类', body: '正文' });
+    templates.save({ name: '乙', description: '说明', category: '旧分类', body: '正文' });
+    expect(templates.recategorize('旧分类', '新分类')).toBe(2);
+    expect(templates.list().map((item) => item.category)).toEqual(['新分类', '新分类']);
+    expect(templates.get(first.id).version).toBe(2);
+    expect(templates.recategorize('新分类', '未分类')).toBe(2);
+    expect(templates.list()).toHaveLength(2);
+    templates.close();
+  });
+
+  it('persists retouch plans through new versions and category changes', async () => {
+    const templates = await service();
+    const plan = { goal: '清理背景', allowedChanges: '只处理路人', preserve: '保留主体身份', review: '边缘自然' };
+    const first = templates.save({ name: '背景清理', description: '处理背景路人', category: '人像', body: '修图目标：清理背景', plan });
+    expect(templates.get(first.id).plan).toEqual(plan);
+    expect(templates.recategorize('人像', '肖像')).toBe(1);
+    expect(templates.get(first.id)).toMatchObject({ version: 2, category: '肖像', plan });
+    templates.close();
+  });
 });

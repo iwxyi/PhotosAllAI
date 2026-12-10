@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { AgentSession, McpStatus } from './agent';
+import type { AgentSession, AgentSessionSummary, McpStatus } from './agent';
 import type { FileWorkflowConfig, FileWorkflowScope } from './file-workflow';
 export * from './file-workflow';
 
@@ -1099,12 +1099,24 @@ export const analysisResultSchema = z.object({
 
 export type AnalysisResult = z.infer<typeof analysisResultSchema>;
 
+export const retouchPlanSchema = z.object({
+  goal: z.string().trim().min(1).max(4_000),
+  allowedChanges: z.string().trim().max(4_000).default(''),
+  preserve: z.string().trim().max(4_000).default(''),
+  review: z.string().trim().max(4_000).default(''),
+  actionTypes: z.array(generativeActionSchema.shape.type).max(7).optional(),
+  minimumConfidence: z.number().min(0).max(1).optional(),
+  skipHighRisk: z.boolean().optional()
+}).strict();
+export type RetouchPlan = z.infer<typeof retouchPlanSchema>;
+
 export const promptTemplateSchema = z.object({
   id: z.string().uuid(),
   name: z.string().min(1).max(120),
   description: z.string().max(2_000),
   category: z.string().min(1).max(100),
   body: z.string().min(1).max(20_000),
+  plan: retouchPlanSchema.optional(),
   exampleImage: z.string().max(8_000_000).refine((value) => value === '' || /^data:image\/[a-z0-9.+-]+;base64,/iu.test(value)),
   version: z.number().int().positive(),
   createdAt: z.number().nonnegative(),
@@ -1310,7 +1322,7 @@ export interface DesktopApi {
   createAgentSession(input: { assetIds: string[] }): Promise<AgentSession>;
   getMcpStatus(): Promise<McpStatus>;
   setMcpEnabled(enabled: boolean): Promise<McpStatus>;
-  listAgentSessions(): Promise<AgentSession[]>;
+  listAgentSessions(): Promise<AgentSessionSummary[]>;
   getAgentSession(id: string): Promise<AgentSession>;
   deleteAgentSession(id: string): Promise<void>;
   sendAgentMessage(input: { sessionId: string; text: string; assetIds?: string[] }): Promise<AgentSession>;
@@ -1420,6 +1432,7 @@ export interface DesktopApi {
   getPromptTemplate(templateId: string): Promise<PromptTemplate>;
   savePromptTemplate(input: SavePromptTemplateInput): Promise<PromptTemplate>;
   archivePromptTemplate(templateId: string): Promise<void>;
+  movePromptTemplateCategory(input: { from: string; to: string }): Promise<number>;
   listAnalysisRevisions(assetId: string): Promise<AnalysisRevision[]>;
   listGenerationResults(assetId: string): Promise<GenerationResult[]>;
   listGenerationFamily(assetId: string): Promise<GenerationResult[]>;

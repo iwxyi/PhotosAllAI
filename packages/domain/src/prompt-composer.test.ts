@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { AnalysisResult } from '@photoallisai/contracts';
 
-import { composeGenerationPrompt } from './prompt-composer';
+import { applyRetouchPlanPolicy, composeGenerationPrompt } from './prompt-composer';
 
 const analysis: AnalysisResult = {
   schemaVersion: '1.0',
@@ -56,6 +56,46 @@ describe('generation prompt composer', () => {
       userInstruction: ''
     });
     expect(prompt).toContain('{{future.variable}}');
+  });
+
+  it('renders a retouch plan without requiring photo analysis or placeholders', () => {
+    const plan = { goal: '清理背景路人', allowedChanges: '只修改背景', preserve: '保留人物身份', review: '检查边缘纹理' };
+    const prompt = composeGenerationPrompt({ templateBody: 'legacy body', plan, userInstruction: '光线保持自然' });
+    expect(prompt).toContain('修图目标：清理背景路人');
+    expect(prompt).toContain('允许调整：只修改背景');
+    expect(prompt).toContain('必须保留：保留人物身份');
+    expect(prompt).toContain('验收要求：检查边缘纹理');
+    expect(prompt).toContain('本次补充要求：光线保持自然');
+    expect(prompt).not.toContain('legacy body');
+    expect(prompt).not.toContain('当前照片主体');
+  });
+
+  it('adds only enabled analysis suggestions as subordinate photo context', () => {
+    const prompt = composeGenerationPrompt({
+      templateBody: 'legacy body',
+      plan: { goal: '清理画面', allowedChanges: '背景', preserve: '人物', review: '' },
+      analysis,
+      userInstruction: ''
+    });
+    expect(prompt).toContain('当前照片主体（供判断修改范围）：单人、半身人像');
+    expect(prompt).toContain('移除背景路人并自然补全街道');
+    expect(prompt).not.toContain('更换天空');
+    expect(prompt).not.toContain(analysis.summary);
+  });
+
+  it('filters per-photo analysis actions by plan type, confidence and risk before prompt composition', () => {
+    const policy = applyRetouchPlanPolicy(analysis, {
+      goal: '清理背景', allowedChanges: '', preserve: '', review: '',
+      actionTypes: ['remove_object'], minimumConfidence: 0.8, skipHighRisk: true
+    });
+    expect(policy.selectedActionIds).toEqual(['remove-people']);
+    expect(policy.skippedActionIds).toEqual([]);
+    const strict = applyRetouchPlanPolicy(analysis, {
+      goal: '修复背景', allowedChanges: '', preserve: '', review: '',
+      actionTypes: ['replace_background'], minimumConfidence: 0.8, skipHighRisk: true
+    });
+    expect(strict.selectedActionIds).toEqual([]);
+    expect(strict.skippedActionIds).toEqual(['remove-people']);
   });
 });
 

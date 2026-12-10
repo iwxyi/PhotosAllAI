@@ -68,6 +68,7 @@ test('creates custom templates and composes selected prompt fragments', async ()
 
     await page.getByRole('button', { name: '打开工作区', exact: true }).click();
     await page.getByRole('menuitem', { name: '提示词模板', exact: true }).click();
+    await page.getByRole('button', { name: '自由提示词' }).click();
     const asset = await page.evaluate(async () => (await window.desktopApi.listCatalogAssetPage({ limit: 1 })).items[0]);
     expect(asset).toBeTruthy();
     const example = page.getByRole('button', { name: '选择模板示例图' });

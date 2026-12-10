@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
-import { agentActionSchema, type AgentSession, type AgentCall, type AgentAskInteraction } from '@photoallisai/contracts';
+import { agentActionSchema, type AgentSession, type AgentSessionSummary, type AgentCall, type AgentAskInteraction } from '@photoallisai/contracts';
 import type { AgentStore } from './agent-store';
 import type { AgentModel } from './agent-model';
 import type { AgentTool } from './agent-tools';
@@ -17,6 +17,7 @@ const renderResult = (value: unknown) => {
 export class AgentRuntime {
   private readonly tools: Map<string, AgentTool>;
   private readonly active = new Map<string, { controller: AbortController; promise: Promise<void>; session: AgentSession }>();
+  private readonly deleting = new Set<string>();
   private stopped = false;
   constructor(private readonly store: AgentStore, private readonly model: AgentModel, tools: AgentTool[],
     private readonly cancelTask: (id: string) => void = () => undefined) {
@@ -32,12 +33,13 @@ export class AgentRuntime {
     }
   }
   list(): AgentSession[] { return this.store.list(); }
+  listSummaries(): AgentSessionSummary[] { return this.store.listSummaries(); }
   get(id: string): AgentSession { return this.store.get(id); }
-  delete(id: string): void {
-    if (this.active.has(id)) throw new Error('AGENT_BUSY');
-    const session = this.store.get(id);
-    if (session.calls.some(unfinished)) throw new Error('AGENT_UNFINISHED');
-    this.store.delete(session.id);
+  async delete(id: string): Promise<void> {
+    if (this.active.has(id) || this.deleting.has(id)) throw new Error('AGENT_BUSY');
+    this.deleting.add(id);
+    try { await this.store.delete(id); }
+    finally { this.deleting.delete(id); }
   }
   toolDefinitions(): { name: string; description: string; approval: boolean; parameters: Record<string, unknown> }[] {
     return [...this.tools.values()].map((t) => ({ name: t.name, description: t.description, approval: t.approval, parameters: z.toJSONSchema(t.schema) }));
@@ -74,6 +76,7 @@ export class AgentRuntime {
     this.store.save(session); return session;
   }
   send(id: string, text: string, assetIds?: string[]): AgentSession {
+    if (this.deleting.has(id)) throw new Error('AGENT_BUSY');
     const session = this.store.get(id);
     if (session.source === 'external') throw new Error('外部会话请由原客户端继续，或新建内置 Agent 对话。');
     if (this.active.has(id) || activeStatuses.includes(session.status)) throw new Error('Agent 正在执行，请先暂停。');
@@ -97,6 +100,7 @@ export class AgentRuntime {
     this.store.save(session); this.launch(session); return this.get(id);
   }
   async control(id: string, action: 'pause' | 'resume' | 'cancel' | 'approve' | 'reject', callId?: string): Promise<AgentSession> {
+    if (this.deleting.has(id)) throw new Error('AGENT_BUSY');
     const running = this.active.get(id);
     if (action === 'pause' || action === 'cancel') {
       if (running) { running.controller.abort(); await running.promise; }

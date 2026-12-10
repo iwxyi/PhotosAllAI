@@ -58,7 +58,7 @@ import type {
 import { analysisResultSchema, collectionAnalysisReportSchema, generationResultSchema, agentTaskResultSchema } from '@photoallisai/contracts';
 import { groupTaskBatches, batchProgress } from './task-batches';
 import { TaskActions, TaskClearButton, TaskBatchButtons, TASKS_CHANGED_EVENT } from './task-actions';
-import { compareNaturalNames, composeGenerationPrompt, pickExportResults, selectAll, updateSelection, type ExportSelectionMode, type SelectionIntent, type SelectionState } from '@photoallisai/domain';
+import { applyRetouchPlanPolicy, compareNaturalNames, composeGenerationPrompt, formatRetouchPlan, pickExportResults, selectAll, updateSelection, type ExportSelectionMode, type SelectionIntent, type SelectionState } from '@photoallisai/domain';
 import { getLocale, setLocale, t, useLocale, type Locale } from './i18n';
 import {
   Aperture,
@@ -2199,7 +2199,7 @@ function Filmstrip({
     const visibleIds = new Set(JSON.parse(previewAssetKey) as string[]);
     const refresh = async (ids: string[]) => {
       try {
-        const entries = Object.entries(await window.desktopApi.listGenerationResultsPage(ids));
+        const entries = Object.entries(await window.desktopApi.listGenerationFamilyPage(ids));
         if (active) setPreviewResults((current) => {
           let changed = false;
           const next = { ...current };
@@ -2216,9 +2216,7 @@ function Filmstrip({
       } catch { /* Keep available previews until the next refresh. */ }
     };
     void refresh([...visibleIds]);
-    const unsubscribe = window.desktopApi.onGenerationResultsChanged((id) => {
-      if (visibleIds.has(id)) void refresh([id]);
-    });
+    const unsubscribe = window.desktopApi.onGenerationResultsChanged(() => { void refresh([...visibleIds]); });
     return () => { active = false; unsubscribe(); };
   }, [previewAssetKey, versionTarget]);
 
@@ -3190,19 +3188,22 @@ function GlobalAiPanel({
     const batchId = crypto.randomUUID();
     let queued = 0;
     let skipped = 0;
+    let filteredSuggestions = 0;
     for (const assetId of targetIds) {
       const revisions = assetId === photo.id && revision ? [revision] : await window.desktopApi.listAnalysisRevisions(assetId);
       const current = revisions[0];
       if (!current) { skipped += 1; continue; }
-      const analysis = { ...current.result, generativeActions: current.result.generativeActions.map((action) => ({ ...action, enabled: action.enabled && (assetId !== photo.id || !disabledActionIds.has(action.id)) })) };
-      const prompt = composeGenerationPrompt({ templateBody: template?.body ?? DEFAULT_GENERATION_TEMPLATE_BODY, analysis, userInstruction: instruction });
+      const policy = applyRetouchPlanPolicy(current.result, template?.plan, assetId === photo.id ? disabledActionIds : undefined);
+      filteredSuggestions += policy.skippedActionIds.length;
+      const analysis = policy.analysis;
+      const prompt = composeGenerationPrompt({ templateBody: template?.body ?? DEFAULT_GENERATION_TEMPLATE_BODY, plan: template?.plan, analysis, userInstruction: instruction });
       for (let resultIndex = 1; resultIndex <= count; resultIndex += 1) {
         await window.desktopApi.enqueueTask({ kind: 'generation', assetId, payload: { providerProfileId, batchId, prompt, templateId: template?.id ?? null, templateVersion: template?.version ?? null, resultIndex, storageMode, analysisRevisionId: current.id, disabledActionIds: current.result.generativeActions.filter((action) => action.enabled && !analysis.generativeActions.find((item) => item.id === action.id)?.enabled).map((action) => action.id), userInstruction: instruction } });
         queued += 1;
       }
     }
     window.dispatchEvent(new Event(OPEN_TASK_DRAWER_EVENT));
-    return skipped > 0 ? `已加入 ${queued} 个生成任务；${skipped} 张未分析照片已跳过。` : `已加入 ${queued} 个生成任务。`;
+    return `${skipped > 0 ? `已加入 ${queued} 个生成任务；${skipped} 张未分析照片已跳过。` : `已加入 ${queued} 个生成任务。`}${filteredSuggestions ? `方案筛掉了 ${filteredSuggestions} 条不符合条件的分析建议。` : ''}`;
   };
   const trash = async (resultId: string) => { await window.desktopApi.trashGenerationResult({ resultId }); setRefreshVersion((value) => value + 1); window.dispatchEvent(new CustomEvent(OPERATION_NOTICE_EVENT, { detail: '生成版本已移到应用回收站，原图未受影响。' })); };
   const restore = async (resultId: string) => { await window.desktopApi.restoreGenerationResult({ resultId }); setRefreshVersion((value) => value + 1); window.dispatchEvent(new CustomEvent(OPERATION_NOTICE_EVENT, { detail: '生成版本已恢复。' })); };
@@ -3278,7 +3279,7 @@ function GlobalDetailsPanel({ photo, displayedFile }: { photo: Photo; displayedF
     let active = true;
     if (photo.temporary) return;
     const load = () => {
-      void Promise.all([window.desktopApi.listAnalysisRevisions(photo.id), window.desktopApi.listGenerationResults(photo.id), window.desktopApi.listTrashedGenerationResults(photo.id)])
+      void Promise.all([window.desktopApi.listAnalysisRevisions(photo.id), window.desktopApi.listGenerationFamily(photo.id), window.desktopApi.listTrashedGenerationResults(photo.id)])
         .then(([revisions, results, trashed]) => { if (active) setState({ id: photo.id, revision: revisions[0], results, trashed }); })
         .catch((error: unknown) => { if (active) setState({ id: photo.id, results: [], trashed: [], error: error instanceof Error ? error.message : '无法读取版本' }); });
     };
@@ -4964,6 +4965,7 @@ function PopulatedLibraryWorkspace(props: PopulatedLibraryWorkspaceProps): React
     const batchId = crypto.randomUUID();
     let queued = 0;
     let skipped = 0;
+    let filteredSuggestions = 0;
     for (const assetId of targetIds) {
       const revisions = assetId === selected.id && currentAnalysisRevision
         ? [currentAnalysisRevision]
@@ -4975,14 +4977,14 @@ function PopulatedLibraryWorkspace(props: PopulatedLibraryWorkspaceProps): React
       }
       const analysis = {
         ...revision.result,
-        generativeActions: revision.result.generativeActions.map((action) => ({
-          ...action,
-          enabled: action.enabled && (assetId !== selected.id || !disabledActionIds.has(action.id))
-        }))
+        generativeActions: revision.result.generativeActions
       };
+      const policy = applyRetouchPlanPolicy(analysis, template?.plan, assetId === selected.id ? disabledActionIds : undefined);
+      filteredSuggestions += policy.skippedActionIds.length;
       const prompt = composeGenerationPrompt({
         templateBody: template?.body ?? DEFAULT_GENERATION_TEMPLATE_BODY,
-        analysis,
+        plan: template?.plan,
+        analysis: policy.analysis,
         userInstruction: instruction
       });
       for (let resultIndex = 1; resultIndex <= count; resultIndex += 1) {
@@ -4998,9 +5000,7 @@ function PopulatedLibraryWorkspace(props: PopulatedLibraryWorkspaceProps): React
             resultIndex,
             storageMode: generationStorageMode,
             analysisRevisionId: revision.id,
-            disabledActionIds: revision.result.generativeActions
-              .filter((action) => action.enabled && !analysis.generativeActions.find((item) => item.id === action.id)?.enabled)
-              .map((action) => action.id),
+            disabledActionIds: policy.skippedActionIds,
             userInstruction: instruction
           }
         });
@@ -5008,9 +5008,9 @@ function PopulatedLibraryWorkspace(props: PopulatedLibraryWorkspaceProps): React
       }
     }
     window.dispatchEvent(new Event(OPEN_TASK_DRAWER_EVENT));
-    return skipped > 0
+    return `${skipped > 0
       ? `已加入 ${queued} 个生成任务；${skipped} 张照片因尚未分析而跳过。`
-      : `已加入 ${queued} 个生成任务。`;
+      : `已加入 ${queued} 个生成任务。`}${filteredSuggestions ? `方案筛掉了 ${filteredSuggestions} 条不符合条件的分析建议。` : ''}`;
   }, [currentAnalysisRevision, generationStorageMode, selected.id, selection.selectedIds]);
 
   useEffect(() => {
@@ -5524,13 +5524,14 @@ function AiWorkflowPage({ photos: availablePhotos, focusId, workflowAssetIds, wo
     onSelectedPromptTemplatesChange((items) => items.filter((selected) => selected.id !== item.id));
   };
   const togglePromptTemplate = (template: PromptTemplate) => {
+    const templateText = template.plan ? formatRetouchPlan(template.plan) : template.body;
     const selected = selectedPromptTemplates.find((item) => item.id === template.id);
     if (selected) removePromptTemplate(selected);
     else {
       const currentText = globalRules.filter((item) => item.enabled).map((item) => item.text).join('\n');
-      const nextText = [currentText, template.body].filter(Boolean).join('\n\n');
+      const nextText = [currentText, templateText].filter(Boolean).join('\n\n');
       onGlobalRulesChange([{ id: 'batch-prompt', text: nextText, enabled: true }]);
-      onSelectedPromptTemplatesChange((items) => [...items, { id: template.id, body: template.body }]);
+      onSelectedPromptTemplatesChange((items) => [...items, { id: template.id, body: templateText }]);
       const nextUsage = { ...templateUsage, [template.id]: { count: (templateUsage[template.id]?.count ?? 0) + 1, lastUsedAt: Date.now() } };
       setTemplateUsage(nextUsage);
       try { localStorage.setItem('photoallisai.template-usage', JSON.stringify(nextUsage)); } catch { /* usage ordering remains in memory */ }
@@ -5897,13 +5898,16 @@ function AiWorkflowPage({ photos: availablePhotos, focusId, workflowAssetIds, wo
         const template = templates.find((item) => item.id === selectedTemplateId) ?? null;
         const enabled = (itemRules[assetId] ?? []).filter((item) => item.enabled).map((item) => item.text);
         const rules = globalRules.filter((item) => item.enabled).map((item) => item.text);
-        const prompt = composeGenerationPrompt({ templateBody: template?.body ?? '{{user_instruction}}', analysis: revision ? { ...revision.result, generativeActions: revision.result.generativeActions.filter((action) => enabled.some((item) => item.startsWith(`${action.target}：`))) } : undefined, userInstruction: [...rules, ...enabled].join('\n') });
+        const selectedTargets = new Set(enabled.map((item) => item.split('：', 1)[0]));
+        const rawAnalysis = revision ? { ...revision.result, generativeActions: revision.result.generativeActions.map((action) => ({ ...action, enabled: action.enabled && selectedTargets.has(action.target) })) } : undefined;
+        const policy = rawAnalysis ? applyRetouchPlanPolicy(rawAnalysis, template?.plan) : undefined;
+        const prompt = composeGenerationPrompt({ templateBody: template?.body ?? '{{user_instruction}}', plan: template?.plan, analysis: policy?.analysis, userInstruction: [...rules, ...enabled].join('\n') });
         if (!prompt.trim()) throw new Error('请填写批次提示词、本图提示词或选择模板。');
         const batchId = crypto.randomUUID();
         const count = generationCount;
         for (let resultIndex = 1; resultIndex <= count; resultIndex += 1) {
           const inputSources = sourceResultId ? undefined : [{ kind: 'asset' as const, assetId }, ...(referenceAssetIds[assetId] ?? []).map((id) => ({ kind: 'asset' as const, assetId: id }))];
-          const task = await window.desktopApi.enqueueTask({ kind: 'generation', assetId, payload: { providerProfileId: profile.id, batchId, submissionId, prompt, templateId: template?.id ?? null, templateVersion: template?.version ?? null, resultIndex, storageMode, ...(sourceResultId ? { sourceResultId } : { inputSources }), ...(revision ? { analysisRevisionId: revision.id } : {}), disabledActionIds: revision?.result.generativeActions.filter((action) => !enabled.some((item) => item.startsWith(`${action.target}：`))).map((action) => action.id) ?? [], userInstruction: [...rules, ...enabled].join('\n') } });
+          const task = await window.desktopApi.enqueueTask({ kind: 'generation', assetId, payload: { providerProfileId: profile.id, batchId, submissionId, prompt, templateId: template?.id ?? null, templateVersion: template?.version ?? null, resultIndex, storageMode, ...(sourceResultId ? { sourceResultId } : { inputSources }), ...(revision ? { analysisRevisionId: revision.id } : {}), disabledActionIds: policy?.skippedActionIds ?? [], userInstruction: [...rules, ...enabled].join('\n') } });
           submittedCount += 1;
           setSubmissionTasks((current) => [...current.filter((item) => item.id !== task.id), task]);
         }
@@ -6830,6 +6834,7 @@ function TaskCenterPage({ onCatalogChanged, onOpenViewer: openViewer, photos: pr
     const disabledActionIds = new Set(Array.isArray(task.payload.disabledActionIds) ? task.payload.disabledActionIds : []);
     setPromptDraft(composeGenerationPrompt({
       templateBody: template?.body ?? DEFAULT_GENERATION_TEMPLATE_BODY,
+      plan: template?.plan,
       analysis: {
         ...revision.result,
         generativeActions: revision.result.generativeActions.map((action) => ({
@@ -6864,6 +6869,7 @@ function TaskCenterPage({ onCatalogChanged, onOpenViewer: openViewer, photos: pr
         };
         prompt = composeGenerationPrompt({
           templateBody: template?.body ?? DEFAULT_GENERATION_TEMPLATE_BODY,
+          plan: template?.plan,
           analysis,
           userInstruction: typeof task.payload.userInstruction === 'string' ? task.payload.userInstruction : ''
         });
@@ -7014,8 +7020,19 @@ const emptyTemplateForm: SavePromptTemplateInput = {
   description: '',
   category: '',
   exampleImage: '',
-  body: ''
+  body: '',
+  plan: { goal: '', allowedChanges: '', preserve: '', review: '' }
 };
+
+const retouchPlanExamples = [
+  { label: '人像清理', plan: { goal: '清理背景路人和杂物，让人物更突出。', allowedChanges: '只调整背景与需要修复的小区域，保持原构图。', preserve: '人物身份、五官、发型、服装、肤色和自然皮肤纹理。', review: '检查人物边缘、发丝和背景纹理，不能出现残影或重复图案。', actionTypes: ['remove_object'] as const, minimumConfidence: 0.5, skipHighRisk: true } },
+  { label: '产品照片', plan: { goal: '让产品照片更干净、明亮，突出商品本身。', allowedChanges: '清理灰尘和背景干扰，微调曝光与白平衡。', preserve: '产品形状、标签文字、商标、颜色和材质。', review: '检查文字和商标清晰准确，边缘完整，颜色接近实物。', actionTypes: ['remove_object', 'relight', 'repair'] as const, minimumConfidence: 0.7, skipHighRisk: true } },
+  { label: '老照片修复', plan: { goal: '修复划痕、折痕和褪色，让旧照片更清晰自然。', allowedChanges: '修复破损和污点，适度恢复对比度与细节。', preserve: '人物原本的长相、年龄特征、姿势、衣着和照片年代感。', review: '不虚构缺失细节，不改变人物身份，避免过度磨皮和锐化。', actionTypes: ['repair', 'relight'] as const, minimumConfidence: 0.5, skipHighRisk: true } }
+] as const;
+const retouchActionTypeLabels = [
+  ['remove_object', '移除干扰物'], ['replace_background', '替换背景'], ['relight', '调整光线'],
+  ['outpaint', '扩展画面'], ['repair', '修复破损'], ['recompose', '调整构图'], ['other', '其他建议']
+] as const;
 
 function TemplatePage(): React.JSX.Element {
   const [templateItems, setTemplateItems] = useState<PromptTemplate[]>([]);
@@ -7023,6 +7040,14 @@ function TemplatePage(): React.JSX.Element {
   const [previewTemplate, setPreviewTemplate] = useState<PromptTemplate | null>(null);
   const [templateSearch, setTemplateSearch] = useState('');
   const [templateCategory, setTemplateCategory] = useState('全部分类');
+  const [templateSort, setTemplateSort] = useState<'newest' | 'oldest' | 'name'>('newest');
+  const [editorOpen, setEditorOpen] = useState(true);
+  const [browserWidth, setBrowserWidth] = useState(52);
+  const workspaceRef = useRef<HTMLDivElement>(null);
+  const [editingCategory, setEditingCategory] = useState(false);
+  const [categoryName, setCategoryName] = useState('');
+  const [categoryDeleteCandidate, setCategoryDeleteCandidate] = useState(false);
+  const [savingCategory, setSavingCategory] = useState(false);
   const [message, setMessage] = useState('');
   const [archiveCandidate, setArchiveCandidate] = useState<string | null>(null);
   const [exampleDropActive, setExampleDropActive] = useState(false);
@@ -7061,6 +7086,7 @@ function TemplatePage(): React.JSX.Element {
       await window.desktopApi.archivePromptTemplate(form.id);
       setTemplateItems((current) => current.filter((template) => template.id !== form.id));
       setForm(emptyTemplateForm);
+      setEditorOpen(false);
       setArchiveCandidate(null);
       setMessage('模板已归档，不再用于新任务。');
     } catch {
@@ -7071,7 +7097,7 @@ function TemplatePage(): React.JSX.Element {
   const save = async () => {
     if (!form.category.trim()) { setMessage('请填写模板分类'); return; }
     try {
-      const saved = await window.desktopApi.savePromptTemplate(form);
+      const saved = await window.desktopApi.savePromptTemplate(form.plan ? { ...form, body: formatRetouchPlan(form.plan) } : form);
       setTemplateItems((current) => [saved, ...current.filter((template) => template.id !== saved.id)]);
       setForm({ ...saved });
       setMessage(`已保存版本 ${saved.version}`);
@@ -7080,14 +7106,48 @@ function TemplatePage(): React.JSX.Element {
     }
   };
 
+  const moveCategory = async (target: string) => {
+    if (savingCategory || templateCategory === '全部分类') return;
+    const name = target.trim();
+    if (!name || name === templateCategory) { setEditingCategory(false); setCategoryDeleteCandidate(false); return; }
+    setSavingCategory(true);
+    try {
+      const count = await window.desktopApi.movePromptTemplateCategory({ from: templateCategory, to: name });
+      const updated = await window.desktopApi.listPromptTemplates();
+      setTemplateItems(updated);
+      setForm((current) => current.id && updated.some((item) => item.id === current.id) ? {
+        ...current, category: current.category === templateCategory ? name : current.category
+      } : current);
+      setTemplateCategory(name);
+      setEditingCategory(false);
+      setCategoryDeleteCandidate(false);
+      setMessage(`${count} 个模板已移至${name}`);
+    } catch { setMessage('分类更新失败，请重试'); }
+    finally { setSavingCategory(false); }
+  };
+
+  const resizeBrowser = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (event.buttons !== 1 || !workspaceRef.current) return;
+    const rect = workspaceRef.current.getBoundingClientRect();
+    const minWidth = Math.min(260, rect.width * 0.35);
+    const width = Math.max(minWidth, Math.min(rect.width - minWidth, event.clientX - rect.left));
+    setBrowserWidth(Math.round(width / rect.width * 100));
+  };
+  const selectTemplate = (template: PromptTemplate) => {
+    setForm({ id: template.id, name: template.name, description: template.description, category: template.category, body: template.body, exampleImage: template.exampleImage, ...(template.plan ? { plan: template.plan } : {}) });
+    setArchiveCandidate(null);
+    setMessage('');
+    setEditorOpen(true);
+  };
+
   const visibleTemplates = useMemo(() => {
     const query = templateSearch.trim().toLocaleLowerCase();
     return templateItems.filter((template) => {
       const matchesCategory = templateCategory === '全部分类' || template.category === templateCategory;
       const matchesQuery = !query || [template.name, template.description, template.body].some((value) => value.toLocaleLowerCase().includes(query));
       return matchesCategory && matchesQuery;
-    });
-  }, [templateCategory, templateItems, templateSearch]);
+    }).sort((a, b) => templateSort === 'name' ? a.name.localeCompare(b.name, 'zh-CN') : templateSort === 'oldest' ? a.createdAt - b.createdAt : b.updatedAt - a.updatedAt);
+  }, [templateCategory, templateItems, templateSearch, templateSort]);
   const categories = useMemo(() => [...new Set(templateItems.map((template) => template.category).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'zh-CN')), [templateItems]);
   const setExampleImage = (file?: File) => {
     if (!file) return;
@@ -7145,9 +7205,12 @@ function TemplatePage(): React.JSX.Element {
 
   return (
     <div className="template-page">
-      <div className="template-workspace">
+      <div ref={workspaceRef} className={`template-workspace${editorOpen ? '' : ' is-browser-only'}`} style={{ gridTemplateColumns: editorOpen ? `${browserWidth}% 6px minmax(0, 1fr)` : 'minmax(0, 1fr)' }}>
         <section className="template-browser">
-          <div className="template-browser-tools"><div className="inline-search"><Search size={14} /><input aria-label="搜索模板" value={templateSearch} placeholder="搜索模板" onChange={(event) => setTemplateSearch(event.target.value)} /></div><label className="template-category-filter"><ListFilter size={14} /><select aria-label="模板分类" value={templateCategory} onChange={(event) => setTemplateCategory(event.target.value)}><option>全部分类</option>{categories.map((category) => <option key={category}>{category}</option>)}</select></label><button className="primary-action compact" type="button" onClick={() => { setForm(emptyTemplateForm); setMessage(''); }}><Plus size={15} />新建模板</button></div>
+          <div className="template-browser-tools"><div className="inline-search"><Search size={14} /><input aria-label="搜索模板" value={templateSearch} placeholder="搜索模板" onChange={(event) => setTemplateSearch(event.target.value)} /></div><label className="template-category-filter"><ListFilter size={14} /><select aria-label="模板分类" value={templateCategory} onChange={(event) => { setTemplateCategory(event.target.value); setEditingCategory(false); setCategoryDeleteCandidate(false); }}><option>全部分类</option>{categories.map((category) => <option key={category}>{category}</option>)}</select></label><select className="template-sort" aria-label="模板排序" value={templateSort} onChange={(event) => setTemplateSort(event.target.value as typeof templateSort)}><option value="newest">最近更新</option><option value="oldest">最早创建</option><option value="name">名称</option></select>{templateCategory !== '全部分类' && <><button className="quiet-button compact" type="button" title="修改分类名称" aria-label="修改分类名称" onClick={() => { setEditingCategory(true); setCategoryName(templateCategory); setCategoryDeleteCandidate(false); }}><FilePenLine size={14} /></button>{templateCategory !== '未分类' && <button className="quiet-button compact" type="button" title="删除分类" aria-label="删除分类" onClick={() => { setCategoryDeleteCandidate(true); setEditingCategory(false); }}><Trash2 size={14} /></button>}</>}<button className="primary-action compact" type="button" onClick={() => { setForm(emptyTemplateForm); setMessage(''); setEditorOpen(true); }}><Plus size={15} />新建模板</button></div>
+          {editingCategory && <form className="template-category-action" onSubmit={(event) => { event.preventDefault(); void moveCategory(categoryName); }}><input aria-label="新分类名称" autoFocus maxLength={100} value={categoryName} onChange={(event) => setCategoryName(event.target.value)} /><button type="submit" disabled={savingCategory || !categoryName.trim()} title="保存分类名称" aria-label="保存分类名称"><Check size={15} /></button><button type="button" title="取消" aria-label="取消" onClick={() => setEditingCategory(false)}><X size={15} /></button></form>}
+          {categoryDeleteCandidate && <div className="template-category-action"><span>将此分类的模板移至“未分类”？</span><button type="button" disabled={savingCategory} onClick={() => void moveCategory('未分类')}>确认</button><button type="button" onClick={() => setCategoryDeleteCandidate(false)}>取消</button></div>}
+          {!editorOpen && !editingCategory && !categoryDeleteCandidate && message && <div className="template-category-action" role="status">{message}</div>}
           {templateItems.length === 0 ? (
             <div className="template-empty"><WandSparkles size={30} /><h2>尚未创建模板</h2><p>创建第一个模板，把常用修图要求和保护规则保存下来。</p></div>
           ) : visibleTemplates.length === 0 ? (
@@ -7155,31 +7218,25 @@ function TemplatePage(): React.JSX.Element {
           ) : (
             <div className="template-grid">
               {visibleTemplates.map((template) => (
-                <button className={`template-card${form.id === template.id ? ' is-selected' : ''}`} key={template.id} type="button" onClick={() => setForm({
-                  id: template.id,
-                  name: template.name,
-                  description: template.description,
-                  category: template.category,
-                  body: template.body,
-                  exampleImage: template.exampleImage
-                })}>
-                  <span className="template-card-image">{template.exampleImage ? <img src={template.exampleImage} alt={`${template.name} 示例`} /> : <span className="template-example-empty"><Image size={20} /></span>}<i>{template.category}</i></span>
-                  <span className="template-card-copy"><strong>{template.name}</strong><small>{template.description || '暂无描述'}</small><em>版本 {template.version}</em></span>
+                <button className={`template-card${form.id === template.id ? ' is-selected' : ''}`} aria-pressed={form.id === template.id} key={template.id} type="button" onClick={() => selectTemplate(template)}>
+                  {template.exampleImage && <span className="template-card-image"><img src={template.exampleImage} alt={`${template.name} 示例`} /></span>}
+                  <span className="template-card-copy"><strong>{template.name}</strong><small>{template.plan?.goal || template.description || template.body}</small><em>{template.category} · {template.plan ? '修图方案' : '提示词'} · 版本 {template.version}</em></span>
                 </button>
               ))}
             </div>
           )}
         </section>
-        <form className="template-editor" onSubmit={(event) => { event.preventDefault(); void save(); }}>
-          <div className="template-editor-head"><div><strong>{form.id ? '编辑模板' : '创建模板'}</strong></div><div className="template-editor-head-actions">{form.id && <button className="secondary-action compact" type="button" onClick={() => setPreviewTemplate(templateItems.find((template) => template.id === form.id) ?? null)}><Maximize2 size={13} />预览模板</button>}</div></div>
+        {editorOpen && <><div className="template-splitter" role="separator" aria-label="调整模板列表宽度" aria-orientation="vertical" tabIndex={0} onPointerDown={(event) => event.currentTarget.setPointerCapture(event.pointerId)} onPointerMove={resizeBrowser} onKeyDown={(event) => { if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') { event.preventDefault(); setBrowserWidth((width) => Math.max(20, Math.min(80, width + (event.key === 'ArrowLeft' ? -3 : 3)))); } }} /><form className="template-editor" onSubmit={(event) => { event.preventDefault(); void save(); }}>
+          <div className="template-editor-head"><div><strong>{form.id ? '编辑模板' : '创建模板'}</strong></div><div className="template-editor-head-actions">{form.id && <button className="secondary-action compact" type="button" onClick={() => setPreviewTemplate(templateItems.find((template) => template.id === form.id) ?? null)}><Maximize2 size={13} />预览模板</button>}<button className="quiet-button compact" type="button" title="收起编辑区" aria-label="收起编辑区" onClick={() => setEditorOpen(false)}><X size={15} /></button></div></div>
+          <div className="template-mode" role="group" aria-label="模板类型"><button type="button" className={form.plan ? 'is-active' : ''} aria-pressed={!!form.plan} onClick={() => setForm((current) => ({ ...current, plan: current.plan ?? { goal: current.body, allowedChanges: '', preserve: '', review: '' } }))}>修图方案</button><button type="button" className={!form.plan ? 'is-active' : ''} aria-pressed={!form.plan} onClick={() => setForm((current) => ({ ...current, body: current.plan ? formatRetouchPlan(current.plan) : current.body, plan: undefined }))}>自由提示词</button></div>
           <label><span>模板名称</span><input required maxLength={120} value={form.name} placeholder="例如：自然人像 · 清洁背景" onChange={(event) => patchTemplate('name', event.target.value)} /></label>
           <div className="form-grid two-columns"><label><span>分类</span><input required maxLength={100} list="prompt-template-categories" value={form.category} placeholder="输入或创建分类" onChange={(event) => patchTemplate('category', event.target.value)} /><datalist id="prompt-template-categories">{categories.map((category) => <option key={category} value={category} />)}</datalist></label><div className="template-example-picker"><span>示例图</span><div className="template-example-control"><input type="file" accept="image/*" aria-label="选择模板示例图" onChange={(event) => { setExampleImage(event.target.files?.[0]); event.currentTarget.value = ''; }} /><button type="button" className={`template-example-trigger${exampleDropActive ? ' is-drop-target' : ''}`} aria-label={form.exampleImage ? '更换示例图' : '选择模板示例图'} title="选择图片，或从图库拖入" onClick={() => document.querySelector<HTMLInputElement>('.template-example-picker input[type=file]')?.click()} onDragOver={onExampleDragOver} onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setExampleDropActive(false); }} onDrop={onExampleDrop}>{form.exampleImage ? <img src={form.exampleImage} alt="当前示例图" /> : <span className="template-example-empty"><Image size={18} /><span>选择或拖入</span></span>}</button>{form.exampleImage && <button type="button" className="quiet-button compact" aria-label="移除示例图" onClick={() => patchTemplate('exampleImage', '')}><X size={13} /></button>}</div></div></div>
           <label><span>简短描述</span><input required maxLength={2_000} value={form.description} placeholder="说明这段提示词适合解决什么问题" onChange={(event) => patchTemplate('description', event.target.value)} /></label>
-          <div className="template-body-field"><div className="template-body-heading"><label htmlFor="template-body">模板正文</label><div className="template-variable-help"><button type="button" aria-label="查看可用变量说明" aria-describedby="template-variable-popover"><Info size={13} />可用变量</button><div className="template-variable-popover" id="template-variable-popover" role="tooltip"><p>在基于照片的修图流程中，占位符会按当前照片替换。纯文字生图不会替换，请直接填写具体提示词。</p><dl><div><dt>{'{{analysis.summary}}'}</dt><dd>照片分析摘要</dd></div><div><dt>{'{{analysis.generative_actions}}'}</dt><dd>已启用的编辑动作</dd></div><div><dt>{'{{catalog.subjects}}'}</dt><dd>分析识别的画面主体</dd></div><div><dt>{'{{user_instruction}}'}</dt><dd>本次输入的修图要求</dd></div><div><dt>{'{{preservation_rules}}'}</dt><dd>需要保留的内容和特征</dd></div></dl></div></div></div><textarea id="template-body" required value={form.body} onChange={(event) => patchTemplate('body', event.target.value)} /></div>
+          {form.plan ? <div className="template-plan-fields"><div className="template-plan-example-picker"><span>不知道怎么写？套用示例：</span>{retouchPlanExamples.map((example) => <button type="button" key={example.label} onClick={() => { setForm((current) => ({ ...current, plan: { ...example.plan, actionTypes: [...example.plan.actionTypes] } })); setMessage(`已套用“${example.label}”示例，可以继续修改。`); }}>{example.label}</button>)}</div><label><span>想把照片修成什么样？</span><textarea required aria-label="修图目标" value={form.plan.goal} maxLength={4_000} placeholder="用一句话描述希望改变什么。例如：清理背景路人，让人物更突出。" onChange={(event) => patchTemplate('plan', { ...form.plan!, goal: event.target.value })} /></label><details className="template-plan-options"><summary>可选：补充修改边界与检查要求</summary><label><span>哪些地方可以改？</span><textarea aria-label="允许调整" value={form.plan.allowedChanges} maxLength={4_000} placeholder="例如：只调整背景和局部光线，保持原构图。" onChange={(event) => patchTemplate('plan', { ...form.plan!, allowedChanges: event.target.value })} /></label><label><span>哪些内容必须保留？</span><textarea aria-label="必须保留" value={form.plan.preserve} maxLength={4_000} placeholder="例如：人物身份、五官、服装和自然皮肤纹理。" onChange={(event) => patchTemplate('plan', { ...form.plan!, preserve: event.target.value })} /></label><label><span>完成后重点检查什么？</span><textarea aria-label="验收要求" value={form.plan.review} maxLength={4_000} placeholder="例如：检查边缘和纹理，不要出现残影或重复图案。" onChange={(event) => patchTemplate('plan', { ...form.plan!, review: event.target.value })} /></label><div className="template-plan-automation"><strong>自动筛选本图分析建议</strong><small>这些设置会在生成前实际过滤每张照片的建议动作。</small><div className="template-plan-action-types">{retouchActionTypeLabels.map(([type, label]) => <label key={type}><input type="checkbox" checked={form.plan!.actionTypes?.includes(type) ?? false} onChange={(event) => { const current = form.plan!.actionTypes ?? []; const actionTypes = event.target.checked ? [...current, type] : current.filter((item) => item !== type); patchTemplate('plan', { ...form.plan!, actionTypes }); }} /><span>{label}</span></label>)}</div><div className="template-plan-policy-row"><label><span>最低分析把握</span><select aria-label="最低分析把握" value={form.plan.minimumConfidence ?? 0} onChange={(event) => patchTemplate('plan', { ...form.plan!, minimumConfidence: Number(event.target.value) })}><option value={0}>不按把握度过滤</option><option value={0.5}>50% 以上</option><option value={0.7}>70% 以上</option><option value={0.85}>85% 以上</option></select></label><label className="template-plan-risk"><input type="checkbox" checked={form.plan.skipHighRisk ?? false} onChange={(event) => patchTemplate('plan', { ...form.plan!, skipHighRisk: event.target.checked })} /><span>跳过高风险建议</span></label></div></div></details></div> : <div className="template-body-field"><div className="template-body-heading"><label htmlFor="template-body">模板正文</label><div className="template-variable-help"><button type="button" aria-label="查看可用变量说明" aria-describedby="template-variable-popover"><Info size={13} />旧版变量</button><div className="template-variable-popover" id="template-variable-popover" role="tooltip"><p>旧模板中的变量会在基于照片的修图流程中替换。新建修图方案无需填写变量。</p><dl><div><dt>{'{{analysis.summary}}'}</dt><dd>照片分析摘要</dd></div><div><dt>{'{{analysis.generative_actions}}'}</dt><dd>已启用的编辑动作</dd></div><div><dt>{'{{catalog.subjects}}'}</dt><dd>分析识别的画面主体</dd></div><div><dt>{'{{user_instruction}}'}</dt><dd>本次输入的修图要求</dd></div><div><dt>{'{{preservation_rules}}'}</dt><dd>需要保留的内容和特征</dd></div></dl></div></div></div><textarea id="template-body" required value={form.body} onChange={(event) => patchTemplate('body', event.target.value)} /></div>}
           <div className="template-editor-footer"><span role="status">{message}</span>{form.id && <button className="danger-action compact" type="button" onClick={() => void archiveTemplate()}>{archiveCandidate === form.id ? '确认归档' : '归档模板'}</button>}<button className="primary-action compact" type="submit">{form.id ? '保存新版本' : '创建模板'}</button></div>
-        </form>
+        </form></>}
       </div>
-      {previewTemplate && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setPreviewTemplate(null); }}><section className="template-preview-dialog" role="dialog" aria-modal="true" aria-labelledby="template-preview-title"><header><div><span className="dialog-icon"><WandSparkles size={16} /></span><div><h2 id="template-preview-title">{previewTemplate.name}</h2><p>{previewTemplate.category} · 版本 {previewTemplate.version}</p></div></div><IconButton label="关闭模板预览" onClick={() => setPreviewTemplate(null)}><X size={15} /></IconButton></header><div className="template-preview-content">{previewTemplate.exampleImage ? <img className="template-preview-hero" src={previewTemplate.exampleImage} alt={`${previewTemplate.name} 示例图片`} /> : <div className="template-preview-placeholder"><Image size={28} /><span>未设置示例图片</span></div>}<div className="template-preview-meta"><span className="template-preview-category">{previewTemplate.category}</span><span>版本 {previewTemplate.version}</span></div><p className="template-preview-description">{previewTemplate.description || '暂无描述'}</p><div className="template-preview-body"><strong>模板正文</strong><pre>{previewTemplate.body}</pre></div></div><footer><button className="quiet-button" type="button" onClick={() => setPreviewTemplate(null)}>关闭</button><button className="primary-action compact" type="button" onClick={() => { setForm({ id: previewTemplate.id, name: previewTemplate.name, description: previewTemplate.description, category: previewTemplate.category, body: previewTemplate.body, exampleImage: previewTemplate.exampleImage }); setPreviewTemplate(null); }}>编辑模板</button></footer></section></div>}
+      {previewTemplate && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setPreviewTemplate(null); }}><section className="template-preview-dialog" role="dialog" aria-modal="true" aria-labelledby="template-preview-title"><header><div><span className="dialog-icon"><WandSparkles size={16} /></span><div><h2 id="template-preview-title">{previewTemplate.name}</h2><p>{previewTemplate.category} · 版本 {previewTemplate.version}</p></div></div><IconButton label="关闭模板预览" onClick={() => setPreviewTemplate(null)}><X size={15} /></IconButton></header><div className="template-preview-content">{previewTemplate.exampleImage && <img className="template-preview-hero" src={previewTemplate.exampleImage} alt={`${previewTemplate.name} 示例图片`} />}<div className="template-preview-meta"><span className="template-preview-category">{previewTemplate.category}</span><span>版本 {previewTemplate.version}</span></div><p className="template-preview-description">{previewTemplate.description || '暂无描述'}</p><div className="template-preview-body"><strong>{previewTemplate.plan ? '方案指令' : '模板正文'}</strong><pre>{composeGenerationPrompt({ templateBody: previewTemplate.body, plan: previewTemplate.plan, userInstruction: '' })}</pre></div></div><footer><button className="quiet-button" type="button" onClick={() => setPreviewTemplate(null)}>关闭</button><button className="primary-action compact" type="button" onClick={() => { selectTemplate(previewTemplate); setPreviewTemplate(null); }}>编辑模板</button></footer></section></div>}
     </div>
   );
 }

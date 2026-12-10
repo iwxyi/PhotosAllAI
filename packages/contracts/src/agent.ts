@@ -34,6 +34,7 @@ export const agentSessionSchema = z.object({
   turns: z.number(), outputs: z.number(), createdAt: z.number(), updatedAt: z.number(), error: z.string().nullable()
 });
 export type AgentSession = z.infer<typeof agentSessionSchema>;
+export type AgentSessionSummary = Pick<AgentSession, 'id' | 'title' | 'status' | 'source' | 'updatedAt'>;
 export const createAgentSessionSchema = z.object({ assetIds: z.array(z.string().min(1)).max(100_000) }).strict();
 export const agentSessionIdSchema = z.string().uuid();
 export const agentSendSchema = z.object({ sessionId: agentSessionIdSchema, text: z.string().trim().min(1).max(20000), assetIds: z.array(z.string().min(1)).max(100_000).optional() }).strict();

@@ -2,6 +2,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import type { AgentAction, AgentSession } from '@photoallisai/contracts';
@@ -43,6 +44,42 @@ const providerId = '00000000-0000-4000-8000-000000000001';
 const visionProviderId = '00000000-0000-4000-8000-000000000002';
 
 describe('AgentRuntime', () => {
+  it('lists lightweight session summaries and deletes without blocking the event loop on a write lock', async () => {
+    const f = await fixture([]);
+    const summaries = f.runtime.listSummaries();
+    expect(summaries).toEqual([expect.objectContaining({ id: f.session.id, title: f.session.title })]);
+    expect(summaries[0]).not.toHaveProperty('messages');
+    expect(summaries[0]).not.toHaveProperty('calls');
+
+    const blocker = new DatabaseSync(f.db);
+    blocker.exec('BEGIN IMMEDIATE');
+    try {
+      let deleted = false;
+      const deletion = f.runtime.delete(f.session.id).then(() => { deleted = true; });
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(deleted).toBe(false);
+      blocker.exec('ROLLBACK');
+      await deletion;
+      expect(() => f.runtime.get(f.session.id)).toThrow('AGENT_SESSION_NOT_FOUND');
+    } finally {
+      if (blocker.isOpen) {
+        try { blocker.exec('ROLLBACK'); } catch { /* transaction already closed */ }
+        blocker.close();
+      }
+    }
+  });
+  it('refuses to delete a session with an unfinished call', async () => {
+    const f = await fixture([]);
+    const store = new AgentStore(f.db);
+    try {
+      store.save({ ...f.session, calls: [{
+        id: randomUUID(), name: 'runtime.wait', arguments: {}, status: 'waiting',
+        taskIds: [], wakeAt: null, result: null, approved: false, resultIds: []
+      }] });
+      await expect(f.runtime.delete(f.session.id)).rejects.toThrow('AGENT_UNFINISHED');
+      expect(f.runtime.get(f.session.id).calls).toHaveLength(1);
+    } finally { store.close(); }
+  });
   it('keeps a large selected range in the session without putting every ID in a message', async () => {
     const f = await fixture([finish]);
     const assetIds = Array.from({ length: 1200 }, (_, index) => `asset-${index}`);

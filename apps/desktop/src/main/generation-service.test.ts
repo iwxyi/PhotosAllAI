@@ -112,6 +112,13 @@ describe('managed generation results', () => {
   it('finds every active descendant from the primary image without including reference-only results', async () => {
     const { service, directory, closeCatalog } = await fixture(() => ({ data: [{ b64_json: png.toString('base64') }] }));
     const database = new DatabaseSync(path.join(directory, 'catalog.sqlite'));
+    database.exec(`CREATE TABLE assets (
+      id TEXT PRIMARY KEY, content_hash TEXT, removed_at INTEGER, trashed_at INTEGER
+    ); CREATE INDEX assets_content_hash_idx ON assets(content_hash)`);
+    const insertAsset = database.prepare('INSERT INTO assets VALUES (?, ?, NULL, NULL)');
+    insertAsset.run('original-image', 'same-content');
+    insertAsset.run('original-copy', 'same-content');
+    insertAsset.run('unrelated-image', 'other-content');
     const root = 'original-image';
     const childAsset = 'generated-image';
     const referenceAsset = 'reference-only';
@@ -133,8 +140,10 @@ describe('managed generation results', () => {
       add(third, childAsset, 2, [{ kind: 'asset', assetId: childAsset }]);
       add(reference, referenceAsset, 1, [{ kind: 'asset', assetId: referenceAsset }, { kind: 'asset', assetId: root }]);
       add(trashed, root, 2, [{ kind: 'result', resultId: first }], null, Date.now());
-      const families = service.listFamilyPage([root, childAsset, referenceAsset]);
+      const families = service.listFamilyPage([root, 'original-copy', 'unrelated-image', childAsset, referenceAsset]);
       expect(families[root]?.map((result) => result.id)).toEqual([third, second, first]);
+      expect(families['original-copy']?.map((result) => result.id)).toEqual([third, second, first]);
+      expect(families['unrelated-image']).toEqual([]);
       expect(families[childAsset]?.map((result) => result.id)).toEqual([third]);
       expect(families[referenceAsset]?.map((result) => result.id)).toEqual([reference]);
     } finally {

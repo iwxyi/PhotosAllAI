@@ -3,6 +3,7 @@ import { DatabaseSync } from 'node:sqlite';
 
 import {
   promptTemplateSchema,
+  retouchPlanSchema,
   savePromptTemplateInputSchema,
   type PromptTemplate,
   type SavePromptTemplateInput
@@ -14,6 +15,7 @@ type TemplateRow = {
   description: string;
   category: string;
   body: string;
+  plan_json: string | null;
   example_image: string;
   version: number;
   created_at: number;
@@ -62,6 +64,9 @@ export class TemplateService {
     if (!columns.some((column) => column.name === 'example_image')) {
       this.#database.exec("ALTER TABLE prompt_template_versions ADD COLUMN example_image TEXT NOT NULL DEFAULT ''");
     }
+    if (!columns.some((column) => column.name === 'plan_json')) {
+      this.#database.exec('ALTER TABLE prompt_template_versions ADD COLUMN plan_json TEXT');
+    }
     const templateColumns = this.#database.prepare('PRAGMA table_info(prompt_templates)').all() as { name: string }[];
     if (!templateColumns.some((column) => column.name === 'archived_at')) {
       this.#database.exec('ALTER TABLE prompt_templates ADD COLUMN archived_at INTEGER');
@@ -70,7 +75,7 @@ export class TemplateService {
 
   list(): PromptTemplate[] {
     const rows = this.#database.prepare(`
-        SELECT t.id, v.name, v.description, v.category, v.body, v.example_image, v.version,
+        SELECT t.id, v.name, v.description, v.category, v.body, v.plan_json, v.example_image, v.version,
         t.created_at, v.created_at AS updated_at
       FROM prompt_templates t
       JOIN prompt_template_versions v ON v.template_id = t.id
@@ -95,7 +100,7 @@ export class TemplateService {
 
   get(templateId: string): PromptTemplate {
     const row = this.#database.prepare(`
-      SELECT t.id, v.name, v.description, v.category, v.body, v.example_image, v.version,
+      SELECT t.id, v.name, v.description, v.category, v.body, v.plan_json, v.example_image, v.version,
         t.created_at, v.created_at AS updated_at
       FROM prompt_templates t JOIN prompt_template_versions v ON v.template_id = t.id
       WHERE t.id = ? AND t.archived_at IS NULL AND v.version = (
@@ -128,9 +133,9 @@ export class TemplateService {
       }
       this.#database.prepare(`
         INSERT INTO prompt_template_versions (
-          template_id, version, name, description, category, body, example_image, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(id, version, input.name.trim(), input.description.trim(), input.category.trim(), input.body.trim(), exampleImage, now);
+          template_id, version, name, description, category, body, plan_json, example_image, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(id, version, input.name.trim(), input.description.trim(), input.category.trim(), input.body.trim(), input.plan ? JSON.stringify(input.plan) : null, exampleImage, now);
       this.#database.exec('COMMIT');
     } catch (error) {
       this.#database.exec('ROLLBACK');
@@ -143,6 +148,7 @@ export class TemplateService {
       description: input.description.trim(),
       category: input.category.trim(),
       body: input.body.trim(),
+      ...(input.plan ? { plan: input.plan } : {}),
       exampleImage,
       version,
       createdAt: existing?.created_at ?? now,
@@ -157,6 +163,29 @@ export class TemplateService {
     if (result.changes !== 1) throw new Error('TEMPLATE_NOT_FOUND');
   }
 
+  recategorize(from: string, to: string): number {
+    const source = from.trim();
+    const target = to.trim();
+    if (!source || !target || source === target || source.length > 100 || target.length > 100) throw new Error('INVALID_TEMPLATE_CATEGORY');
+    const now = Date.now();
+    this.#database.exec('BEGIN IMMEDIATE');
+    try {
+      const result = this.#database.prepare(`
+        INSERT INTO prompt_template_versions (template_id, version, name, description, category, body, example_id, example_image, plan_json, created_at)
+        SELECT v.template_id, v.version + 1, v.name, v.description, ?, v.body, v.example_id, v.example_image, v.plan_json, ?
+        FROM prompt_templates t JOIN prompt_template_versions v ON v.template_id = t.id
+        WHERE t.archived_at IS NULL AND v.category = ? AND v.version = (
+          SELECT MAX(latest.version) FROM prompt_template_versions latest WHERE latest.template_id = t.id
+        )
+      `).run(target, now, source);
+      this.#database.exec('COMMIT');
+      return Number(result.changes);
+    } catch (error) {
+      this.#database.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
   #toTemplate(row: TemplateRow): PromptTemplate {
     return promptTemplateSchema.parse({
       id: row.id,
@@ -164,6 +193,7 @@ export class TemplateService {
       description: row.description,
       category: row.category,
       body: row.body,
+      ...(row.plan_json ? { plan: retouchPlanSchema.parse(JSON.parse(row.plan_json)) } : {}),
       exampleImage: row.example_image,
       version: row.version,
       createdAt: row.created_at,

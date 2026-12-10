@@ -1,10 +1,11 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { ArrowUp, Bot, ChevronDown, Pause, Play, Send, Square, Trash2, X } from 'lucide-react';
-import type { AgentAskInteraction, AgentSession, GenerationResult } from '@photoallisai/contracts';
+import type { AgentAskInteraction, AgentSession, AgentSessionSummary, GenerationResult } from '@photoallisai/contracts';
 
 const labels: Record<AgentSession['status'], string> = { idle: '就绪', running: '处理中', awaiting_input: '等待补充', awaiting_approval: '等待确认', waiting: '等待结果', paused: '已暂停', completed: '已完成', failed: '执行中断', canceled: '已取消' };
 const toolLabels: Record<string, string> = { 'catalog.read': '读取图片', 'catalog.folders': '读取文件夹', 'providers.list': '选择模型', 'runtime.plan': '安排执行方案', 'vision.inspect': '视觉检查', 'analysis.read': '读取分析', 'generation.read': '读取生成版本', 'metadata.update': '修改图片信息', 'tags.update': '修改标签', 'jobs.submit': '处理图片', 'tasks.read': '检查作业', 'files.move': '移动文件', 'files.remove': '移出图库', 'runtime.wait': '等待' };
 const active = (s: AgentSession | null) => !!s && ['running', 'waiting'].includes(s.status);
+const summarize = (s: AgentSession): AgentSessionSummary => ({ id: s.id, title: s.title, status: s.status, source: s.source, updatedAt: s.updatedAt });
 Object.assign(toolLabels, {
   'scope.request': '选择图片范围', 'scope.replace': '切换图片范围', 'scope.folder': '选择文件夹图片', 'catalog.search': '查找图片', 'catalog.stats': '图库概况', 'tags.list': '读取标签',
   'images.metrics': '本地图片指标', 'images.similar': '比较相似图片', 'images.scan-similar': '全范围相似扫描', 'images.scan-page': '读取分组结果', 'images.scan-members': '读取分组成员', 'images.scan-unavailable': '读取不可读图片', 'images.rank-candidates': '筛选优质候选',
@@ -29,7 +30,7 @@ export function AgentPanel({ selectedIds, photos, launchRequest, onClose, onColl
   onOpenAsset(assetId: string, assetIds: string[]): void;
 }): React.JSX.Element {
   const [session, setSession] = useState<AgentSession | null>(null);
-  const [sessions, setSessions] = useState<AgentSession[]>([]);
+  const [sessions, setSessions] = useState<AgentSessionSummary[]>([]);
   const [text, setText] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -41,6 +42,9 @@ export function AgentPanel({ selectedIds, photos, launchRequest, onClose, onColl
   const [albumNames, setAlbumNames] = useState<Record<string, string>>({});
   const selected = photos.filter((p) => selectedIds.has(p.id)).map((p) => p.id);
   const currentId = useRef<string | null>(null);
+  const deletingId = useRef<string | null>(null);
+  const sessionRef = useRef(session);
+  sessionRef.current = session;
   const consumedLaunch = useRef<string | null>(null);
   const mounted = useRef(true);
   const scroll = useRef<HTMLDivElement>(null);
@@ -59,22 +63,29 @@ export function AgentPanel({ selectedIds, photos, launchRequest, onClose, onColl
   useEffect(() => {
     mounted.current = true;
     let live = true;
-    void window.desktopApi.listAgentSessions().then((items) => {
+    void window.desktopApi.listAgentSessions().then(async (items) => {
       if (!live) return;
       setSessions(items);
       const remembered = localStorage.getItem('agent.session');
       const current = items.find((s) => s.id === remembered) ?? items[0] ?? null;
-      currentId.current = current?.id ?? null; setSession(current);
+      currentId.current = current?.id ?? null;
+      if (current) {
+        const full = await window.desktopApi.getAgentSession(current.id);
+        if (live && currentId.current === full.id) setSession(full);
+      }
     }).catch((e: unknown) => { if (live) setError(String(e)); }).finally(() => { if (live) setInitializing(false); });
     const timer = window.setInterval(() => {
       void window.desktopApi.listAgentSessions().then((items) => {
         if (!live) return;
-        setSessions(items);
-        setSession((current) => {
-          if (!current || current.id !== currentId.current) return current;
-          const updated = items.find((item) => item.id === current.id);
-          return updated && updated.updatedAt > current.updatedAt ? updated : current;
-        });
+        const available = items.filter((item) => item.id !== deletingId.current);
+        setSessions(available);
+        const current = available.find((item) => item.id === currentId.current);
+        if (current && current.updatedAt > (sessionRef.current?.id === current.id ? sessionRef.current.updatedAt : 0)) {
+          void window.desktopApi.getAgentSession(current.id).then((full) => {
+            if (live && currentId.current === full.id) setSession((previous) =>
+              previous?.id === full.id && previous.updatedAt > full.updatedAt ? previous : full);
+          }).catch(() => undefined);
+        }
       }).catch(() => undefined);
     }, 2000);
     return () => { live = false; mounted.current = false; clearInterval(timer); };
@@ -148,7 +159,7 @@ export function AgentPanel({ selectedIds, photos, launchRequest, onClose, onColl
     setBusy(true); setError('');
     try {
       const s = await fn();
-      if (mounted.current) { currentId.current = s.id; localStorage.setItem('agent.session', s.id); followLatest.current = true; setSession(s); setSessions((old) => [s, ...old.filter((x) => x.id !== s.id)]); }
+      if (mounted.current) { currentId.current = s.id; localStorage.setItem('agent.session', s.id); followLatest.current = true; setSession(s); setSessions((old) => [summarize(s), ...old.filter((x) => x.id !== s.id)]); }
     } catch (e) { if (mounted.current) setError(String(e)); }
     finally { if (mounted.current) setBusy(false); }
   };
@@ -160,7 +171,7 @@ export function AgentPanel({ selectedIds, photos, launchRequest, onClose, onColl
       currentId.current = created.id;
       localStorage.setItem('agent.session', created.id);
       setSession(created);
-      setSessions((old) => [created, ...old.filter((item) => item.id !== created.id)]);
+      setSessions((old) => [summarize(created), ...old.filter((item) => item.id !== created.id)]);
       return window.desktopApi.sendAgentMessage({ sessionId: created.id, text: launchRequest.text,
         ...(launchRequest.assetIds.length ? { assetIds: launchRequest.assetIds } : {}) });
     });
@@ -169,7 +180,7 @@ export function AgentPanel({ selectedIds, photos, launchRequest, onClose, onColl
     e.preventDefault(); const instruction = text.trim(); if (!instruction || busy || initializing || active(session)) return;
     void perform(async () => {
       const s = session ?? await window.desktopApi.createAgentSession({ assetIds: selected });
-      currentId.current = s.id; localStorage.setItem('agent.session', s.id); setSession(s); setSessions((old) => [s, ...old.filter((x) => x.id !== s.id)]);
+      currentId.current = s.id; localStorage.setItem('agent.session', s.id); setSession(s); setSessions((old) => [summarize(s), ...old.filter((x) => x.id !== s.id)]);
       const messageAssetIds = selected.length ? selected : s.assetIds;
       const next = await window.desktopApi.sendAgentMessage({ sessionId: s.id, text: instruction, ...(messageAssetIds.length ? { assetIds: messageAssetIds } : {}) }); setText(''); return next;
     });
@@ -181,16 +192,30 @@ export function AgentPanel({ selectedIds, photos, launchRequest, onClose, onColl
   const control = (action: 'pause' | 'resume' | 'cancel' | 'approve' | 'reject', callId?: string) => session && void perform(() => window.desktopApi.controlAgentSession({ sessionId: session.id, action, ...(callId ? { callId } : {}) }));
   const removeSession = async () => {
     if (!session || busy || active(session) || session.calls.some((call) => ['approval', 'executing', 'waiting', 'uncertain'].includes(call.status))) return;
+    const previous = session;
+    const next = sessions.find((item) => item.id !== previous.id && item.source !== 'external') ?? null;
     setBusy(true); setError('');
+    deletingId.current = previous.id;
+    setSessions((items) => items.filter((item) => item.id !== previous.id));
+    currentId.current = next?.id ?? null;
+    if (next) localStorage.setItem('agent.session', next.id);
+    else localStorage.removeItem('agent.session');
+    setSession(null);
+    const nextLoad = next ? window.desktopApi.getAgentSession(next.id).then((full) => {
+      if (mounted.current && currentId.current === full.id) setSession(full);
+    }).catch((error: unknown) => { if (mounted.current) setError(String(error)); }) : Promise.resolve();
     try {
-      await window.desktopApi.deleteAgentSession(session.id);
-      const next = sessions.find((item) => item.id !== session.id && item.source !== 'external') ?? null;
-      setSessions((items) => items.filter((item) => item.id !== session.id));
-      currentId.current = next?.id ?? null;
-      if (next) { localStorage.setItem('agent.session', next.id); setSession(next); }
-      else { localStorage.removeItem('agent.session'); setSession(null); }
-    } catch (e) { setError(String(e)); }
-    finally { setBusy(false); }
+      await window.desktopApi.deleteAgentSession(previous.id);
+      await nextLoad;
+    } catch (e) {
+      if (mounted.current) {
+        currentId.current = previous.id;
+        localStorage.setItem('agent.session', previous.id);
+        setSessions((items) => [summarize(previous), ...items]);
+        setSession(previous);
+        setError(String(e));
+      }
+    } finally { deletingId.current = null; if (mounted.current) setBusy(false); }
   };
   const pending = session?.calls.find((c) => c.status === 'approval' || c.status === 'uncertain');
   const currentCall = session?.calls.find((c) => c.status === 'executing' || c.status === 'waiting');
