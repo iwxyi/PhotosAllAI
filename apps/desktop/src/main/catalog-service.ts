@@ -571,14 +571,17 @@ export class CatalogService {
     if (!first) return null;
     const totalCount = first.total_count;
     const limit = input.limit ?? 200;
+    const backward = input.cursorDirection === 'before';
+    if (backward && !input.cursor) throw new RangeError('A cursor is required for backward catalog paging');
     let start = input.offset ?? 0;
+    let boundary = start;
     if (input.cursor) {
       const row = this.#database.prepare('SELECT ordinal FROM file_workflow_projection_cache WHERE cache_key = ? AND asset_id = ?').get(key, input.cursor.id) as { ordinal: number } | undefined;
       if (!row) return { items: [], totalCount, nextCursor: null, workflowStatus: JSON.parse(first.status_json) };
-      start = input.cursorDirection === 'before' ? Math.max(0, row.ordinal - limit) : row.ordinal + 1;
+      start = backward ? Math.max(0, row.ordinal - limit) : row.ordinal + 1;
+      boundary = backward ? row.ordinal : start;
     }
-    const backward = input.cursorDirection === 'before';
-    const rows = this.#database.prepare(`SELECT asset_json FROM file_workflow_projection_cache WHERE cache_key = ? AND ordinal ${backward ? '<' : '>='} ? ORDER BY ordinal ${backward ? 'DESC' : 'ASC'} LIMIT ?`).all(key, backward && input.cursor ? start + limit : start, limit) as Array<{ asset_json: string }>;
+    const rows = this.#database.prepare(`SELECT asset_json FROM file_workflow_projection_cache WHERE cache_key = ? AND ordinal ${backward ? '<' : '>='} ? ORDER BY ordinal ${backward ? 'DESC' : 'ASC'} LIMIT ?`).all(key, boundary, limit) as Array<{ asset_json: string }>;
     const items = rows.map((row) => JSON.parse(row.asset_json) as CatalogAsset);
     if (backward) items.reverse();
     const edge = backward ? items[0] : items.at(-1);

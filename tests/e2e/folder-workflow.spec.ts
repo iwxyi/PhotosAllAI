@@ -1,8 +1,10 @@
-import { copyFile, mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { _electron as electron, expect, test, type Locator } from '@playwright/test';
 import { CatalogService } from '../../apps/desktop/src/main/catalog-service';
+
+const sourceFor = (source: string) => new RegExp(`^${source.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:\\?v=[^#]+)?$`);
 
 const thumbnailSources = (images: Locator) => images.evaluateAll((elements) => elements.map((element) => {
   const url = new URL((element as HTMLImageElement).src);
@@ -62,11 +64,11 @@ test('configures dynamic workflows, browses stages, and refreshes external outpu
     const previousSource = assets.find((asset) => asset.fileName === 'DSC1.jpg')!.previewUrl.replace('://preview/', '://original/');
     await viewer.locator('.canvas-wrap').focus();
     await page.keyboard.down('Space');
-    await expect(viewer.locator('.base-image')).toHaveAttribute('src', previousSource);
+    await expect(viewer.locator('.base-image')).toHaveAttribute('src', sourceFor(previousSource));
     await expect(stages).toHaveValue(noAiStage!);
     await expect(versionTarget).toHaveValue('no-ai');
     await page.keyboard.up('Space');
-    await expect(viewer.locator('.base-image')).toHaveAttribute('src', currentSource);
+    await expect(viewer.locator('.base-image')).toHaveAttribute('src', sourceFor(currentSource));
     await expect.poll(() => thumbnailSources(viewer.locator('.thumb img'))).toEqual(expect.arrayContaining([colorThumbnail, fallbackThumbnail]));
     const colorTarget = await versionTarget.locator('option').filter({ hasText: '调色' }).getAttribute('value');
     await versionTarget.selectOption(colorTarget!);
@@ -138,6 +140,8 @@ test('shows a matching RAW in version controls and compares the JPEG original ag
   const source = path.join(root, 'photos');
   await mkdir(path.join(userData, 'library'), { recursive: true });
   await mkdir(source, { recursive: true });
+  await mkdir(path.join(userData, 'settings'), { recursive: true });
+  await writeFile(path.join(userData, 'settings', 'app.json'), JSON.stringify({ mergeRawPairs: false }));
   const fixture = path.resolve('apps/desktop/src/renderer/public/demo/portrait.jpg');
   await copyFile(fixture, path.join(source, 'A.jpg'));
   await copyFile(fixture, path.join(source, 'A.dng'));
@@ -161,15 +165,15 @@ test('shows a matching RAW in version controls and compares the JPEG original ag
     await expect(target).toHaveValue('raw');
     await expect(viewer.locator('.version-switcher button').filter({ hasText: 'RAW' })).toBeVisible();
     const rawSource = (await page.evaluate(() => window.desktopApi.listCatalogAssets())).find((asset) => asset.fileName === 'A.dng')!.previewUrl;
-    await expect(viewer.locator('.base-image')).toHaveAttribute('src', rawSource);
+    await expect(viewer.locator('.base-image')).toHaveAttribute('src', sourceFor(rawSource));
     await expect.poll(() => thumbnailSources(viewer.locator('.thumb[data-asset-id] img').first())).toEqual([rawImage]);
     await target.selectOption('stage:original');
     const originalSource = (await page.evaluate(() => window.desktopApi.listCatalogAssets())).find((asset) => asset.fileName === 'A.jpg')!.previewUrl.replace('://preview/', '://original/');
     await viewer.locator('.canvas-wrap').focus();
     await page.keyboard.down('Space');
-    await expect(viewer.locator('.base-image')).toHaveAttribute('src', rawSource);
+    await expect(viewer.locator('.base-image')).toHaveAttribute('src', sourceFor(rawSource));
     await page.keyboard.up('Space');
-    await expect(viewer.locator('.base-image')).toHaveAttribute('src', originalSource);
+    await expect(viewer.locator('.base-image')).toHaveAttribute('src', sourceFor(originalSource));
     await page.keyboard.press('Escape');
     await page.getByRole('treeitem', { name: /photos/ }).click();
     expect(await page.locator('.catalog-card').count()).toBe(3);

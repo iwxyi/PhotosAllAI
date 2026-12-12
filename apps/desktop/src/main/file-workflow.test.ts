@@ -145,6 +145,18 @@ describe('folder workflow matching', () => {
       const reordered = await service.page({ sortBy: 'fileName', sortDirection: 'desc', limit: 20 });
       expect(reordered.totalCount).toBe(80);
       expect(listPage).toHaveBeenCalledTimes(4);
+      const first = await service.page({ sortBy: 'fileName', limit: 5 });
+      const nearStart = first.items[1]!;
+      const beforeNearStart = { sortBy: 'fileName', limit: 20, cursor: { id: nearStart.id, modifiedAt: nearStart.modifiedAt }, cursorDirection: 'before' } as const;
+      const cachedBefore = await service.page(beforeNearStart);
+      expect(cachedBefore.items.map((item) => item.id)).toEqual([first.items[0]!.id]);
+      expect(cachedBefore.nextCursor).toBeNull();
+      const projectionCache = vi.spyOn(catalog, 'readWorkflowProjectionPage').mockReturnValue(null);
+      try {
+        expect(await service.page(beforeNearStart)).toEqual(cachedBefore);
+      } finally {
+        projectionCache.mockRestore();
+      }
     } finally { catalog.close(); }
   });
 

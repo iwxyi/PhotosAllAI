@@ -134,9 +134,10 @@ export class FileWorkflowService {
       const clear = () => { if (this.#projectionInFlight.get(cacheKey) === projection) this.#projectionInFlight.delete(cacheKey); };
       void projection.then(clear, clear);
     }
-    await projection;
+    const built = await projection;
     this.#shutdown.signal.throwIfAborted();
-    return this.#catalog.readWorkflowProjectionPage(cacheKey, input) ?? this.#catalog.listAssetPage(input);
+    // A revision change can prevent publication while this page is being built.
+    return this.#catalog.readWorkflowProjectionPage(cacheKey, input) ?? this.#slicePage(built.items, built.status, input);
   }
 
   #getMembership(config: FileWorkflowConfig, folders: CatalogFolder[], scope: FileWorkflowScope): Promise<WorkflowMembership> {
@@ -246,8 +247,11 @@ export class FileWorkflowService {
   #slicePage(projected: CatalogAsset[], status: CatalogAssetPage['workflowStatus'], input: ListCatalogAssetsInput): CatalogAssetPage {
     if (input.cursorDirection === 'before' && !input.cursor) throw new RangeError('A cursor is required for backward catalog paging');
     const cursorIndex = input.cursor ? projected.findIndex((asset) => asset.id === input.cursor!.id) : -1;
-    const start = input.cursorDirection === 'before' ? Math.max(0, cursorIndex - (input.limit ?? 200)) : input.offset ?? cursorIndex + 1;
-    const items = projected.slice(start, start + (input.limit ?? 200));
+    if (input.cursor && cursorIndex < 0) return { items: [], totalCount: projected.length, nextCursor: null, workflowStatus: status };
+    const limit = input.limit ?? 200;
+    const backward = input.cursorDirection === 'before';
+    const start = backward ? Math.max(0, cursorIndex - limit) : input.cursor ? cursorIndex + 1 : input.offset ?? 0;
+    const items = projected.slice(start, backward ? cursorIndex : start + limit);
     const edge = input.cursorDirection === 'before' ? items[0] : items.at(-1);
     const hasMore = input.cursorDirection === 'before' ? start > 0 : start + items.length < projected.length;
     return { items, totalCount: projected.length, nextCursor: hasMore && edge ? { id: edge.id, modifiedAt: edge.modifiedAt } : null, workflowStatus: status };

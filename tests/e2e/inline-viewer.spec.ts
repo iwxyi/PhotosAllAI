@@ -37,7 +37,7 @@ test('filmstrip selection follows back to the gallery', async () => {
     await expect(viewer.locator('.thumb.is-chosen')).toHaveCount(2);
     await expect(second).toHaveAttribute('aria-selected', 'true');
     await expect(third).toHaveAttribute('aria-selected', 'true');
-    await page.locator('.inspector-tabs').getByRole('button', { name: 'AI', exact: true }).click();
+    await page.locator('.dock-tabbar').getByRole('button', { name: 'AI', exact: true }).click();
     await expect(page.locator('.ai-batch-selection-count')).toHaveText('已选择 2 张');
     await viewer.locator('.canvas-wrap').focus();
     await page.keyboard.press('ArrowLeft');
@@ -191,10 +191,10 @@ test('views gallery and batch images in place and restores source state with Esc
           && document.documentElement.scrollWidth <= window.innerWidth;
       })).toBe(true);
       await page.screenshot({ path: `test-results/inline-viewer-${width}.png` });
-      await expect.poll(() => viewer.locator('.thumb').evaluateAll((elements) => elements.every((element) => {
-        const image = element.querySelector('img');
-        return image && image.naturalHeight > 0 && Math.abs((image.clientWidth / image.clientHeight) - image.naturalWidth / image.naturalHeight) < .025;
-      })) ).toBe(true);
+      await expect.poll(() => viewer.locator('.thumb img:not(.catalog-image-previous)').evaluateAll((images) => (
+        images.length > 0 && images.every((image) => image instanceof HTMLImageElement
+          && image.naturalWidth > 0 && getComputedStyle(image).objectFit === 'contain')
+      ))).toBe(true);
     }
     await page.screenshot({ path: 'test-results/inline-viewer-open.png' });
     expect(await viewer.locator('.thumb img').first().evaluate((element) => getComputedStyle(element).objectFit)).toBe('contain');
@@ -356,7 +356,7 @@ test('views gallery and batch images in place and restores source state with Esc
     const queue = page.locator('.batch-queue-item').first();
     const prompt = queue.locator('textarea');
     await prompt.fill('保留原有构图，改为动漫风');
-    await queue.locator('.batch-queue-source').dblclick();
+    await queue.getByRole('button', { name: /^查看/ }).first().click();
     await expect(viewer).toBeVisible();
     await expect(viewer.locator('.thumb')).toHaveCount(1);
     await page.getByRole('button', { name: '关闭看图', exact: true }).click();

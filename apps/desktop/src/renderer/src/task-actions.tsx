@@ -1,7 +1,7 @@
 import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { ArrowDown, ArrowUp, ChevronRight, FolderOpen, Image, Pause, Play, RotateCcw, Trash2, X } from 'lucide-react';
-import type { DeleteTasksInput, PersistedTask, TaskBatchActionInput } from '@photoallisai/contracts';
+import type { DeleteTasksInput, PersistedTask, TaskBatchActionInput, TaskGroupSummary } from '@photoallisai/contracts';
 
 export const TASKS_CHANGED_EVENT = 'photoallisai:tasks-changed';
 const TaskActionsContext = createContext<{ busy: boolean; remove: (input: DeleteTasksInput) => void; batchAction: (input: TaskBatchActionInput) => void }>({ busy: false, remove: () => undefined, batchAction: () => undefined });
@@ -21,8 +21,10 @@ export function TaskClearButton({ disabled, onClear }: { disabled: boolean; onCl
   return <button className="quiet-button" type="button" disabled={disabled || busy} onClick={onClear}><Trash2 size={13} />清空</button>;
 }
 
-export function TaskActions({ tasks, onOpenViewer, onEditTask, children }: {
-  tasks: PersistedTask[]; onOpenViewer: (id: string, assetIds?: string[]) => void;
+export function TaskActions({ tasks, groups, onOpenViewer, onEditTask, children }: {
+  tasks: PersistedTask[];
+  groups?: TaskGroupSummary[];
+  onOpenViewer: (id: string, assetIds?: string[]) => void;
   onEditTask?: (task: PersistedTask) => void; children: React.ReactNode;
 }) {
   const [menu, setMenu] = useState<{ id: string; x: number; y: number; batch: boolean } | null>(null);
@@ -80,7 +82,10 @@ export function TaskActions({ tasks, onOpenViewer, onEditTask, children }: {
   const queued = tasks.filter((item) => item.status === 'queued');
   const batchKey = (item: PersistedTask) => `${item.kind}:${item.payload.submissionId ?? item.payload.batchId ?? item.id}`;
   const members = task ? tasks.filter((item) => batchKey(item) === batchKey(task)) : [];
-  const hasStatus = (statuses: string[]) => members.some((item) => statuses.includes(item.status));
+  const group = task && menu?.batch ? groups?.find((item) => item.id === batchKey(task)) : undefined;
+  const hasPausableMembers = group ? group.pausable > 0 : members.some((item) => ['queued', 'preparing', 'uploading', 'processing', 'downloading'].includes(item.status));
+  const hasPausedMembers = group ? group.paused > 0 : members.some((item) => item.status === 'paused');
+  const hasCancelableMembers = group ? group.cancelable > 0 : hasPausableMembers || hasPausedMembers || members.some((item) => item.status === 'draft');
   return <TaskActionsContext.Provider value={{ busy, remove, batchAction }}><div className="task-interaction-layer" onContextMenu={(event) => {
     const row = (event.target as Element).closest<HTMLElement>('[data-task-id], [data-task-batch]');
     if (!row || busy) return;
@@ -93,9 +98,9 @@ export function TaskActions({ tasks, onOpenViewer, onEditTask, children }: {
     {menu && task && createPortal(<div ref={menuRef} className="folder-context-menu task-context-menu" role="menu" aria-label={menu.batch ? '批次操作' : '图片任务操作'} style={{ left: menu.x, top: menu.y }} onPointerDown={(event) => event.stopPropagation()} onContextMenu={(event) => event.preventDefault()}>
       {menu.batch ? <>
         <button type="button" role="menuitem" onClick={() => { if (batchElement.current) batchElement.current.open = !batchElement.current.open; setMenu(null); }}>{batchElement.current?.open ? '收起批次' : '展开批次'}</button>
-        {hasStatus(['queued', 'preparing', 'uploading', 'processing', 'downloading']) && <button type="button" role="menuitem" onClick={() => batchAction({ taskId: task.id, action: 'pause' })}><Pause size={14} />暂停批次</button>}
-        {hasStatus(['paused']) && <button type="button" role="menuitem" onClick={() => batchAction({ taskId: task.id, action: 'resume' })}><Play size={14} />恢复暂停项</button>}
-        {hasStatus(['draft', 'queued', 'paused', 'preparing', 'uploading', 'processing', 'downloading']) && <button type="button" role="menuitem" onClick={() => batchAction({ taskId: task.id, action: 'cancel' })}><X size={14} />取消未完成项</button>}
+        {hasPausableMembers && <button type="button" role="menuitem" onClick={() => batchAction({ taskId: task.id, action: 'pause' })}><Pause size={14} />暂停批次</button>}
+        {hasPausedMembers && <button type="button" role="menuitem" onClick={() => batchAction({ taskId: task.id, action: 'resume' })}><Play size={14} />恢复暂停项</button>}
+        {hasCancelableMembers && <button type="button" role="menuitem" onClick={() => batchAction({ taskId: task.id, action: 'cancel' })}><X size={14} />取消未完成项</button>}
         <span className="folder-menu-separator" />
       </> : <>
       {task.assetId && <><button type="button" role="menuitem" onClick={() => { onOpenViewer(task.assetId!, members.flatMap((item) => item.assetId ? [item.assetId] : [])); setMenu(null); }}><Image size={14} />查看图片</button><button type="button" role="menuitem" onClick={() => { void perform(async () => { if (!await window.desktopApi.revealCatalogAsset(task.assetId!)) throw new Error('ASSET_UNAVAILABLE'); }); }}><FolderOpen size={14} />打开原图位置</button><span className="folder-menu-separator" /></>}

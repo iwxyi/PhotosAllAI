@@ -29,14 +29,23 @@ test('gallery defers distant thumbnails and reuses a medium preview when cards g
     await session.send('Emulation.setDeviceMetricsOverride', { width: 1200, height: 800, deviceScaleFactor: 2, mobile: false });
     await page.evaluate(() => localStorage.setItem('photoallisai.thumbnail-size', '100'));
     await page.reload();
-    const cards = page.locator('.catalog-card');
-    await expect(cards).toHaveCount(160);
-    expect(await cards.nth(3).evaluate((card) => {
+    const grid = page.getByRole('listbox', { name: '图库照片' });
+    const cards = grid.locator('.catalog-card');
+    const card = (name: string) => cards.filter({ hasText: name });
+    const scroll = (fraction: number) => grid.evaluate((element, fraction) => {
+      element.scrollTop = (element.scrollHeight - element.clientHeight) * fraction;
+    }, fraction);
+    await expect(grid).toHaveAttribute('data-loaded-count', '160');
+    await expect(grid).toHaveClass(/is-windowed/);
+    expect(await cards.count()).toBeLessThan(160);
+    const landscape = card('000.jpg');
+    const portrait = card('003.jpg');
+    expect(await portrait.evaluate((card) => {
       const frame = card.querySelector<HTMLElement>('.catalog-card-image')!.getBoundingClientRect();
       return frame.width / frame.height;
     })).toBeLessThan(1);
-    const first = cards.first().locator('img');
-    const last = cards.last().locator('img');
+    const first = landscape.locator('img:not(.catalog-image-previous)');
+    const last = card('159.jpg');
     await expect(first).toHaveClass('is-ready');
     await expect(first).toHaveAttribute('src', /photoasset:\/\/thumbnail\//);
     const aheadIndex = await cards.evaluateAll((items) => {
@@ -51,12 +60,12 @@ test('gallery defers distant thumbnails and reuses a medium preview when cards g
     await expect(ahead).toHaveAttribute('src', /photoasset:\/\/thumbnail\//);
     await expect(ahead).toHaveClass('is-ready');
     expect(await ahead.evaluate((image: HTMLImageElement) => image.naturalHeight > image.naturalWidth)).toBe(true);
-    await expect.poll(() => cards.nth(3).evaluate((card) => {
+    await expect.poll(() => portrait.evaluate((card) => {
       const image = card.querySelector<HTMLImageElement>('img:not(.catalog-image-previous)')!;
       const frame = card.querySelector<HTMLElement>('.catalog-card-image')!.getBoundingClientRect();
       return image.naturalHeight > image.naturalWidth && Math.abs(frame.width / frame.height - image.naturalWidth / image.naturalHeight) < .03;
     })).toBe(true);
-    expect(await last.getAttribute('src')).toBeNull();
+    await expect(last).toHaveCount(0);
     await first.evaluate((image) => {
       const mutations: string[] = [];
       (window as unknown as { imageMutations: string[] }).imageMutations = mutations;
@@ -70,18 +79,20 @@ test('gallery defers distant thumbnails and reuses a medium preview when cards g
     expect(await first.evaluate((image: HTMLImageElement) => image.naturalWidth)).toBeGreaterThan(384);
     expect(await first.evaluate((image: HTMLImageElement) => image.naturalWidth)).toBeLessThanOrEqual(2048);
     expect(await page.evaluate(() => (window as unknown as { imageMutations: string[] }).imageMutations.every((value) => value.endsWith('|is-ready') && !value.startsWith('null|')))).toBe(true);
-    expect(await last.getAttribute('src')).toBeNull();
+    await expect(last).toHaveCount(0);
     await page.screenshot({ path: 'test-results/catalog-image-loading.png' });
-    await cards.last().scrollIntoViewIfNeeded();
-    await expect(last).toHaveClass('is-ready');
-    await expect(last).toHaveAttribute('src', /photoasset:\/\/(thumbnail|medium)\//);
-    const opened = cards.nth(80);
-    await opened.scrollIntoViewIfNeeded();
+    await scroll(1);
+    const lastImage = last.locator('img:not(.catalog-image-previous)');
+    await expect(lastImage).toHaveClass('is-ready');
+    await expect(lastImage).toHaveAttribute('src', /photoasset:\/\/(thumbnail|medium)\//);
+    await scroll(0.5);
+    const opened = card('080.jpg');
     await expect(opened.locator('img:not(.catalog-image-previous)')).toHaveClass('is-ready');
+    const openedId = await opened.getAttribute('data-asset-id');
     await opened.dblclick();
     const filmstrip = page.locator('.inline-photo-viewer .filmstrip');
     const selected = filmstrip.locator('.thumb.is-selected');
-    await expect(selected).toHaveAttribute('data-asset-id', await opened.getAttribute('data-asset-id'));
+    await expect(selected).toHaveAttribute('data-asset-id', openedId);
     await expect(selected.locator('img:not(.catalog-image-previous)')).toHaveClass('is-ready');
     expect(await selected.evaluate((element) => {
       const item = element.getBoundingClientRect();
@@ -136,16 +147,10 @@ test('gallery defers distant thumbnails and reuses a medium preview when cards g
     }));
     expect(geometryAfterDecode).toEqual(geometryBeforeDecode);
     const firstMasonryId = await firstMasonryCard.getAttribute('data-asset-id');
-    const firstMasonryElement = await firstMasonryCard.evaluate((element) => {
-      (window as typeof window & { firstMasonryElement?: Element }).firstMasonryElement = element;
-      return element.getAttribute('data-asset-id');
-    });
-    expect(firstMasonryElement).toBe(firstMasonryId);
     await masonry.evaluate((element) => { element.scrollTop = element.scrollHeight; });
-    await expect(masonry.locator(`[data-asset-id="${firstMasonryId}"]`)).toHaveCount(1);
+    await expect(masonry.locator(`[data-asset-id="${firstMasonryId}"]`)).toHaveCount(0);
     await masonry.evaluate((element) => { element.scrollTop = 0; });
     await expect(masonry.locator(`[data-asset-id="${firstMasonryId}"] img:not(.catalog-image-previous)`)).toHaveClass('is-ready');
-    expect(await firstMasonryCard.evaluate((element) => element === (window as typeof window & { firstMasonryElement?: Element }).firstMasonryElement)).toBe(true);
     expect(await firstMasonryCard.locator('img:not(.catalog-image-previous)').evaluate((image: HTMLImageElement) => image.naturalWidth)).toBeGreaterThan(0);
   } finally {
     releaseThumbnailRequests();

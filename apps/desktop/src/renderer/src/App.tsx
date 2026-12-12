@@ -1856,10 +1856,30 @@ type FilmstripMenuOptions = {
 
 function FilmstripMenu({ options, onClose }: { options: FilmstripMenuOptions; onClose: () => void }): React.JSX.Element {
   const [expanded, setExpanded] = useState(false);
+  const submenuRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const submenu = submenuRef.current;
+    if (!expanded || !submenu) return;
+    const menu = submenu.closest('.photo-context-menu');
+    const trigger = submenu.parentElement;
+    if (!menu || !trigger) return;
+    const position = () => {
+      const triggerBounds = trigger.getBoundingClientRect();
+      const right = triggerBounds.right;
+      const left = triggerBounds.left - submenu.offsetWidth;
+      const x = right + submenu.offsetWidth <= window.innerWidth - 8 ? right : left;
+      submenu.style.left = `${Math.max(8, x)}px`;
+      submenu.style.top = `${Math.max(8, Math.min(triggerBounds.top, window.innerHeight - submenu.offsetHeight - 8))}px`;
+    };
+    position();
+    menu.addEventListener('scroll', position);
+    window.addEventListener('resize', position);
+    return () => { menu.removeEventListener('scroll', position); window.removeEventListener('resize', position); };
+  }, [expanded]);
   return <div className="filmstrip-menu-flyout" onMouseEnter={() => setExpanded(true)} onMouseLeave={() => setExpanded(false)}>
     <span className="folder-menu-separator" />
-    <button type="button" role="menuitem" aria-haspopup="menu" aria-expanded={expanded} onClick={() => setExpanded((value) => !value)} onKeyDown={(event) => { if (event.key === 'ArrowRight') { event.preventDefault(); setExpanded(true); } }}><GalleryHorizontalEnd size={14} /><span>胶片带选项</span><ChevronRight className={expanded ? 'is-expanded' : ''} size={14} /></button>
-    {expanded && <div className="filmstrip-submenu" role="menu" aria-label="胶片带选项" onKeyDown={(event) => { if (event.key === 'Escape' || event.key === 'ArrowLeft') { event.preventDefault(); event.stopPropagation(); setExpanded(false); } }}>
+    <button type="button" role="menuitem" aria-haspopup="menu" aria-expanded={expanded} onClick={() => setExpanded(true)} onKeyDown={(event) => { if (event.key === 'ArrowRight') { event.preventDefault(); setExpanded(true); } }}><GalleryHorizontalEnd size={14} /><span>胶片带选项</span><ChevronRight className={expanded ? 'is-expanded' : ''} size={14} /></button>
+    {expanded && <div ref={submenuRef} className="filmstrip-submenu" role="menu" aria-label="胶片带选项" onKeyDown={(event) => { if (event.key === 'Escape' || event.key === 'ArrowLeft') { event.preventDefault(); event.stopPropagation(); setExpanded(false); } }}>
       <div className="filmstrip-submenu-label">显示</div>
       {(['flags', 'ratings', 'names', 'bursts'] as const).map((key) => <button type="button" role="menuitemcheckbox" aria-checked={options.display[key]} key={key} onClick={() => { options.onDisplayChange(key); onClose(); }}><span className="menu-check-slot">{options.display[key] && <Check size={13} />}</span><span>{key === 'flags' ? '显示旗标' : key === 'ratings' ? '显示星级' : key === 'names' ? '显示文件名' : '显示连拍图'}</span></button>)}
       <div className="filmstrip-submenu-label">布局</div>
@@ -3518,7 +3538,7 @@ function TaskBatchGroup({ tasks, photos: providedPhotos, children, onOpenViewer:
     const photo = photos.find((item) => item.id === task.assetId);
     return <div className="task-batch-member" key={task.id}><div className="task-row task-activity-row" data-task-id={task.id}><button className="task-member-preview" data-label-color={photo?.labelColor ?? undefined} type="button" disabled={!photo || !onOpenViewer} onClick={() => { if (photo && onOpenViewer) onOpenViewer(photo.id); }} aria-label={photo ? `预览 ${photo.fileName}` : '任务图片预览'}>{(photo?.thumbnailSrc || photo?.src) ? <img src={photo.thumbnailSrc || photo.src} alt={photo.fileName} /> : <TaskKindIcon kind={task.kind} />}</button><span className="task-title"><strong>{taskImageName(task, photos)}</strong><small>{taskScope(task)}</small></span><span className={`task-state state-${task.status}`}>{taskStage(task)}</span></div>{task.status === 'failed' && ((task.kind === 'analysis' || task.kind === 'collection-analysis') ? <AnalysisFailure code={task.errorCode} taskId={task.id} className="task-analysis-failure" /> : <div className="task-analysis-failure" role="alert">{task.kind === 'export' ? exportFailureMessage(task.errorCode ?? '') : task.kind === 'generation' ? generationFailureMessage(task.errorCode) : '任务执行失败'} <code>{task.errorCode}</code></div>)}<TaskAnalysisResult task={task} /><TaskOutput task={task} photos={photos} batchTasks={tasks} onOpenViewer={openViewer} />{task.kind === 'export' && <ExportActivityReport task={task} />}</div>;
   });
-  return <details ref={detailRef} className={`task-batch-group${compact ? ' is-compact' : ''}`} data-task-ids={tasks.map((task) => task.id).join(' ')} onToggle={(event) => { setOpen(event.currentTarget.open); onOpenChange?.(event.currentTarget.open); }}><summary className="task-batch-summary" data-task-batch={first.id}>{summary}<TaskBatchButtons tasks={tasks} retryable={groupSummary ? groupSummary.failed + groupSummary.canceled > 0 : undefined} /></summary>{open && <div className="task-batch-members">{members()}</div>}</details>;
+  return <details ref={detailRef} className={`task-batch-group${compact ? ' is-compact' : ''}`} data-task-group-id={groupSummary?.id} data-task-ids={tasks.map((task) => task.id).join(' ')} onToggle={(event) => { setOpen(event.currentTarget.open); onOpenChange?.(event.currentTarget.open); }}><summary className="task-batch-summary" data-task-batch={first.id}>{summary}<TaskBatchButtons tasks={tasks} retryable={groupSummary ? groupSummary.retryable > 0 : undefined} /></summary>{open && <div className="task-batch-members">{members()}</div>}</details>;
 }
 
 function TaskBar({ panelVisibility, onTogglePanel, suspended, open, onToggle, onOpenTaskCenter, onOpenViewer: openViewer, tasks, counts, photos }: { panelVisibility: { left: boolean; right: boolean }; onTogglePanel: (side: 'left' | 'right') => void; suspended: boolean; open: boolean; onToggle: () => void; onOpenTaskCenter: () => void; onOpenViewer: OpenTaskViewer; tasks: PersistedTask[] | null; counts?: Pick<TaskPage, 'activeCount' | 'queuedCount' | 'failedCount' | 'pausedCount'>; photos: Photo[] }): React.JSX.Element {
@@ -6875,7 +6895,7 @@ function TaskCenterPage({ onCatalogChanged, onOpenViewer: openViewer, photos: pr
   const photos = useTaskPhotos(taskItems, providedPhotos);
   const [nextTaskCursor, setNextTaskCursor] = useState<TaskGroupPage['nextCursor']>(null);
   const [loadingMoreTasks, setLoadingMoreTasks] = useState(false);
-  const [groupCounts, setGroupCounts] = useState({ all: 0, running: 0, failed: 0, history: 0 });
+  const [groupCounts, setGroupCounts] = useState({ all: 0, running: 0, failed: 0, history: 0, clearable: 0 });
   const operationHistorySignature = useRef('');
   const [fileOperations, setFileOperations] = useState<FileOperationHistoryItem[]>([]);
   const [backgroundFileTasks, setBackgroundFileTasks] = useState<BackgroundFileTask[]>([]);
@@ -6901,7 +6921,7 @@ function TaskCenterPage({ onCatalogChanged, onOpenViewer: openViewer, photos: pr
   const applyTaskPage = (page: TaskGroupPage) => {
     setGroups(page.items);
     setNextTaskCursor(page.nextCursor);
-    setGroupCounts({ all: page.totalCount, running: page.runningCount, failed: page.failedCount, history: page.historyCount });
+    setGroupCounts({ all: page.totalCount, running: page.runningCount, failed: page.failedCount, history: page.historyCount, clearable: page.clearableCount });
   };
   const refresh = async () => {
     const page = await fetchPage();
@@ -7137,6 +7157,10 @@ function TaskCenterPage({ onCatalogChanged, onOpenViewer: openViewer, photos: pr
     + categoryOperations.filter((operation) => ['planned', 'executing', 'compensating', 'undoing'].includes(operation.status)).length
     + categoryBackground.filter((task) => task.status === 'running' || task.status === 'paused').length;
   const failed = groupCounts.failed + categoryOperations.filter((operation) => ['failed', 'partial', 'compensation_failed'].includes(operation.status)).length + categoryBackground.filter((task) => task.status === 'failed').length;
+  const clearable = taskView !== 'running' && (groupCounts.clearable > 0
+    || categoryOperations.some((operation) => ['failed', 'partial', 'compensation_failed'].includes(operation.status)
+      || taskView !== 'failed' && ['completed', 'undone'].includes(operation.status))
+    || categoryBackground.some((task) => task.status === 'failed' || taskView !== 'failed' && task.status === 'completed'));
   const onOpenViewer: OpenTaskViewer = (assetId, assetIds, options) => openViewer(assetId, assetIds, options ?? { target: 'latest-ai' });
   const filteredOperations = categoryOperations.filter((operation) => taskView === 'all' || (taskView === 'running' ? ['planned', 'executing', 'compensating', 'undoing'].includes(operation.status)
     : taskView === 'failed' ? ['failed', 'partial', 'compensation_failed'].includes(operation.status)
@@ -7153,11 +7177,11 @@ function TaskCenterPage({ onCatalogChanged, onOpenViewer: openViewer, photos: pr
     + categoryBackground.filter((task) => task.status === 'completed' || task.status === 'failed').length;
 
   return (
-    <TaskActions tasks={taskItems} onOpenViewer={onOpenViewer} onEditTask={openPromptEditor}>
+    <TaskActions tasks={taskItems} groups={groups} onOpenViewer={onOpenViewer} onEditTask={openPromptEditor}>
     <div className="task-center-page">
       <nav className="task-view-switch" aria-label="筛选任务">{([
         ['all', '全部', visibleTotal], ['running', '运行中', running], ['failed', '失败', failed], ['history', '已结束', ended]
-      ] as const).map(([value, label, count]) => <button type="button" key={value} aria-label={label} aria-pressed={taskView === value} onClick={() => setTaskView(value)}>{label}<span className="task-tab-count">{count}</span></button>)}<div className="task-toolbar-actions"><div className="task-category-switch" role="group" aria-label="任务分类">{([['all', '全部'], ['generation', '生成'], ['file', '文件']] as const).map(([value, label]) => <button key={value} type="button" aria-label={`${label}分类`} aria-pressed={taskCategory === value} onClick={() => setTaskCategory(value)}>{label}</button>)}</div>{(taskView === 'all' || taskView === 'failed') && <button className="quiet-button" type="button" disabled={taskCategory === 'file' || groupCounts.failed === 0} onClick={() => void retryFailedVisibleTasks()}><RotateCcw size={13} />重试</button>}<TaskClearButton disabled={taskView === 'running' || (taskView === 'failed' ? failed === 0 : taskView === 'history' ? ended === 0 : visibleTotal === 0)} onClear={() => void clearFinishedVisibleTasks()} /></div></nav>
+      ] as const).map(([value, label, count]) => <button type="button" key={value} aria-label={label} aria-pressed={taskView === value} onClick={() => setTaskView(value)}>{label}<span className="task-tab-count">{count}</span></button>)}<div className="task-toolbar-actions"><div className="task-category-switch" role="group" aria-label="任务分类">{([['all', '全部'], ['generation', '生成'], ['file', '文件']] as const).map(([value, label]) => <button key={value} type="button" aria-label={`${label}分类`} aria-pressed={taskCategory === value} onClick={() => setTaskCategory(value)}>{label}</button>)}</div>{(taskView === 'all' || taskView === 'failed') && <button className="quiet-button" type="button" disabled={taskCategory === 'file' || groupCounts.failed === 0} onClick={() => void retryFailedVisibleTasks()}><RotateCcw size={13} />重试</button>}<TaskClearButton disabled={!clearable} onClear={() => void clearFinishedVisibleTasks()} /></div></nav>
       {message && <span className="task-feedback" role="status">{message}</span>}
       {editingTaskId && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !editBusy) setEditingTaskId(null); }}><form className="rename-dialog task-prompt-editor" role="dialog" aria-modal="true" aria-labelledby="task-prompt-title" onSubmit={(event) => { event.preventDefault(); void savePrompt(); }}><header><div><span className="dialog-icon"><FilePenLine size={16} /></span><div><h2 id="task-prompt-title">编辑等待任务</h2><p>修改只作用于尚未开始的任务；同批生成数量会安全增减队尾任务。</p></div></div><IconButton label="关闭提示词编辑器" disabled={editBusy} onClick={() => setEditingTaskId(null)}><X size={15} /></IconButton></header><div className="form-grid two-columns"><label className="rename-field"><span>生成模型</span><select aria-label="任务生成模型" value={providerDraft} onChange={(event) => setProviderDraft(event.target.value)}>{generationProfiles.map((profile) => <option key={profile.id} value={profile.id}>{profile.name}</option>)}</select></label><label className="rename-field"><span>生成数量</span><input aria-label="任务生成数量" type="number" min="1" max="20" value={countDraft} onChange={(event) => setCountDraft(Number(event.target.value))} /></label></div><label className="rename-field"><span>提示词模板</span><select aria-label="任务提示词模板" value={templateDraft} disabled={!taskItems.find((item) => item.id === editingTaskId)?.payload.analysisRevisionId} onChange={(event) => void previewTaskTemplate(event.target.value)}><option value="">保留当前通用方案</option>{templates.map((template) => <option key={template.id} value={template.id}>{template.name} · V{template.version}</option>)}</select></label><label className="rename-field"><span>最终生成提示词</span><textarea autoFocus value={promptDraft} maxLength={50_000} onChange={(event) => setPromptDraft(event.target.value)} /></label><footer><span>{promptDraft.length.toLocaleString()} / 50,000</span><div><button className="quiet-button" type="button" disabled={editBusy} onClick={() => setEditingTaskId(null)}>取消</button><button className="primary-action compact" type="submit" disabled={!providerDraft || !promptDraft.trim() || countDraft < 1 || countDraft > 20 || editBusy}>{editBusy ? '保存中…' : '保存修改'}</button></div></footer></form></div>}
       <div className="task-center-scroll">
@@ -7480,13 +7504,26 @@ function TemplatePage(): React.JSX.Element {
   );
 }
 
-function InlinePhotoViewer({ workspace, photo, items, totalCount, onPhotoChange, onClose, resultId, options, onSelectResult, onRemoveResult, onDisplayedFileChange }: { workspace: LibraryWorkspaceProps; photo: Photo; items: Photo[]; totalCount: number; onPhotoChange: (photo: Photo) => void; onClose: () => void; resultId: string | undefined; options: ViewerOpenOptions; onSelectResult: (result: GenerationResult) => void; onRemoveResult: (resultId: string) => void; onDisplayedFileChange?: ((file: ViewerDisplayedFile) => void) | undefined }): React.JSX.Element {
+function InlinePhotoViewer({ workspace, photo: viewedPhoto, items, totalCount, onPhotoChange, onClose, resultId, options, onSelectResult, onRemoveResult, onDisplayedFileChange }: { workspace: LibraryWorkspaceProps; photo: Photo; items: Photo[]; totalCount: number; onPhotoChange: (photo: Photo) => void; onClose: () => void; resultId: string | undefined; options: ViewerOpenOptions; onSelectResult: (result: GenerationResult) => void; onRemoveResult: (resultId: string) => void; onDisplayedFileChange?: ((file: ViewerDisplayedFile) => void) | undefined }): React.JSX.Element {
   const panelRef = useRef<HTMLElement>(null);
-  const displayItems = items.map((item) => photo.workflow && item.workflow?.id === photo.workflow.id ? photo : item);
+  const { availablePhotos: catalogPhotos, onSelectedAssetChange, onSelectionChange } = workspace;
+  const workflows = useMemo(() => {
+    const byId = new Map<string, NonNullable<Photo['workflow']>>();
+    if (viewedPhoto.workflow || items.some((item) => item.workflow)) {
+      for (const item of catalogPhotos) if (item.workflow) byId.set(item.workflow.id, item.workflow);
+    }
+    return byId;
+  }, [catalogPhotos, items, viewedPhoto.workflow]);
+  const refreshWorkflow = (item: Photo) => {
+    const workflow = item.workflow && workflows.get(item.workflow.id);
+    return workflow && workflow !== item.workflow ? { ...item, workflow } : item;
+  };
+  // The viewer keeps the user's stage selection while the catalog refreshes its members.
+  const photo = refreshWorkflow(viewedPhoto);
+  const displayItems = items.map((item) => photo.workflow && item.workflow?.id === photo.workflow.id ? photo : refreshWorkflow(item));
   const [selection, setSelection] = useState<SelectionState>(() => workspace.selection.selectedIds.size
     ? workspace.selection
     : { selectedIds: new Set([photo.id]), anchorId: photo.id, focusId: photo.id });
-  const { availablePhotos: catalogPhotos, onSelectedAssetChange, onSelectionChange } = workspace;
   const catalogIds = useMemo(() => new Set(catalogPhotos.map((item) => item.id)), [catalogPhotos]);
   const selectViewedPhoto = useCallback((next: Photo) => {
     onPhotoChange(next);

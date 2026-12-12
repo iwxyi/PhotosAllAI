@@ -862,6 +862,7 @@ export const taskGroupSummarySchema = z.object({
   total: z.number().int().nonnegative(), completed: z.number().int().nonnegative(),
   active: z.number().int().nonnegative(), queued: z.number().int().nonnegative(),
   paused: z.number().int().nonnegative(), failed: z.number().int().nonnegative(), canceled: z.number().int().nonnegative(),
+  pausable: z.number().int().nonnegative(), cancelable: z.number().int().nonnegative(), retryable: z.number().int().nonnegative(),
   createdAt: z.number().nonnegative(), updatedAt: z.number().nonnegative(), priority: z.number().int().min(0).max(3)
 });
 export type TaskGroupSummary = z.infer<typeof taskGroupSummarySchema>;
@@ -869,6 +870,7 @@ export const taskGroupPageSchema = z.object({
   items: z.array(taskGroupSummarySchema), totalCount: z.number().int().nonnegative(),
   runningCount: z.number().int().nonnegative(), failedCount: z.number().int().nonnegative(),
   historyCount: z.number().int().nonnegative(),
+  clearableCount: z.number().int().nonnegative(),
   nextCursor: taskGroupPageInputSchema.shape.cursor
 });
 export type TaskGroupPage = z.infer<typeof taskGroupPageSchema>;

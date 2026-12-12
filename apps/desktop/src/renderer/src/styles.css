@@ -1886,10 +1886,9 @@ kbd { padding: 1px 5px; color: var(--dim); background: var(--surface-3); border:
 .metadata-context-submenu:hover > summary,
 .metadata-context-submenu:focus-within > summary { color: var(--text); background: var(--surface-3); }
 .filmstrip-menu-flyout { position: relative; }
-.filmstrip-menu-flyout > .filmstrip-submenu { position: absolute; z-index: 120; top: 0; left: 100%; width: max-content; min-width: 220px; margin: 0; padding: 5px; background: var(--surface-4); border: 1px solid var(--line-strong); border-radius: var(--radius-md); box-shadow: var(--shadow-popover); }
+.filmstrip-menu-flyout > .filmstrip-submenu { position: fixed; z-index: 120; width: max-content; min-width: 220px; max-height: calc(100vh - 16px); overflow-y: auto; margin: 0; padding: 5px; background: var(--surface-4); border: 1px solid var(--line-strong); border-radius: var(--radius-md); box-shadow: var(--shadow-popover); }
 .photo-context-menu, .folder-context-menu:has(.metadata-context-submenu) { max-height: none; overflow: visible; }
-.is-left .metadata-context-submenu > .filmstrip-submenu,
-.is-left .filmstrip-menu-flyout > .filmstrip-submenu { right: 100%; left: auto; }
+.is-left .metadata-context-submenu > .filmstrip-submenu { right: 100%; left: auto; }
 .folder-context-menu :focus-visible,
 .batch-context-menu :focus-visible,
 .viewer-zoom-menu :focus-visible,

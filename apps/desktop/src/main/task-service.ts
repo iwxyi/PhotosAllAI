@@ -264,7 +264,10 @@ export class TaskService {
         SUM(CASE WHEN status IN ('queued', 'draft') THEN 1 ELSE 0 END) AS queued,
         SUM(CASE WHEN status = 'paused' THEN 1 ELSE 0 END) AS paused,
         SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed,
-        SUM(CASE WHEN status = 'canceled' THEN 1 ELSE 0 END) AS canceled
+        SUM(CASE WHEN status = 'canceled' THEN 1 ELSE 0 END) AS canceled,
+        SUM(CASE WHEN status IN ('queued', 'preparing', 'uploading', 'processing', 'downloading') THEN 1 ELSE 0 END) AS pausable,
+        SUM(CASE WHEN status IN ('draft', 'queued', 'paused', 'preparing', 'uploading', 'processing', 'downloading') THEN 1 ELSE 0 END) AS cancelable,
+        SUM(CASE WHEN status IN ('failed', 'canceled') AND error_code IS NOT 'GENERATION_RESULT_UNCERTAIN' THEN 1 ELSE 0 END) AS retryable
       FROM tasks WHERE ${category} GROUP BY kind, batch_id
     ), ranked AS (
       SELECT *, CAST(substr(latest_key, 1, 13) AS INTEGER) AS latest_created_at,
@@ -281,23 +284,25 @@ export class TaskService {
       ...(cursor ? [cursor.priority, cursor.priority, cursor.createdAt, cursor.priority, cursor.createdAt, cursor.id] : []), input.limit + 1
     ) as Array<{ id: string; kind: PersistedTask['kind']; batch_id: string; member_count: number; asset_count: number;
       latest_task_id: string; latest_created_at: number; created_at: number; updated_at: number; priority: number;
-      completed: number; active: number; queued: number; paused: number; failed: number; canceled: number }>;
+      completed: number; active: number; queued: number; paused: number; failed: number; canceled: number; pausable: number; cancelable: number; retryable: number }>;
     const pageRows = rows.slice(0, input.limit);
     const firstRows = pageRows.length ? this.#database.prepare(`SELECT * FROM tasks WHERE id IN (${pageRows.map(() => '?').join(',')})`).all(...pageRows.map((row) => row.latest_task_id)) as TaskRow[] : [];
     const firstById = new Map(firstRows.map((row) => [row.id, this.#toTask(row)]));
     const counts = this.#database.prepare(`${grouped} SELECT COUNT(*) AS total,
       SUM(CASE WHEN active + queued > 0 THEN 1 ELSE 0 END) AS running,
       SUM(CASE WHEN failed > 0 THEN 1 ELSE 0 END) AS failed,
-      SUM(CASE WHEN completed + failed + canceled = member_count THEN 1 ELSE 0 END) AS history
-      FROM ranked`).get() as { total: number; running: number | null; failed: number | null; history: number | null };
+      SUM(CASE WHEN completed + failed + canceled = member_count THEN 1 ELSE 0 END) AS history,
+      SUM(CASE WHEN ${input.view === 'running' ? '0' : view} THEN completed + failed + canceled ELSE 0 END) AS clearable
+      FROM ranked`).get() as { total: number; running: number | null; failed: number | null; history: number | null; clearable: number | null };
     const last = rows.length > input.limit ? pageRows.at(-1) : undefined;
     return taskGroupPageSchema.parse({
       items: pageRows.map((row) => ({ id: row.id, kind: row.kind, batchId: row.batch_id, first: firstById.get(row.latest_task_id),
         memberCount: row.member_count, assetCount: row.asset_count, total: row.member_count,
         completed: row.completed, active: row.active, queued: row.queued, paused: row.paused, failed: row.failed, canceled: row.canceled,
+        pausable: row.pausable, cancelable: row.cancelable, retryable: row.retryable,
         createdAt: row.created_at, updatedAt: row.updated_at, priority: row.priority })),
       totalCount: counts.total, runningCount: counts.running ?? 0, failedCount: counts.failed ?? 0,
-      historyCount: counts.history ?? 0,
+      historyCount: counts.history ?? 0, clearableCount: counts.clearable ?? 0,
       nextCursor: last ? { priority: last.priority, createdAt: last.latest_created_at, id: last.id } : null
     });
   }
