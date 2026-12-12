@@ -1,4 +1,4 @@
-import { exportReportSchema, type PersistedTask } from '@photoallisai/contracts';
+import { exportProgressSchema, exportReportSchema, type PersistedTask } from '@photoallisai/contracts';
 
 import { normalizeTaskErrorCode } from './task-error-code';
 
@@ -20,5 +20,6 @@ export function toRendererTask(task: PersistedTask): PersistedTask {
   const payload = { ...task.payload };
   delete payload.destinationDirectory;
   const parsedResult = exportReportSchema.safeParse(task.result);
-  return { ...task, payload, result: parsedResult.success ? parsedResult.data : null, errorCode };
+  const progress = parsedResult.success ? parsedResult : exportProgressSchema.safeParse(task.result);
+  return { ...task, payload, result: progress.success ? progress.data : null, errorCode };
 }

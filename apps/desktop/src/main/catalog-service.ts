@@ -140,13 +140,25 @@ async function* walkImages(root: string, strict = false): AsyncGenerator<string>
   }
 }
 
+type AssetCountQuery = {
+  key: string;
+  version: string;
+  membershipOnly: boolean;
+  sql: string;
+  values: Array<string | number>;
+};
+
 export class CatalogService {
   readonly #database: DatabaseSync;
   readonly #databasePath: string;
   readonly #pendingExternalDirectoryMoves = new Set<string>();
   readonly #requireIndexedDimensions: boolean;
   readonly #countCache = new Map<string, number>();
-  #countCacheVersion = '';
+  readonly #deferredAssetCounts = new Map<string, AssetCountQuery>();
+  #countPending = 0;
+  #countTail: Promise<unknown> = Promise.resolve();
+  #countWorker: Worker | null = null;
+  #closed = false;
   #folderCache: CatalogFolder[] | null = null;
   #folderCacheVersion = 0;
   #mergedFolderCache: CatalogFolder[] | null = null;
@@ -427,6 +439,33 @@ export class CatalogService {
     }
     this.#ensureCreatedDirectories();
     this.#database.exec(`
+      CREATE TABLE IF NOT EXISTS workflow_membership_revision (id INTEGER PRIMARY KEY CHECK(id = 1), revision INTEGER NOT NULL);
+      INSERT OR IGNORE INTO workflow_membership_revision (id, revision) VALUES (1, 0);
+      CREATE TRIGGER IF NOT EXISTS workflow_membership_asset_update AFTER UPDATE OF file_name, extension, size_bytes, modified_at ON assets
+      WHEN OLD.file_name IS NOT NEW.file_name OR OLD.extension IS NOT NEW.extension OR OLD.size_bytes IS NOT NEW.size_bytes OR OLD.modified_at IS NOT NEW.modified_at BEGIN
+        UPDATE workflow_membership_revision SET revision = revision + 1 WHERE id = 1;
+      END;
+      CREATE TRIGGER IF NOT EXISTS workflow_membership_exif_insert AFTER INSERT ON asset_exif BEGIN
+        UPDATE workflow_membership_revision SET revision = revision + 1 WHERE id = 1;
+      END;
+      CREATE TRIGGER IF NOT EXISTS workflow_membership_exif_update AFTER UPDATE OF source_size, source_modified_at, width, height, dimension_version ON asset_exif
+      WHEN OLD.source_size IS NOT NEW.source_size OR OLD.source_modified_at IS NOT NEW.source_modified_at
+        OR (OLD.width > 0) IS NOT (NEW.width > 0) OR (OLD.height > 0) IS NOT (NEW.height > 0) OR OLD.dimension_version IS NOT NEW.dimension_version BEGIN
+        UPDATE workflow_membership_revision SET revision = revision + 1 WHERE id = 1;
+      END;
+      CREATE TRIGGER IF NOT EXISTS workflow_membership_exif_delete AFTER DELETE ON asset_exif BEGIN
+        UPDATE workflow_membership_revision SET revision = revision + 1 WHERE id = 1;
+      END;
+      CREATE TRIGGER IF NOT EXISTS workflow_membership_album_insert AFTER INSERT ON album_assets BEGIN
+        UPDATE workflow_membership_revision SET revision = revision + 1 WHERE id = 1;
+      END;
+      CREATE TRIGGER IF NOT EXISTS workflow_membership_album_delete AFTER DELETE ON album_assets BEGIN
+        UPDATE workflow_membership_revision SET revision = revision + 1 WHERE id = 1;
+      END;
+      CREATE TRIGGER IF NOT EXISTS workflow_membership_album_update AFTER UPDATE OF album_id, asset_id ON album_assets
+      WHEN OLD.album_id IS NOT NEW.album_id OR OLD.asset_id IS NOT NEW.asset_id BEGIN
+        UPDATE workflow_membership_revision SET revision = revision + 1 WHERE id = 1;
+      END;
       CREATE TABLE IF NOT EXISTS folder_tree_revision (id INTEGER PRIMARY KEY CHECK(id = 1), revision INTEGER NOT NULL);
       INSERT OR IGNORE INTO folder_tree_revision (id, revision) VALUES (1, 0);
       CREATE TRIGGER IF NOT EXISTS folder_tree_assets_insert AFTER INSERT ON assets BEGIN
@@ -502,6 +541,9 @@ export class CatalogService {
   }
 
   close(): void {
+    this.#closed = true;
+    void this.#countWorker?.terminate();
+    this.#deferredAssetCounts.clear();
     void this.#nameSortBackfillWorker?.terminate();
     this.#nameSortBackfillWorker = null;
     this.#countCache.clear();
@@ -518,6 +560,11 @@ export class CatalogService {
   }
 
   catalogVersion(): string { return this.#databaseVersion(); }
+
+  workflowMembershipVersion(): string {
+    const row = this.#database.prepare('SELECT revision FROM workflow_membership_revision WHERE id = 1').get() as { revision: number };
+    return `${this.#folderTreeVersion()}:${row.revision}`;
+  }
 
   readWorkflowProjectionPage(key: string, input: ListCatalogAssetsInput): CatalogAssetPage | null {
     const first = this.#database.prepare('SELECT total_count, status_json FROM file_workflow_projection_state WHERE cache_key = ?').get(key) as { total_count: number; status_json: string } | undefined;
@@ -539,7 +586,8 @@ export class CatalogService {
     return { items, totalCount, nextCursor: hasMore && edge ? { id: edge.id, modifiedAt: edge.modifiedAt } : null, workflowStatus: JSON.parse(first.status_json) };
   }
 
-  async saveWorkflowProjection(key: string, items: CatalogAsset[], status: NonNullable<CatalogAssetPage['workflowStatus']>): Promise<void> {
+  async saveWorkflowProjection(key: string, items: CatalogAsset[], status: NonNullable<CatalogAssetPage['workflowStatus']>, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
     const insert = this.#database.prepare('INSERT INTO file_workflow_projection_cache(cache_key, ordinal, asset_id, asset_json, status_json) VALUES (?, ?, ?, ?, ?)');
     const temporaryKey = `${key}:building`;
     const beforeStart = (this.#database.prepare('SELECT total_changes() AS value').get() as { value: number }).value;
@@ -560,6 +608,7 @@ export class CatalogService {
       const after = (this.#database.prepare('SELECT total_changes() AS value').get() as { value: number }).value;
       this.#workflowCacheChanges += after - before;
       await yieldToEventLoop();
+      signal?.throwIfAborted();
     }
     const beforePublish = (this.#database.prepare('SELECT total_changes() AS value').get() as { value: number }).value;
     this.#database.exec('BEGIN IMMEDIATE');
@@ -577,6 +626,17 @@ export class CatalogService {
 
   #folderTreeVersion(): number {
     return (this.#database.prepare('SELECT revision FROM folder_tree_revision WHERE id = 1').get() as { revision: number }).revision;
+  }
+
+  #folderPlanningSize(folderId: string): number {
+    const cached = this.#folderCache?.find((folder) => folder.id === folderId)?.assetCount;
+    if (cached !== undefined) return cached;
+    // The sidebar can read snapshot branches without warming the full tree.
+    const mode = Number(this.#requireIndexedDimensions) * 2;
+    const row = this.#database.prepare(`
+      SELECT asset_count FROM folder_tree_snapshot WHERE mode IN (?, ?) AND id = ? ORDER BY mode LIMIT 1
+    `).get(mode, mode + 1, folderId) as { asset_count: number } | undefined;
+    return row?.asset_count ?? 0;
   }
 
   #readFolderSnapshot(version: number, merged = false): CatalogFolder[] | null {
@@ -621,8 +681,6 @@ export class CatalogService {
   }
 
   #applyIndexedFolderCount(assetId: string): void {
-    this.#database.prepare('DELETE FROM folder_tree_snapshot_state WHERE mode IN (2, 3)').run();
-    if (!this.#folderCache && !this.#mergedFolderCache) return;
     const asset = this.#database.prepare(`
       SELECT assets.folder_id, assets.path, assets.offline_at, assets.extension, folders.path AS root_path
       FROM assets JOIN folders ON folders.id = assets.folder_id
@@ -635,7 +693,21 @@ export class CatalogService {
       const parts = relative.split(path.sep).filter(Boolean);
       for (let depth = 1; depth <= parts.length; depth += 1) ids.push(stableDirectoryId(asset.folder_id, parts.slice(0, depth).join(path.sep)));
     }
+    const version = this.#folderTreeVersion();
+    const updateSnapshot = (mode: number, count: number) => {
+      const state = this.#database.prepare('SELECT revision FROM folder_tree_snapshot_state WHERE mode = ?').get(mode) as { revision: number } | undefined;
+      if (!count || state?.revision !== version) return;
+      const membership = `mode = ? AND id IN (${ids.map(() => '?').join(',')})`;
+      const { total } = this.#database.prepare(`SELECT COUNT(*) AS total FROM folder_tree_snapshot WHERE ${membership}`).get(mode, ...ids) as { total: number };
+      if (total !== ids.length) {
+        this.#database.prepare('DELETE FROM folder_tree_snapshot_state WHERE mode = ?').run(mode);
+        return;
+      }
+      this.#database.prepare(`UPDATE folder_tree_snapshot SET asset_count = asset_count + ?, offline_count = offline_count + ? WHERE ${membership}`)
+        .run(count, asset.offline_at === null ? 0 : count, mode, ...ids);
+    };
     const add = (folders: CatalogFolder[] | null, count: number, merged: boolean) => {
+      if (this.#requireIndexedDimensions) updateSnapshot(merged ? 3 : 2, count);
       if (!folders || count === 0) return;
       const byId = new Map(folders.map((folder) => [folder.id, folder]));
       if (ids.some((id) => !byId.has(id))) {
@@ -661,29 +733,86 @@ export class CatalogService {
     add(this.#mergedFolderCache, isRaw && hasPreview ? 0 : 1, true);
   }
 
-  #countAssets(where: string, values: (string | number)[], indexName?: string, indexedFirst = false): number {
-    const version = this.#databaseVersion();
-    if (this.#countCacheVersion !== version) {
-      this.#countCache.clear();
-      this.#countCacheVersion = version;
-    }
-    const key = JSON.stringify([where, values, indexName, indexedFirst]);
-    const cached = this.#countCache.get(key);
-    if (cached !== undefined) {
-      this.#countCache.delete(key);
-      this.#countCache.set(key, cached);
-      return cached;
-    }
+  #assetCountVersion(membershipOnly: boolean): string {
+    return membershipOnly ? this.workflowMembershipVersion() : this.#databaseVersion();
+  }
+
+  #prepareAssetCount(where: string, values: Array<string | number>, indexName?: string, indexedFirst = false, membershipOnly = false): AssetCountQuery {
+    const version = this.#assetCountVersion(membershipOnly);
     const from = indexedFirst
       ? `asset_exif indexed_dimensions CROSS JOIN assets INDEXED BY sqlite_autoindex_assets_1
           ON assets.id = indexed_dimensions.asset_id AND indexed_dimensions.source_size = assets.size_bytes
           AND indexed_dimensions.source_modified_at = assets.modified_at AND indexed_dimensions.width > 0
           AND indexed_dimensions.height > 0 AND indexed_dimensions.dimension_version = 1`
       : `assets ${indexName ? `INDEXED BY ${indexName}` : ''}`;
-    const row = this.#database.prepare(`SELECT COUNT(*) AS value FROM ${from} ${where}`).get(...values) as { value: number };
-    this.#countCache.set(key, row.value);
+    const sql = `SELECT COUNT(*) AS value FROM ${from} ${where}`;
+    return { key: JSON.stringify([membershipOnly, version, sql, values]), version, membershipOnly, sql, values };
+  }
+
+  #rememberCount(key: string, count: number): number {
+    this.#countCache.delete(key);
+    this.#countCache.set(key, count);
     if (this.#countCache.size > COUNT_CACHE_LIMIT) this.#countCache.delete(this.#countCache.keys().next().value!);
-    return row.value;
+    return count;
+  }
+
+  #countAssets(where: string, values: Array<string | number>, indexName?: string, indexedFirst = false): number {
+    const query = this.#prepareAssetCount(where, values, indexName, indexedFirst);
+    return this.#readAssetCount(query);
+  }
+
+  #readAssetCount(query: AssetCountQuery): number {
+    const cached = this.#countCache.get(query.key);
+    return this.#rememberCount(query.key, cached ?? (this.#database.prepare(query.sql).get(...query.values) as { value: number }).value);
+  }
+
+  #deferAssetCount(query: AssetCountQuery): string {
+    const token = randomUUID();
+    this.#deferredAssetCounts.set(token, query);
+    if (this.#deferredAssetCounts.size > 32) this.#deferredAssetCounts.delete(this.#deferredAssetCounts.keys().next().value!);
+    return token;
+  }
+
+  resolveDeferredAssetCount(token: string): Promise<number | null> {
+    const query = this.#deferredAssetCounts.get(token);
+    this.#deferredAssetCounts.delete(token);
+    if (!query || this.#closed || this.#countPending >= 4) return Promise.resolve(null);
+    ++this.#countPending;
+    const count = this.#countTail.then(async () => {
+      if (this.#closed) return null;
+      // A changed scope cannot reuse a count from this plan. The caller can
+      // repeat with a fresh plan while keeping the already published page.
+      if (query.version !== this.#assetCountVersion(query.membershipOnly)) return null;
+      const cached = this.#countCache.get(query.key);
+      if (cached !== undefined) return cached;
+      const value = this.#databasePath === ':memory:' ? (this.#database.prepare(query.sql).get(...query.values) as { value: number }).value
+        : await this.#countOnWorker(query);
+      if (this.#closed || query.version !== this.#assetCountVersion(query.membershipOnly)) return null;
+      return this.#rememberCount(query.key, value);
+    });
+    this.#countTail = count.catch(() => undefined);
+    return count.finally(() => { this.#countPending -= 1; });
+  }
+
+  #countOnWorker(query: Pick<AssetCountQuery, 'sql' | 'values'>): Promise<number> {
+    const worker = new Worker(`
+      const { parentPort, workerData } = require('node:worker_threads');
+      const { DatabaseSync } = require('node:sqlite');
+      const db = new DatabaseSync(workerData.file, { readOnly: true });
+      try {
+        db.exec('PRAGMA busy_timeout=5000');
+        const validateSmartRegex = (${validateSmartRegex.toString()});
+        db.function('smart_regexp', (pattern, candidate) =>
+          typeof pattern === 'string' && typeof candidate === 'string' && validateSmartRegex(pattern).test(candidate) ? 1 : 0);
+        parentPort.postMessage(db.prepare(workerData.sql).get(...workerData.values).value);
+      } finally { db.close(); }
+    `, { eval: true, workerData: { file: this.#databasePath, sql: query.sql, values: query.values } });
+    this.#countWorker = worker;
+    return new Promise<number>((resolve, reject) => {
+      worker.once('message', resolve);
+      worker.once('error', reject);
+      worker.once('exit', (code) => reject(new Error(`Catalog count worker exited without a result (${code})`)));
+    }).finally(() => { if (this.#countWorker === worker) this.#countWorker = null; });
   }
 
   listAssets(limit = 500): CatalogAsset[] {
@@ -890,7 +1019,7 @@ export class CatalogService {
       } else {
         const absolute = directory ? path.join(directory.rootPath, directory.relativePath) : null;
         pathScopedFolder = true;
-        largePathScopedFolder = (this.#folderCache?.find((folder) => folder.id === input.folderId)?.assetCount ?? 0) >= 50_000;
+        largePathScopedFolder = this.#folderPlanningSize(input.folderId) >= 50_000;
         baseConditions.push('path >= ? AND path < ?');
         baseValues.push(...directoryAssetRange(absolute ?? input.folderId));
       }
@@ -1042,9 +1171,23 @@ export class CatalogService {
     const indexedFirst = this.#requireIndexedDimensions && input.mediaType === 'image' && !input.assetIds && !input.folderId && input.folderIds.length === 0 && !input.tagId && !input.albumId;
     const countConditions = indexedFirst ? baseConditions.filter((condition) => condition !== indexedDimensionsCondition) : baseConditions;
     const countWhere = countConditions.length > 0 ? `WHERE ${countConditions.join(' AND ')}` : '';
-    const totalCount = input.cursor && input.totalCountHint !== undefined
-      ? input.totalCountHint
-      : this.#countAssets(countWhere, baseValues, pathScopedFolder ? 'assets_count_path_idx' : rootFolderScope ? 'assets_count_folder_idx' : undefined, indexedFirst);
+    const hint = input.cursor ? input.totalCountHint : undefined;
+    let countToken: string | undefined;
+    let totalCount: number;
+    if (hint !== undefined) totalCount = hint;
+    else {
+      const membershipOnly = !input.assetIds && !input.tagId && !input.albumId && !input.smartCollection
+        && !input.favoriteOnly && !query && input.minimumRating === null && !input.flags.length && !input.colors.length;
+      const count = this.#prepareAssetCount(countWhere, baseValues, pathScopedFolder ? 'assets_count_path_idx' : rootFolderScope ? 'assets_count_folder_idx' : undefined, indexedFirst, membershipOnly);
+      const cached = this.#countCache.get(count.key);
+      if (input.deferTotalCount && !input.offset && !input.cursor && cached === undefined && hasMore) {
+        totalCount = (input.offset ?? 0) + rows.length;
+        countToken = this.#deferAssetCount(count);
+      } else {
+        const completeFirstPage = input.deferTotalCount && !input.offset && !input.cursor && !hasMore;
+        totalCount = completeFirstPage ? this.#rememberCount(count.key, pageRows.length) : this.#readAssetCount(count);
+      }
+    }
     const edge = backward ? pageRows[0] : pageRows.at(-1);
     const sortValue = edge
       ? input.sortBy === 'fileName'
@@ -1056,6 +1199,7 @@ export class CatalogService {
     return catalogAssetPageSchema.parse({
       items: this.#toAssets(pageRows),
       totalCount,
+      countToken,
       nextCursor: hasMore && edge ? { modifiedAt: edge.modified_at, id: edge.id, ...(sortValue === undefined ? {} : { sortValue }) } : null
     });
   }
@@ -1091,8 +1235,8 @@ export class CatalogService {
       const reductions = new Map<string, { total: number; offline: number }>();
       const idsByPath = new Map<string, string[]>();
       for (const folder of folders) {
-        const folderPath = this.resolveFolderPath(folder.id);
-        if (!folderPath) continue;
+        const directory = this.#directoryLookup.get(folder.id)!;
+        const folderPath = path.join(directory.rootPath, directory.relativePath);
         const ids = idsByPath.get(folderPath) ?? [];
         ids.push(folder.id);
         idsByPath.set(folderPath, ids);
@@ -1193,7 +1337,7 @@ export class CatalogService {
   listFolderNavigation(expandedIds: readonly string[], selectedFolderIds: readonly string[], mergeRawPairs = false): { folders: Array<CatalogFolder & { hasChildren: boolean }>; stale: boolean } {
     const mode = Number(this.#requireIndexedDimensions) * 2 + Number(mergeRawPairs);
     let state = this.#database.prepare('SELECT revision FROM folder_tree_snapshot_state WHERE mode = ?').get(mode) as { revision: number } | undefined;
-    if (!state) {
+    if (!state && !this.#database.prepare('SELECT 1 FROM folder_tree_snapshot WHERE mode = ? LIMIT 1').get(mode)) {
       this.listFolders(mergeRawPairs);
       state = this.#database.prepare('SELECT revision FROM folder_tree_snapshot_state WHERE mode = ?').get(mode) as { revision: number } | undefined;
     }
@@ -1807,8 +1951,9 @@ export class CatalogService {
   listDimensionIndexCandidates(limit = 4, priorityFolderId?: string | null, afterId = '', recentFirst = false): string[] {
     const directory = priorityFolderId ? this.#resolveDirectory(priorityFolderId) : null;
     const pathRange = priorityFolderId ? (directory ? directoryAssetRange(path.join(directory.rootPath, directory.relativePath)) : ['', '']) : null;
+    const usePathIndex = priorityFolderId && this.#folderPlanningSize(priorityFolderId) < 50_000;
     return (this.#database.prepare(`
-      SELECT assets.id FROM assets ${pathRange ? 'INDEXED BY sqlite_autoindex_assets_2' : recentFirst ? 'INDEXED BY assets_modified_at_idx' : 'INDEXED BY sqlite_autoindex_assets_1'}
+      SELECT assets.id FROM assets ${usePathIndex ? 'INDEXED BY sqlite_autoindex_assets_2' : recentFirst ? 'INDEXED BY assets_modified_at_idx' : 'INDEXED BY sqlite_autoindex_assets_1'}
       LEFT JOIN asset_exif indexed_dimensions ON indexed_dimensions.asset_id = assets.id
         AND indexed_dimensions.source_size = assets.size_bytes
         AND indexed_dimensions.source_modified_at = assets.modified_at
@@ -1822,10 +1967,10 @@ export class CatalogService {
     `).all(...(recentFirst ? [afterId, afterId, afterId, afterId] : [afterId]), ...(pathRange ?? []), Math.max(1, Math.min(32, Math.trunc(limit)))) as Array<{ id: string }>).map((row) => row.id);
   }
 
-  countUnindexedDimensions(folderId?: string | null): number {
+  #unindexedDimensionCountQuery(folderId?: string | null): Pick<AssetCountQuery, 'sql' | 'values'> {
     const directory = folderId ? this.#resolveDirectory(folderId) : null;
     const pathRange = folderId ? (directory ? directoryAssetRange(path.join(directory.rootPath, directory.relativePath)) : ['', '']) : null;
-    return (this.#database.prepare(`
+    const sql = `
       SELECT COUNT(*) AS value FROM assets ${pathRange ? 'INDEXED BY sqlite_autoindex_assets_2' : ''}
       LEFT JOIN asset_exif indexed_dimensions ON indexed_dimensions.asset_id = assets.id
         AND indexed_dimensions.source_size = assets.size_bytes
@@ -1833,7 +1978,23 @@ export class CatalogService {
         AND indexed_dimensions.dimension_version = 1
       WHERE assets.removed_at IS NULL AND assets.offline_at IS NULL AND indexed_dimensions.asset_id IS NULL
         ${pathRange ? 'AND assets.path >= ? AND assets.path < ?' : ''}
-    `).get(...(pathRange ?? [])) as { value: number }).value;
+    `;
+    return { sql, values: pathRange ?? [] };
+  }
+
+  countUnindexedDimensions(folderId?: string | null): number {
+    const { sql, values } = this.#unindexedDimensionCountQuery(folderId);
+    return (this.#database.prepare(sql).get(...values) as { value: number }).value;
+  }
+
+  countUnindexedDimensionsInBackground(folderId?: string | null): Promise<number> {
+    const count = this.#countTail.then(() => {
+      if (this.#closed) return 0;
+      if (this.#databasePath === ':memory:') return this.countUnindexedDimensions(folderId);
+      return this.#countOnWorker(this.#unindexedDimensionCountQuery(folderId));
+    });
+    this.#countTail = count.catch(() => undefined);
+    return count;
   }
 
   saveExifDetails(assetId: string, details: FileDetails): void {

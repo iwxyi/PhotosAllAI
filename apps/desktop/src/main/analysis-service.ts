@@ -1,3 +1,4 @@
+import { recordPerformanceElapsed } from './performance-samples';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
@@ -104,6 +105,7 @@ export class AnalysisService {
     });
     if (image.byteLength > 15 * 1024 * 1024) throw new Error('ANALYSIS_IMAGE_TOO_LARGE');
 
+    const providerStarted = performance.now();
     const response = await fetchBounded(`${provider.profile.baseUrl}/chat/completions`, {
       method: 'POST',
       headers: createProviderRequestHeaders(provider.profile.customHeaders, provider.apiKey),
@@ -129,7 +131,7 @@ export class AnalysisService {
       timeoutMs: provider.profile.requestTimeoutMs ?? ANALYSIS_TIMEOUT_MS,
       retryCount: provider.profile.retryCount,
       signal
-    });
+    }).finally(() => recordPerformanceElapsed('analysis-provider', providerStarted));
     if (!response.ok) throw new Error(analysisHttpErrorCode(response.status, response.bytes.toString('utf8')));
     const text = response.bytes.toString('utf8');
     const envelope = parseProviderJson(text);

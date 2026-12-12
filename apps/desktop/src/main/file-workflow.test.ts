@@ -13,6 +13,34 @@ const config = (): FileWorkflowConfig => fileWorkflowConfigSchema.parse({ defaul
 const file = (relativePath: string, namespace = 'root'): WorkflowMatchFile => ({ id: relativePath, relativePath, fileName: path.basename(relativePath), namespace, preset: DEFAULT_FILE_WORKFLOW });
 
 describe('folder workflow matching', () => {
+  it('drains a page waiting on settings and refuses new catalog reads after shutdown starts', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'photo-workflow-shutdown-'));
+    roots.push(root);
+    const catalog = new CatalogService(path.join(root, 'catalog.sqlite'));
+    const service = new FileWorkflowService(path.join(root, 'config.json'), catalog);
+    let resolveSettings!: (value: FileWorkflowConfig) => void;
+    const settings = new Promise<FileWorkflowConfig>((resolve) => { resolveSettings = resolve; });
+    vi.spyOn(service, 'get').mockReturnValue(settings);
+    const read = vi.spyOn(catalog, 'listAssetPage');
+    const pending = service.page({ sortBy: 'fileName' });
+    let stopped = false;
+    const stop = service.stop().then(() => { stopped = true; });
+    const empty = { items: [], totalCount: 0, nextCursor: null };
+    try {
+      await expect(service.page({})).resolves.toEqual(empty);
+      expect(stopped).toBe(false);
+      resolveSettings(config());
+      await expect(pending).resolves.toEqual(empty);
+      await stop;
+      expect(read).not.toHaveBeenCalled();
+    } finally {
+      resolveSettings(config());
+      await stop;
+      catalog.close();
+    }
+    await expect(service.page({})).resolves.toEqual(empty);
+  });
+
   it('associates stages and candidates, keeping roots and projects separate', async () => {
     const files = [file('原图/DSC1.CR3'), file('后期/DSC1-曝光.tiff'), file('美颜/DSC1-美颜.jpg'), file('AI/DSC1-AI-2.png'), file('原图/DSC1.CR3', 'other'), file('other.jpg')];
     const result = await matchWorkflowFilesIsolated(files);
@@ -111,7 +139,11 @@ describe('folder workflow matching', () => {
       expect(additional.items).toHaveLength(20);
       expect(listPage).toHaveBeenCalledTimes(2);
       catalog.updateMetadata({ assetIds: [after.items[0]!.id], rating: 5 });
-      await service.page({ sortBy: 'fileName', limit: 20 });
+      const changedRating = await service.page({ sortBy: 'fileName', limit: 20 });
+      expect(changedRating.totalCount).toBe(80);
+      expect(listPage).toHaveBeenCalledTimes(3);
+      const reordered = await service.page({ sortBy: 'fileName', sortDirection: 'desc', limit: 20 });
+      expect(reordered.totalCount).toBe(80);
       expect(listPage).toHaveBeenCalledTimes(4);
     } finally { catalog.close(); }
   });

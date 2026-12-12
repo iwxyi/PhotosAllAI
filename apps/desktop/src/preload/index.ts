@@ -65,8 +65,11 @@ const api: DesktopApi = {
     ipcRenderer.invoke('workspace.session.save.v1', session) as ReturnType<DesktopApi['saveWorkspaceSession']>,
   listCatalogAssets: () =>
     ipcRenderer.invoke('catalog.assets.list.v1') as ReturnType<DesktopApi['listCatalogAssets']>,
-  listCatalogAssetPage: (input) =>
-    ipcRenderer.invoke('catalog.assets.page.v1', input) as ReturnType<DesktopApi['listCatalogAssetPage']>,
+  reportCatalogTiming: (sample) => ipcRenderer.send('catalog.performance.v1', sample),
+  resolveCatalogAssetCount: (token, diagnosticId) =>
+    ipcRenderer.invoke('catalog.assets.count.v1', token, diagnosticId) as ReturnType<DesktopApi['resolveCatalogAssetCount']>,
+  listCatalogAssetPage: (input, diagnosticId) =>
+    ipcRenderer.invoke('catalog.assets.page.v1', input, diagnosticId) as ReturnType<DesktopApi['listCatalogAssetPage']>,
   listCatalogFolders: (input) =>
     ipcRenderer.invoke('catalog.folders.list.v1', input) as ReturnType<DesktopApi['listCatalogFolders']>,
   listCatalogFolderNavigation: (input) =>
@@ -236,6 +239,8 @@ const api: DesktopApi = {
     ipcRenderer.invoke('generation.result.reveal.v1', resultId) as ReturnType<DesktopApi['revealGenerationResult']>,
   exportGenerationResults: (input) =>
     ipcRenderer.invoke('generation.results.export.v1', input) as ReturnType<DesktopApi['exportGenerationResults']>,
+  getExportTaskReport: (taskId) =>
+    ipcRenderer.invoke('export.report.get.v1', taskId) as ReturnType<DesktopApi['getExportTaskReport']>,
   revealExportDestination: (taskId) =>
     ipcRenderer.invoke('export.destination.reveal.v1', taskId) as ReturnType<DesktopApi['revealExportDestination']>,
   listExportPresets: () => ipcRenderer.invoke('export.presets.list.v1') as ReturnType<DesktopApi['listExportPresets']>,

@@ -72,7 +72,7 @@ describe('XMP metadata synchronization', () => {
       await writeFile(sidecar, '<?xml version="1.0"?><x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/"/></rdf:RDF></x:xmpmeta>');
       await exiftool.write(sidecar, { 'XMP:Rating': 4, 'XMP:Label': 'Blue' } as never, ['-overwrite_original']);
     } finally { await exiftool.end(); }
-    const asset = fixture.catalog.listAssets()[0]!;
+    const asset = fixture.catalog.listAssets().find((item) => item.fileName === 'capture.NEF')!;
 
     await expect(fixture.xmp.importChangedFile(sidecar)).resolves.toBe(1);
     expect(fixture.catalog.listAssets().find((item) => item.id === asset.id)).toMatchObject({ rating: 4, labelColor: 'blue' });

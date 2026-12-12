@@ -23,7 +23,7 @@ test('grouped gallery loads visible pages without collecting the entire folder',
     (asset_id, source_size, source_modified_at, width, height, dimension_version)
     VALUES (?, 1, ?, 1200, 800, 1)`);
   database.exec('BEGIN IMMEDIATE');
-  for (let index = 0; index < 2_500; index += 1) {
+  for (let index = 0; index < 5_000; index += 1) {
     const id = `grouped-${index}`;
     const name = `PHOTO_${String(index).padStart(4, '0')}.jpg`;
     const modifiedAt = Date.UTC(2020, 0, 1);
@@ -45,7 +45,16 @@ test('grouped gallery loads visible pages without collecting the entire folder',
     await page.getByRole('checkbox', { name: '分组:月份', exact: true }).check();
     await page.keyboard.press('Escape');
     await page.getByRole('button', { name: '按月份分组', exact: true }).click();
-    await expect(page.locator('.catalog-toolbar-count')).toContainText('2500 张');
+    const started = performance.now();
+    await page.getByRole('treeitem', { name: /Grouped/ }).click();
+    await expect(page.locator('.catalog-toolbar-count')).toContainText('5000 张');
+    await expect.poll(() => page.evaluate(async () => {
+      const { recentPerformance } = await window.desktopApi.getDiagnosticSnapshot();
+      return recentPerformance?.some((sample) => sample.phase === 'catalog-count'
+        && recentPerformance.some((entry) => entry.id === sample.id && entry.phase === 'catalog-first-card'));
+    })).toBe(true);
+    await expect(gallery.locator('.catalog-card').first()).toBeVisible();
+    console.info(`5,000-photo grouped folder first cards: ${Math.round(performance.now() - started)} ms`);
     await expect.poll(async () => Number(await gallery.getAttribute('data-loaded-count'))).toBe(1_200);
     await page.waitForTimeout(1_000);
     expect(Number(await gallery.getAttribute('data-loaded-count'))).toBe(1_200);

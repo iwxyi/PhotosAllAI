@@ -1181,9 +1181,11 @@ describe('catalog image discovery', () => {
       const asset = catalog.listAssets().find((item) => item.fileName === 'new.jpg')!;
       expect(asset).toBeDefined();
       expect(catalog.countUnindexedDimensions(folder!.id)).toBe(1);
+      await expect(catalog.countUnindexedDimensionsInBackground(folder!.id)).resolves.toBe(1);
       catalog.saveDimensions(asset.id, 2000, 3000);
       expect(catalog.listAssetPage({ folderId: folder!.id }).items[0]?.id).toBe(asset.id);
       expect(catalog.countUnindexedDimensions(folder!.id)).toBe(0);
+      await expect(catalog.countUnindexedDimensionsInBackground(folder!.id)).resolves.toBe(0);
     } finally { catalog.close(); }
   });
 

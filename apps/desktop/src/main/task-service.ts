@@ -22,6 +22,7 @@ import {
   type GenerationResult,
   type ListTaskPageInput,
   type MoveQueuedTaskInput,
+  type ExportProgress,
   type PersistedTask,
   type ResizeQueuedGenerationBatchInput,
   type RetryFailedGenerationTasksInput,
@@ -507,6 +508,15 @@ export class TaskService {
       throw error;
     }
     return this.#get(taskId);
+  }
+
+  reportExportProgress(taskId: string, progress: ExportProgress): void {
+    const completed = progress.succeeded + progress.failed;
+    const fraction = progress.total ? Math.min(0.84, completed / progress.total) : 0;
+    this.#database.prepare(`
+      UPDATE tasks SET progress = MAX(progress, ?), result_json = ?, updated_at = ?
+      WHERE id = ? AND kind = 'export' AND status = 'processing'
+    `).run(fraction, JSON.stringify(progress), Date.now(), taskId);
   }
 
   reportProgress(taskId: string, progress: number, result?: Record<string, unknown>): PersistedTask {

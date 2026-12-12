@@ -1,3 +1,4 @@
+import { recordPerformanceElapsed } from './performance-samples';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { access, copyFile, lstat, mkdir, open, readFile, readdir, realpath, rename, rmdir, stat, unlink, writeFile } from 'node:fs/promises';
@@ -1195,6 +1196,7 @@ async function requestGeneratedImage(
           ? { mime_type: inputs[0]!.mime, data: inputs[0]!.bytes.toString('base64') }
           : inputs.map((input) => ({ mime_type: input.mime, data: input.bytes.toString('base64') })) } : {})
       };
+  const providerStarted = performance.now();
   const response = await fetchBounded(endpoint, {
     method: 'POST',
     headers: {
@@ -1210,7 +1212,7 @@ async function requestGeneratedImage(
     // Replaying this POST without confirmed provider idempotency can charge twice.
     retryCount: 0,
     signal
-  });
+  }).finally(() => recordPerformanceElapsed('generation-provider', providerStarted));
   if (!response.ok) throw new Error(providerHttpError(response.status, response.bytes.toString('utf8')));
   try {
     const payload: unknown = JSON.parse(response.bytes.toString('utf8'));

@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { CatalogService } from './catalog-service';
 
@@ -14,6 +14,37 @@ afterEach(async () => {
 });
 
 describe('large catalog pagination', () => {
+  it('publishes an early page and resolves counts off-thread without caching stale counts', async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), 'photoallisai-deferred-count-'));
+    temporaryDirectories.push(directory);
+    const databasePath = path.join(directory, 'catalog.sqlite');
+    const catalog = new CatalogService(databasePath);
+    const writer = new DatabaseSync(databasePath);
+    try {
+      writer.exec("INSERT INTO folders (id, path, name, imported_at) VALUES ('root', '/fixture/deferred', 'Deferred', 1)");
+      const insert = writer.prepare(`INSERT INTO assets (id, folder_id, path, file_name, extension, size_bytes, modified_at, imported_at)
+        VALUES (?, 'root', ?, ?, '.jpg', 1, 1, 1)`);
+      for (const name of ['a', 'b', 'c', 'd']) insert.run(name, `/fixture/deferred/${name}.jpg`, `${name}.jpg`);
+      const input = { folderId: 'root', limit: 2, deferTotalCount: true };
+      const first = catalog.listAssetPage(input);
+      expect(first.items).toHaveLength(2);
+      expect(first.totalCount).toBe(3);
+      expect(first.countToken).toBeDefined();
+      expect(await catalog.resolveDeferredAssetCount(first.countToken!)).toBe(4);
+      writer.exec('CREATE TABLE unrelated (id INTEGER); INSERT INTO unrelated VALUES (1)');
+      expect(catalog.listAssetPage(input)).toMatchObject({ totalCount: 4, countToken: undefined });
+      writer.exec("UPDATE assets SET offline_at = 1 WHERE id = 'd'");
+      const changed = catalog.listAssetPage(input);
+      expect(changed.countToken).toBeDefined();
+      writer.exec("UPDATE assets SET offline_at = 1 WHERE id = 'c'");
+      expect(await catalog.resolveDeferredAssetCount(changed.countToken!)).toBeNull();
+      expect(catalog.listAssetPage(input)).toMatchObject({ totalCount: 2, nextCursor: null, countToken: undefined });
+    } finally {
+      writer.close();
+      catalog.close();
+    }
+  });
+
   it('shows legacy names immediately and restores natural order after background backfill', async () => {
     const directory = await mkdtemp(path.join(tmpdir(), 'photoallisai-background-sort-'));
     temporaryDirectories.push(directory);
@@ -160,6 +191,41 @@ describe('large catalog pagination', () => {
     catalog.close();
   });
 
+  it('uses a sorted index for a large nested-root scope opened from a disk snapshot', async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), 'photoallisai-snapshot-sort-'));
+    temporaryDirectories.push(directory);
+    const databasePath = path.join(directory, 'catalog.sqlite');
+    const catalog = new CatalogService(databasePath, true);
+    const writer = new DatabaseSync(databasePath);
+    writer.exec(`
+      INSERT INTO folders (id, path, name, imported_at) VALUES
+        ('camera', '/fixture/camera', 'Camera', 1),
+        ('picks', '/fixture/camera/picks', 'Picks', 1);
+      INSERT INTO assets (id, folder_id, path, file_name, name_sort_key, extension, size_bytes, modified_at, imported_at) VALUES
+        ('photo-2', 'camera', '/fixture/camera/photo2.jpg', 'photo2.jpg', '2', '.jpg', 1, 1, 1),
+        ('photo-10', 'picks', '/fixture/camera/picks/photo10.jpg', 'photo10.jpg', '3', '.jpg', 1, 1, 1);
+      INSERT INTO asset_exif (asset_id, source_size, source_modified_at, width, height, dimension_version) VALUES
+        ('photo-2', 1, 1, 1200, 800, 1), ('photo-10', 1, 1, 1200, 800, 1);
+    `);
+    catalog.listFolders(true);
+    catalog.close();
+    // Seed the planner's size estimate without inserting tens of thousands of fixtures.
+    writer.exec("UPDATE folder_tree_snapshot SET asset_count = 60000 WHERE id = 'camera'");
+    writer.close();
+
+    const reopened = new CatalogService(databasePath, true);
+    const prepare = vi.spyOn(DatabaseSync.prototype, 'prepare');
+    try {
+      expect(reopened.listFolderNavigation([], [], true).stale).toBe(false);
+      const page = reopened.listAssetPage({ folderId: 'camera', sortBy: 'fileName', mergeRawPairs: true });
+      expect(page.items.map(({ id }) => id)).toEqual(['photo-2', 'photo-10']);
+      expect(prepare.mock.calls.some(([sql]) => sql.includes('FROM assets INDEXED BY assets_browse_all_natural_name_asc_idx'))).toBe(true);
+    } finally {
+      prepare.mockRestore();
+      reopened.close();
+    }
+  });
+
   it('shows assets and folder counts only after dimensions are indexed', async () => {
     const directory = await mkdtemp(path.join(tmpdir(), 'photoallisai-index-gated-browse-'));
     temporaryDirectories.push(directory);
@@ -178,6 +244,32 @@ describe('large catalog pagination', () => {
     expect(catalog.listFolders().find((folder) => folder.name === 'child')?.assetCount).toBe(1);
     writer.close();
     catalog.close();
+  });
+
+  it('updates saved navigation counts without rebuilding a known folder branch', async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), 'photoallisai-indexed-folder-count-'));
+    temporaryDirectories.push(directory);
+    const databasePath = path.join(directory, 'catalog.sqlite');
+    const catalog = new CatalogService(databasePath, true);
+    const writer = new DatabaseSync(databasePath);
+    writer.exec(`
+      INSERT INTO folders (id, path, name, imported_at) VALUES ('root', '/fixture/library', 'Library', 1);
+      INSERT INTO assets (id, folder_id, path, file_name, extension, size_bytes, modified_at, imported_at) VALUES
+        ('known', 'root', '/fixture/library/child/known.jpg', 'known.jpg', '.jpg', 1, 1, 1),
+        ('pending', 'root', '/fixture/library/child/pending.jpg', 'pending.jpg', '.jpg', 1, 1, 1);
+    `);
+    writer.close();
+    catalog.saveDimensions('known', 1200, 800);
+    expect(catalog.listFolders(true).find((folder) => folder.name === 'child')?.assetCount).toBe(1);
+    catalog.close();
+
+    const reopened = new CatalogService(databasePath, true);
+    try {
+      reopened.saveDimensions('pending', 1200, 800);
+      const navigation = reopened.listFolderNavigation(['root'], [], true);
+      expect(navigation.stale).toBe(false);
+      expect(navigation.folders.map(({ assetCount }) => assetCount)).toEqual([2, 2]);
+    } finally { reopened.close(); }
   });
 
   it('keeps the folder tree cached across EXIF and unrelated database writes', async () => {

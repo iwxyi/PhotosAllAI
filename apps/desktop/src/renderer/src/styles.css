@@ -335,6 +335,7 @@ kbd { padding: 1px 5px; color: var(--dim); background: var(--surface-3); border:
 .catalog-grid.is-windowed { grid-auto-rows: auto; }
 .catalog-grid.is-windowed:not(.catalog-masonry):not(.catalog-justified) > .catalog-card { height: var(--virtual-row-height); }
 .catalog-grid.is-windowed > .catalog-grid-spacer { grid-column: 1 / -1; min-width: 0; pointer-events: none; }
+.catalog-grid.is-initial-layout-pending { visibility: hidden; }
 .catalog-grid > .catalog-photo-group { grid-column: 1 / -1; box-sizing: border-box; height: 42px; margin: 0; }
 .catalog-grid.is-grouped > .catalog-photo-group:first-child,
 .catalog-grid.is-grouped > .catalog-photo-group.is-first-group { margin-top: 0; }

@@ -5,7 +5,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { nativeImage } from 'electron';
 
-import { exportReportSchema, type ExportPreset, type ExportReport } from '@photoallisai/contracts';
+import { exportReportSchema, type ExportPreset, type ExportProgress, type ExportReport } from '@photoallisai/contracts';
 
 interface ResultResolver {
   resolveResultFile(resultId: string): string | null;
@@ -80,6 +80,12 @@ export class ExportService {
         status TEXT NOT NULL,
         PRIMARY KEY (run_id, result_id)
       );
+      CREATE TABLE IF NOT EXISTS export_run_failures (
+        run_id TEXT NOT NULL REFERENCES export_runs(id) ON DELETE CASCADE,
+        result_id TEXT NOT NULL,
+        error_code TEXT NOT NULL,
+        PRIMARY KEY (run_id, result_id)
+      );
     `);
     const runColumns = this.#database.prepare('PRAGMA table_info(export_runs)').all() as { name: string }[];
     if (!runColumns.some((column) => column.name === 'request_hash')) {
@@ -97,7 +103,7 @@ export class ExportService {
     preset?: ExportPreset,
     signal?: AbortSignal,
     requestedRunId?: string,
-    onProgress?: (report: ExportReport) => void
+    onProgress?: (progress: ExportProgress) => void
   ): Promise<ExportReport> {
     signal?.throwIfAborted();
     const destinationDirectory = await realpath(requestedDirectory);
@@ -110,10 +116,14 @@ export class ExportService {
     this.#openRun(id, destinationDirectory, requestHash);
     const completedFiles = await this.#recoverCompletedFiles(id, destinationDirectory);
     const failures: ExportReport['failures'] = [];
-    const reportProgress = () => {
-      const report = this.#persistRun(id, 'running', uniqueIds, completedFiles, failures, false);
-      onProgress?.(report);
+    const writeFailure = this.#database.prepare('INSERT INTO export_run_failures (run_id, result_id, error_code) VALUES (?, ?, ?)');
+    const recordFailure = (resultId: string, errorCode: string) => {
+      writeFailure.run(id, resultId, errorCode);
+      failures.push({ resultId, errorCode });
     };
+    const reportProgress = () => onProgress?.({
+      id, total: uniqueIds.length, succeeded: completedFiles.size, failed: failures.length, canceled: false
+    });
     reportProgress();
 
     for (const resultId of uniqueIds) {
@@ -121,7 +131,7 @@ export class ExportService {
       if (completedFiles.has(resultId)) continue;
       const sourcePath = this.#results.resolveResultFile(resultId);
       if (!sourcePath) {
-        failures.push({ resultId, errorCode: 'EXPORT_RESULT_NOT_FOUND' });
+        recordFailure(resultId, 'EXPORT_RESULT_NOT_FOUND');
         reportProgress();
         continue;
       }
@@ -137,10 +147,7 @@ export class ExportService {
         }
       } catch (error) {
         if (signal?.aborted) break;
-        failures.push({
-          resultId,
-          errorCode: toExportErrorCode(error)
-        });
+        recordFailure(resultId, toExportErrorCode(error));
       }
       reportProgress();
     }
@@ -156,6 +163,20 @@ export class ExportService {
     );
   }
 
+  readReport(id: string, resultIds: readonly string[], canceled = false): ExportReport | null {
+    const run = this.#database.prepare('SELECT status, report_json FROM export_runs WHERE id = ?').get(id) as { status: string; report_json: string } | undefined;
+    if (!run) return null;
+    if (run.status !== 'running') return exportReportSchema.parse(JSON.parse(run.report_json));
+    const completed = this.#database.prepare("SELECT result_id, file_name FROM export_run_items WHERE run_id = ? AND status = 'completed'")
+      .all(id) as Array<{ result_id: string; file_name: string }>;
+    const failures = this.#database.prepare('SELECT result_id AS resultId, error_code AS errorCode FROM export_run_failures WHERE run_id = ? ORDER BY rowid')
+      .all(id) as ExportReport['failures'];
+    // Older runs stored live failures in the report itself.
+    const legacy = run.report_json === '{}' ? null : exportReportSchema.safeParse(JSON.parse(run.report_json));
+    return buildExportReport(id, [...new Set(resultIds)], new Map(completed.map((item) => [item.result_id, item.file_name])),
+      legacy?.success ? legacy.data.failures : failures, canceled);
+  }
+
   #openRun(id: string, destinationDirectory: string, requestHash: string): void {
     const existing = this.#database.prepare('SELECT destination_path, request_hash FROM export_runs WHERE id = ?')
       .get(id) as { destination_path: string; request_hash: string | null } | undefined;
@@ -168,9 +189,17 @@ export class ExportService {
       `).run(id, destinationDirectory, requestHash, Date.now());
       return;
     }
-    this.#database.prepare(`
-      UPDATE export_runs SET request_hash = ?, status = 'running', completed_at = NULL WHERE id = ?
-    `).run(requestHash, id);
+    this.#database.exec('BEGIN IMMEDIATE');
+    try {
+      this.#database.prepare(`
+        UPDATE export_runs SET request_hash = ?, status = 'running', report_json = '{}', completed_at = NULL WHERE id = ?
+      `).run(requestHash, id);
+      this.#database.prepare('DELETE FROM export_run_failures WHERE run_id = ?').run(id);
+      this.#database.exec('COMMIT');
+    } catch (error) {
+      this.#database.exec('ROLLBACK');
+      throw error;
+    }
   }
 
   async #recoverCompletedFiles(id: string, destinationDirectory: string): Promise<Map<string, string>> {
@@ -254,31 +283,37 @@ export class ExportService {
 
   #persistRun(
     id: string,
-    status: 'running' | 'completed' | 'partial' | 'canceled',
+    status: 'completed' | 'partial' | 'canceled',
     resultIds: readonly string[],
     completedFiles: ReadonlyMap<string, string>,
     failures: ExportReport['failures'],
     canceled: boolean
   ): ExportReport {
-    const files = resultIds.flatMap((resultId) => {
-      const fileName = completedFiles.get(resultId);
-      return fileName ? [{ resultId, fileName }] : [];
-    });
-    const report = exportReportSchema.parse({
-      id,
-      canceled,
-      total: resultIds.length,
-      succeeded: files.length,
-      failed: failures.length,
-      files,
-      failures
-    });
-    const updated = this.#database.prepare(`
-      UPDATE export_runs SET status = ?, report_json = ?, completed_at = ? WHERE id = ?
-    `).run(status, JSON.stringify(report), status === 'running' ? null : Date.now(), id);
-    if (updated.changes !== 1) throw new Error('EXPORT_RUN_LOST');
+    const report = buildExportReport(id, resultIds, completedFiles, failures, canceled);
+    this.#database.exec('BEGIN IMMEDIATE');
+    try {
+      const updated = this.#database.prepare(`
+        UPDATE export_runs SET status = ?, report_json = ?, completed_at = ? WHERE id = ?
+      `).run(status, JSON.stringify(report), Date.now(), id);
+      if (updated.changes !== 1) throw new Error('EXPORT_RUN_LOST');
+      this.#database.prepare('DELETE FROM export_run_failures WHERE run_id = ?').run(id);
+      this.#database.exec('COMMIT');
+    } catch (error) {
+      this.#database.exec('ROLLBACK');
+      throw error;
+    }
     return report;
   }
+}
+
+function buildExportReport(id: string, resultIds: readonly string[], completedFiles: ReadonlyMap<string, string>, failures: ExportReport['failures'], canceled: boolean): ExportReport {
+  const files = resultIds.flatMap((resultId) => {
+    const fileName = completedFiles.get(resultId);
+    return fileName ? [{ resultId, fileName }] : [];
+  });
+  return exportReportSchema.parse({
+    id, canceled, total: resultIds.length, succeeded: files.length, failed: failures.length, files, failures
+  });
 }
 
 async function prepareWithPreset(

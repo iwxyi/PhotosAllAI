@@ -48,7 +48,8 @@ test('catalog cards keep thumbnail-sized placeholders during startup', async () 
       localStorage.setItem('photoallisai.thumbnail-size', '420');
     });
     await page.reload();
-    await expect(page.locator('.catalog-card')).toHaveCount(6);
+    await expect(page.locator('.catalog-grid')).toHaveAttribute('data-loaded-count', '6');
+    await expect(page.locator('.catalog-card').first()).toBeVisible();
     const zoomedSamples = await page.evaluate(() => (window as typeof window & { catalogLayoutSamples: Array<{ viewport: number; imageHeight: number; cardHeight: number }> }).catalogLayoutSamples);
     expect(zoomedSamples.length).toBeGreaterThan(0);
     expect(zoomedSamples.every((sample) => sample.imageHeight <= Math.max(100, sample.viewport * .55) + 1)).toBe(true);

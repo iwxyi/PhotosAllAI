@@ -26,14 +26,14 @@ export function layoutJustified<T>({ groups, grouped, width, targetHeight, viewp
       headings.push({ key: group.key, title: group.title, count: group.items.length, top: top + 8 });
       top += 54;
     }
-    let row: T[] = [];
+    let row: Array<{ item: T; ratio: number }> = [];
     let sum = 0;
     const flush = (last: boolean) => {
       if (!row.length) return;
       const fit = (width - gap * (row.length - 1)) / sum;
       const height = Math.min(last ? targetHeight : targetHeight * 1.35, fit, Math.max(100, viewportHeight * .55));
-      for (const item of row) sizes[id(item)] = { width: height * ratio(item), height };
-      rows.push({ start: index, end: index + row.length, top, height: height + Math.max(...row.map(metadataHeight)) });
+      for (const entry of row) sizes[id(entry.item)] = { width: height * entry.ratio, height };
+      rows.push({ start: index, end: index + row.length, top, height: height + Math.max(...row.map((entry) => metadataHeight(entry.item))) });
       index += row.length;
       top += rows.at(-1)!.height + gap;
       row = [];
@@ -42,7 +42,7 @@ export function layoutJustified<T>({ groups, grouped, width, targetHeight, viewp
     for (const item of group.items) {
       const itemRatio = ratio(item);
       if (row.length && (sum + itemRatio) * targetHeight + gap * row.length > width) flush(false);
-      row.push(item);
+      row.push({ item, ratio: itemRatio });
       sum += itemRatio;
     }
     flush(true);

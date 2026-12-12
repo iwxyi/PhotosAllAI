@@ -1,10 +1,12 @@
-import { link, mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
+import { link, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type * as inspectorModule from 'node:inspector';
 import { DatabaseSync } from 'node:sqlite';
 import { _electron as electron, expect, test } from '@playwright/test';
 
+import { naturalSortKey } from '../../packages/domain/src/natural-sort';
 import { CatalogService } from '../../apps/desktop/src/main/catalog-service';
 
 const count = Number(process.env.PHOTOALLISAI_PERF_COUNT ?? 1_000);
@@ -15,6 +17,8 @@ const rendererLoadTo = Number(process.env.PHOTOALLISAI_PERF_RENDERER_LOAD_TO ?? 
 const viewMode = process.env.PHOTOALLISAI_PERF_VIEW ?? 'grid';
 const mixedMedia = process.env.PHOTOALLISAI_PERF_MIXED_MEDIA === '1';
 const sustainedCycles = Number(process.env.PHOTOALLISAI_PERF_CYCLES ?? 0);
+const desktopRequire = createRequire(path.resolve('apps/desktop/package.json'));
+const { imageSize } = desktopRequire('image-size') as { imageSize: (bytes: Uint8Array) => { width: number; height: number } };
 const source = path.resolve('apps/desktop/src/renderer/public/demo/portrait.jpg');
 const mixedSources = [
   'test_data/2025.09.14 苏州旗袍-茹意、33/33-园林/833A1252.jpeg',
@@ -37,7 +41,10 @@ test('measures real catalog image scrolling', async () => {
   try {
     await mkdir(media, { recursive: true });
     const sources = mixedMedia ? mixedSources : [source];
-    const sourceSizes = await Promise.all(sources.map(async (file) => (await stat(file)).size));
+    const sourceMetadata = await Promise.all(sources.map(async (file) => {
+      const [metadata, bytes] = await Promise.all([stat(file), readFile(file)]);
+      return { size: metadata.size, modifiedAt: Math.trunc(metadata.mtimeMs), ...imageSize(bytes) };
+    }));
     const databasePath = path.join(userData, 'library', 'catalog.sqlite');
     await mkdir(path.dirname(databasePath), { recursive: true });
     new CatalogService(databasePath).close();
@@ -45,9 +52,11 @@ test('measures real catalog image scrolling', async () => {
     database.prepare('INSERT INTO folders (id, path, name, imported_at) VALUES (?, ?, ?, ?)')
       .run('perf-media', media, 'Perf Media', 1);
     const insert = database.prepare(`
-      INSERT INTO assets (id, folder_id, path, file_name, extension, size_bytes, modified_at, imported_at)
-      VALUES (?, 'perf-media', ?, ?, ?, ?, ?, 1)
+      INSERT INTO assets (id, folder_id, path, file_name, name_sort_key, extension, size_bytes, modified_at, imported_at)
+      VALUES (?, 'perf-media', ?, ?, ?, ?, ?, ?, 1)
     `);
+    const insertDimensions = database.prepare(`INSERT INTO asset_exif
+      (asset_id, source_size, source_modified_at, width, height, dimension_version) VALUES (?, ?, ?, ?, ?, 1)`);
     database.exec('BEGIN IMMEDIATE');
     for (let index = 0; index < count; index += 1) {
       const sample = index % sources.length;
@@ -55,7 +64,10 @@ test('measures real catalog image scrolling', async () => {
       const name = `PHOTO_${String(index).padStart(6, '0')}${extension}`;
       const file = path.join(media, name);
       await link(sources[sample]!, file);
-      insert.run(index.toString(16).padStart(32, '0'), file, name, extension, sourceSizes[sample]!, Date.UTC(2020, 0, 1) + index * 1000);
+      const id = index.toString(16).padStart(32, '0');
+      const { size, modifiedAt, width, height } = sourceMetadata[sample]!;
+      insert.run(id, file, name, naturalSortKey(name), extension, size, modifiedAt);
+      insertDimensions.run(id, size, modifiedAt, width, height);
     }
     database.exec('COMMIT');
     database.close();
@@ -85,7 +97,7 @@ test('measures real catalog image scrolling', async () => {
     }
     const firstScreenMs = Math.round(performance.now() - started);
     const beforeScroll = await page.evaluate(async () => window.desktopApi.getDiagnosticSnapshot());
-    console.log(JSON.stringify({ count, viewMode, mixedMedia, sources: sources.map((file, index) => ({ file, bytes: sourceSizes[index] })), phase: 'before-scroll', firstScreenMs, cache: beforeScroll.cache, catalogWatcher: beforeScroll.catalogWatcher }));
+    console.log(JSON.stringify({ count, viewMode, mixedMedia, sources: sources.map((file, index) => ({ file, bytes: sourceMetadata[index]?.size })), phase: 'before-scroll', firstScreenMs, cache: beforeScroll.cache, catalogWatcher: beforeScroll.catalogWatcher }));
     if (abortProbe) {
       const probe = await page.evaluate(async () => {
         const requests = Array.from({ length: 50 }, (_, index) => {

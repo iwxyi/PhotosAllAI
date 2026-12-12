@@ -40,7 +40,7 @@ test('legacy portrait generation has portrait geometry from the first visible fr
     await page.addInitScript(() => {
       (window as typeof window & { visibleRatios: number[] }).visibleRatios = [];
       const sample = () => {
-        const grid = document.querySelector<HTMLElement>('.catalog-grid');
+        const grid = document.querySelector<HTMLElement>('.catalog-masonry');
         const frame = grid?.querySelector<HTMLElement>('.catalog-card-image');
         if (grid && frame && getComputedStyle(grid).visibility !== 'hidden') {
           const rect = frame.getBoundingClientRect();
@@ -57,7 +57,7 @@ test('legacy portrait generation has portrait geometry from the first visible fr
     await expect(card.locator('img:not(.catalog-image-previous)')).toHaveClass('is-ready');
     const visibleRatios = await page.evaluate(() => (window as typeof window & { visibleRatios: number[] }).visibleRatios);
     expect(visibleRatios.length).toBeGreaterThan(0);
-    expect(visibleRatios.every((ratio) => ratio < 1)).toBe(true);
+    expect(visibleRatios.filter((ratio) => ratio >= 1)).toEqual([]);
     const persisted = await page.evaluate(async ({ assetId, id }) => (await window.desktopApi.listGenerationResults(assetId)).find((item) => item.id === id), { assetId: source.id, id: resultId });
     expect(persisted).toMatchObject({ width: 1800, height: 2251 });
   } finally {

@@ -129,31 +129,38 @@ export function groupCatalogPhotos(photos: Photo[], dimensions: BrowseDimension[
     while (folder) { ids.push(folder.id); folder = folder.parentId ? folderMap.get(folder.parentId) : undefined; }
     return ids;
   };
-  const selectedBase = selectedFolderIds.length ? ancestorIds(selectedFolderIds[0]!).find((id) => selectedFolderIds.every((selectedId) => ancestorIds(selectedId).includes(id))) : undefined;
-  const paths = new Map<string, string>();
-  for (const id of new Set(photos.map((photo) => photo.folderId).filter((id): id is string => Boolean(id)))) {
-    const names: string[] = [];
-    let folder = folderMap.get(id);
-    while (folder && folder.id !== selectedBase && !folder.isRoot) {
-      names.unshift(folder.name);
-      folder = folder.parentId ? folderMap.get(folder.parentId) : undefined;
+  const folderLabel = dimensions.includes('folder') ? (() => {
+    const selectedBase = selectedFolderIds.length ? ancestorIds(selectedFolderIds[0]!).find((id) => selectedFolderIds.every((selectedId) => ancestorIds(selectedId).includes(id))) : undefined;
+    const paths = new Map<string, string>();
+    for (const id of new Set(photos.map((photo) => photo.folderId).filter((id): id is string => Boolean(id)))) {
+      const names: string[] = [];
+      let folder = folderMap.get(id);
+      while (folder && folder.id !== selectedBase && !folder.isRoot) {
+        names.unshift(folder.name);
+        folder = folder.parentId ? folderMap.get(folder.parentId) : undefined;
+      }
+      paths.set(id, names.join(' / ') || (selectedBase ? '当前文件夹' : '根目录'));
     }
-    paths.set(id, names.join(' / ') || (selectedBase ? '当前文件夹' : '根目录'));
-  }
-  const labels = [...new Set([...paths.values()].filter((value) => value !== '当前文件夹' && value !== '根目录'))];
-  let commonPrefix = labels.length > 1 ? labels[0]! : '';
-  for (const label of labels.slice(1)) {
-    while (commonPrefix && !label.startsWith(commonPrefix)) commonPrefix = commonPrefix.slice(0, -1);
-  }
-  if (labels.some((label) => label.length === commonPrefix.length)) commonPrefix = '';
-  const folderLabel = (id: string) => {
-    const label = paths.get(id) ?? '';
-    return commonPrefix && label !== '当前文件夹' && label !== '根目录' ? label.slice(commonPrefix.length) : label;
-  };
+    const labels = [...new Set([...paths.values()].filter((value) => value !== '当前文件夹' && value !== '根目录'))];
+    let commonPrefix = labels.length > 1 ? labels[0]! : '';
+    for (const label of labels.slice(1)) {
+      while (commonPrefix && !label.startsWith(commonPrefix)) commonPrefix = commonPrefix.slice(0, -1);
+    }
+    if (labels.some((label) => label.length === commonPrefix.length)) commonPrefix = '';
+    return (id: string) => {
+      const label = paths.get(id) ?? '';
+      return commonPrefix && label !== '当前文件夹' && label !== '根目录' ? label.slice(commonPrefix.length) : label;
+    };
+  })() : undefined;
+  const orderForDimension = dimensions.map((dimension) =>
+    (order[dimension] ?? defaultGroupOrder(dimension)) === 'asc' ? 1 : -1);
+  const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
   const groups = new Map<string, { key: string; title: string; items: Photo[]; parts: GroupPart[] }>();
   for (const photo of photos) {
     const parts = dimensions.map((dimension) => groupPart(photo, dimension, folderMap, metadata[photo.id], folderLabel));
     const key = JSON.stringify(parts.map((value) => value.key));
+    const existing = groups.get(key);
+    if (existing) { existing.items.push(photo); continue; }
     const title = parts.map((value, index) => {
       if (value.missing) return value.label;
       const dimension = dimensions[index]!;
@@ -166,18 +173,15 @@ export function groupCatalogPhotos(photos: Photo[], dimensions: BrowseDimension[
       if (dimension === 'exifDay' && earlier.includes('exifYear')) return value.key.slice(5);
       return value.label;
     }).join(' · ');
-    const group = groups.get(key) ?? { key, title, items: [], parts };
-    group.items.push(photo);
-    groups.set(key, group);
+    groups.set(key, { key, title, items: [photo], parts });
   }
   return [...groups.values()].sort((left, right) => {
     for (let index = 0; index < dimensions.length; index++) {
       const a = left.parts[index]!;
       const b = right.parts[index]!;
       if (a.missing !== b.missing) return a.missing ? 1 : -1;
-      const direction = (order[dimensions[index]!] ?? defaultGroupOrder(dimensions[index]!)) === 'asc' ? 1 : -1;
-      const comparison = typeof a.sort === 'number' && typeof b.sort === 'number' ? a.sort - b.sort : String(a.sort).localeCompare(String(b.sort), undefined, { numeric: true, sensitivity: 'base' });
-      if (comparison) return comparison * direction;
+      const comparison = typeof a.sort === 'number' && typeof b.sort === 'number' ? a.sort - b.sort : collator.compare(String(a.sort), String(b.sort));
+      if (comparison) return comparison * orderForDimension[index]!;
     }
     return 0;
   }).map(({ key, title, items }) => ({ key, title, items }));

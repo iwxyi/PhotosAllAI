@@ -1,3 +1,4 @@
+import { addPerformanceSample, recentPerformance, recordPerformanceElapsed } from './performance-samples';
 import { createHash, randomUUID } from 'node:crypto';
 import type { EventEmitter } from 'node:events';
 import { appendFileSync, constants as fsConstants, createReadStream, existsSync, mkdirSync, statSync } from 'node:fs';
@@ -96,7 +97,7 @@ import {
   menuStateSchema
 } from '@photoallisai/contracts';
 import { fileDetailsPageInputSchema, fileDetailsPageSchema, fileDetailsSchema, quickViewSessionSchema } from '@photoallisai/contracts';
-import type { AppSettings, MenuCommand, MenuState, QuickViewSession } from '@photoallisai/contracts';
+import type { AppSettings, GenerationResult, MenuCommand, MenuState, QuickViewSession } from '@photoallisai/contracts';
 
 import { CatalogService } from './catalog-service';
 import { exportVideoEdit, restoreVideoBackup } from './video-edit-service';
@@ -366,6 +367,7 @@ async function createDiagnosticSnapshot() {
     tasks: taskCounts,
     cache: { ...cacheStats, performance: imageCache.getPerformanceStats(), raw },
     startupRecovery,
+    recentPerformance: recentPerformance(),
     integrity
   });
 }
@@ -437,21 +439,9 @@ function scheduleCatalogDimensionIndex(priorityFolderId?: string | null, foregro
   if (exifIndexRunning || shuttingDown || dimensionIndexPaused) return;
   const now = Date.now();
   if (!priorityFolderId && !foreground && dimensionIndexForegroundRemaining === 0 && now - lastDimensionIndexStartAt < 15_000) return;
-  const initialRemaining = catalog.countUnindexedDimensions(priorityFolderId);
-  if (initialRemaining === 0) {
-    dimensionIndexPriorityFolderId = null;
-    if (!priorityFolderId) {
-      if (dimensionIndexTaskId) backgroundFileTasks.finish(dimensionIndexTaskId);
-      dimensionIndexTaskId = null;
-      dimensionIndexProcessed = 0;
-    }
-    return;
-  }
   exifIndexRunning = true;
   lastDimensionIndexStartAt = now;
-  dimensionIndexTaskId ??= backgroundFileTasks.start('图片尺寸索引', initialRemaining);
-  const taskId = dimensionIndexTaskId;
-  backgroundFileTasks.resume(taskId);
+  const initialSelectionRevision = dimensionIndexSelectionRevision;
   setImmediate(() => {
     void (async () => {
       let changesSinceCatalogEvent = 0;
@@ -464,6 +454,25 @@ function scheduleCatalogDimensionIndex(priorityFolderId?: string | null, foregro
       let selectionRevision = dimensionIndexSelectionRevision;
       let suspendAfterFolder = false;
       try {
+        const initialRemaining = await catalog.countUnindexedDimensionsInBackground(priorityFolderId);
+        if (shuttingDown || dimensionIndexPaused) return;
+        if (initialSelectionRevision !== dimensionIndexSelectionRevision) {
+          // A different selected folder needs its own total and work queue.
+          if (!dimensionIndexPriorityFolderId) queueCatalogDimensionIndex(null, true);
+          return;
+        }
+        if (initialRemaining === 0) {
+          dimensionIndexPriorityFolderId = null;
+          if (!priorityFolderId) {
+            if (dimensionIndexTaskId) backgroundFileTasks.finish(dimensionIndexTaskId);
+            dimensionIndexTaskId = null;
+            dimensionIndexProcessed = 0;
+          }
+          return;
+        }
+        dimensionIndexTaskId ??= backgroundFileTasks.start('图片尺寸索引', initialRemaining);
+        const taskId = dimensionIndexTaskId;
+        backgroundFileTasks.resume(taskId);
         for (;;) {
           if (shuttingDown) break;
           if (dimensionIndexPaused) {
@@ -486,7 +495,7 @@ function scheduleCatalogDimensionIndex(priorityFolderId?: string | null, foregro
             pendingIds = [];
           }
           const folderId = priorityFolderId ?? (dimensionIndexContinueGlobal ? null : dimensionIndexSelectedFolderId);
-          if (!folderId && (dimensionIndexForegroundRemaining === 0 && !maintenanceIdle() || imageCache.getActivityStats().thumbnailPending > 0)) {
+          if (imageCache.getActivityStats().thumbnailPending > 0 || !folderId && dimensionIndexForegroundRemaining === 0 && !maintenanceIdle()) {
             await new Promise((resolve) => setTimeout(resolve, 500));
             continue;
           }
@@ -543,7 +552,11 @@ function scheduleCatalogDimensionIndex(priorityFolderId?: string | null, foregro
           dimensionIndexProcessed = 0;
           dimensionIndexContinueGlobal = false;
         }
-      } catch (error) { backgroundFileTasks.finish(taskId, error); dimensionIndexTaskId = null; }
+      } catch (error) {
+        if (dimensionIndexTaskId) backgroundFileTasks.finish(dimensionIndexTaskId, error);
+        if (selectionRevision === dimensionIndexSelectionRevision) dimensionIndexPriorityFolderId = null;
+        dimensionIndexTaskId = null;
+      }
       finally {
         exifIndexRunning = false;
         if (!shuttingDown && !dimensionIndexPaused && dimensionIndexPriorityFolderId) scheduleCatalogDimensionIndex(dimensionIndexPriorityFolderId);
@@ -851,10 +864,27 @@ function registerIpc(): void {
   });
 
   ipcMain.handle('catalog.assets.list.v1', () => catalog.listAssets());
-  ipcMain.handle('catalog.assets.page.v1', async (_event, input: unknown) => {
+  const diagnosticId = (value: unknown) => {
+    const parsed = z.string().uuid().safeParse(value);
+    return parsed.success ? parsed.data : undefined;
+  };
+  ipcMain.on('catalog.performance.v1', (_event, sample: unknown) => addPerformanceSample(sample));
+  ipcMain.handle('catalog.assets.count.v1', async (_event, token: unknown, rawDiagnosticId: unknown) => {
+    if (shuttingDown) return null;
+    const started = performance.now();
+    const id = diagnosticId(rawDiagnosticId);
+    try { return await catalog.resolveDeferredAssetCount(z.string().uuid().parse(token)); }
+    finally { if (id) recordPerformanceElapsed('catalog-count', started, id); }
+  });
+  ipcMain.handle('catalog.assets.page.v1', async (_event, input: unknown, rawDiagnosticId: unknown) => {
+    if (shuttingDown) return { items: [], totalCount: 0, nextCursor: null };
     const settings = await appSettings.get();
     const parsed = listCatalogAssetsInputSchema.parse(input);
-    const page = await fileWorkflows.page({ ...parsed, mergeRawPairs: settings.mergeRawPairs && !parsed.assetIds });
+    const started = performance.now();
+    const id = diagnosticId(rawDiagnosticId);
+    const page = await fileWorkflows.page({ ...parsed, mergeRawPairs: settings.mergeRawPairs && !parsed.assetIds })
+      .finally(() => { if (id) recordPerformanceElapsed('catalog-query', started, id); });
+    if (shuttingDown) return page;
     if (parsed.folderId && dimensionIndexHasFolderSelection && parsed.folderId === dimensionIndexSelectedFolderId) {
       queueCatalogDimensionIndex(parsed.folderId);
     } else if (!parsed.folderId && !dimensionIndexHasFolderSelection && !parsed.cursor) {
@@ -863,17 +893,21 @@ function registerIpc(): void {
     return page;
   });
   let backgroundFolderList: Promise<ReturnType<CatalogService['listFolders']>> | null = null;
+  const refreshFolderTreeWhenIdle = () => {
+    if (!backgroundFolderList) backgroundFolderList = (async () => {
+      while (!shuttingDown && (Date.now() - lastUserActivityAt < 3_000 || tasks.hasActiveTasks() || catalogWatcher.getStats().reconciling || imageCache.getActivityStats().thumbnailPending > 0)) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 1_000));
+      }
+      if (shuttingDown) return [];
+      return catalog.listFolders((await appSettings.get()).mergeRawPairs);
+    })().finally(() => { backgroundFolderList = null; });
+    return backgroundFolderList;
+  };
+  let notifyAfterFolderTreeRefresh = false;
   ipcMain.handle('catalog.folders.list.v1', async (_event, input: unknown) => {
     scheduleCatalogDimensionIndex();
     if (input && typeof input === 'object' && (input as { background?: unknown }).background === true) {
-      if (!backgroundFolderList) backgroundFolderList = (async () => {
-        while (!shuttingDown && (Date.now() - lastUserActivityAt < 3_000 || tasks.hasActiveTasks() || catalogWatcher.getStats().reconciling)) {
-          await new Promise<void>((resolve) => setTimeout(resolve, 1_000));
-        }
-        if (shuttingDown) return [];
-        return catalog.listFolders((await appSettings.get()).mergeRawPairs);
-      })().finally(() => { backgroundFolderList = null; });
-      return backgroundFolderList;
+      return refreshFolderTreeWhenIdle();
     }
     return catalog.listFolders((await appSettings.get()).mergeRawPairs);
   });
@@ -881,7 +915,15 @@ function registerIpc(): void {
     const request = input && typeof input === 'object' ? input as { expandedIds?: unknown; selectedFolderIds?: unknown } : {};
     const ids = (values: unknown) => Array.isArray(values) ? values.filter((id): id is string => typeof id === 'string' && id.length > 0 && id.length <= 128 && !id.includes('\0')).slice(0, 256) : [];
     const settings = await appSettings.get();
-    return catalog.listFolderNavigation(ids(request.expandedIds), ids(request.selectedFolderIds), settings.mergeRawPairs);
+    const navigation = catalog.listFolderNavigation(ids(request.expandedIds), ids(request.selectedFolderIds), settings.mergeRawPairs);
+    if (navigation.stale && !notifyAfterFolderTreeRefresh) {
+      notifyAfterFolderTreeRefresh = true;
+      void refreshFolderTreeWhenIdle().then(() => {
+        if (!shuttingDown) for (const window of BrowserWindow.getAllWindows()) window.webContents.send('catalog.changed.v1');
+      }).catch((error) => console.error('Failed to refresh folder navigation', error))
+        .finally(() => { notifyAfterFolderTreeRefresh = false; });
+    }
+    return navigation;
   });
   ipcMain.handle('catalog.tags.list.v1', () => catalog.listTags());
   ipcMain.handle('catalog.tags.delete.v1', (_event, input: unknown) => {
@@ -1251,6 +1293,12 @@ function registerIpc(): void {
     return tasks.listBatch(kind, batchId).map((task) => ({ ...toRendererTask(task),
       ...(task.assetId ? { assetFileName: catalog.resolveAssetFile(task.assetId)?.fileName } : {}) }));
   });
+  ipcMain.handle('export.report.get.v1', (_event, taskId: unknown) => {
+    const task = tasks.find(taskIdSchema.parse(taskId));
+    if (task?.kind !== 'export') return null;
+    const payload = exportTaskPayloadSchema.parse(task.payload);
+    return exportService.readReport(task.id, payload.resultIds, task.status === 'canceled');
+  });
   ipcMain.handle('tasks.get.v1', (_event, taskId: unknown) => {
     const task = tasks.find(taskIdSchema.parse(taskId));
     return task ? toRendererTask(task) : null;
@@ -1409,6 +1457,31 @@ function registerIpc(): void {
     if (shuttingDown) return [];
     return generation.list(assetId);
   });
+  const fillMissingGenerationDimensions = async (results: Record<string, GenerationResult[]>): Promise<Record<string, GenerationResult[]>> => {
+    const missing = new Map<string, GenerationResult[]>();
+    for (const result of Object.values(results).flat()) {
+      if (result.width && result.height) continue;
+      const copies = missing.get(result.id);
+      if (copies) copies.push(result);
+      else missing.set(result.id, [result]);
+    }
+    const pending = [...missing];
+    for (let offset = 0; offset < pending.length && !shuttingDown; offset += 6) {
+      await Promise.all(pending.slice(offset, offset + 6).map(async ([id, copies]) => {
+        const filePath = generation.resolveResultFile(id);
+        if (!filePath) return;
+        const dimensions = await imageSizeFromFile(filePath).catch(() => null);
+        if (shuttingDown) return;
+        const rotated = dimensions?.orientation && [5, 6, 7, 8].includes(dimensions.orientation);
+        const width = rotated ? dimensions?.height : dimensions?.width;
+        const height = rotated ? dimensions?.width : dimensions?.height;
+        if (!width || !height) return;
+        for (const result of copies) Object.assign(result, { width, height });
+        generation.saveResultDimensions(id, width, height, false);
+      }));
+    }
+    return results;
+  };
   ipcMain.handle('generation.family.list.v1', (_event, input: unknown) => {
     const { assetId } = listGenerationResultsInputSchema.parse(input);
     if (shuttingDown) return [];
@@ -1417,33 +1490,17 @@ function registerIpc(): void {
   ipcMain.handle('generation.family.page.v1', (_event, input: unknown) => {
     const assetIds = listGenerationResultsPageInputSchema.parse(input);
     if (shuttingDown) return {};
-    return generation.listFamilyPage(assetIds);
+    return fillMissingGenerationDimensions(generation.listFamilyPage(assetIds));
   });
   ipcMain.handle('generation.family.counts.v1', (_event, input: unknown) => {
     const assetIds = listGenerationResultsPageInputSchema.parse(input);
     if (shuttingDown) return {};
     return countGenerationFamilies(join(app.getPath('userData'), 'library', 'catalog.sqlite'), assetIds);
   });
-  ipcMain.handle('generation.results.page.v1', async (_event, input: unknown) => {
+  ipcMain.handle('generation.results.page.v1', (_event, input: unknown) => {
     const assetIds = listGenerationResultsPageInputSchema.parse(input);
     if (shuttingDown) return {};
-    const results = generation.listPage(assetIds);
-    const missing = Object.values(results).flat().filter((result) => !result.width || !result.height);
-    for (let offset = 0; offset < missing.length; offset += 6) {
-      await Promise.all(missing.slice(offset, offset + 6).map(async (result) => {
-        const filePath = generation.resolveResultFile(result.id);
-        if (!filePath) return;
-        const dimensions = await imageSizeFromFile(filePath).catch(() => null);
-        const rotated = dimensions?.orientation && [5, 6, 7, 8].includes(dimensions.orientation);
-        const width = rotated ? dimensions?.height : dimensions?.width;
-        const height = rotated ? dimensions?.width : dimensions?.height;
-        if (!width || !height) return;
-        result.width = width;
-        result.height = height;
-        generation.saveResultDimensions(result.id, width, height, false);
-      }));
-    }
-    return results;
+    return fillMissingGenerationDimensions(generation.listPage(assetIds));
   });
   ipcMain.handle('generation.results.trash.list.v1', (_event, input: unknown) => {
     const { assetId } = listGenerationResultsInputSchema.parse(input);
@@ -1787,14 +1844,15 @@ app.whenReady().then(async () => {
     export: async (rawPayload, signal, taskId) => {
       signal?.throwIfAborted();
       const payload = exportTaskPayloadSchema.parse(rawPayload);
+      const started = performance.now();
       const report = await exportService.exportToDirectory(
         payload.resultIds,
         payload.destinationDirectory,
         payload.preset,
         signal,
         taskId,
-        (progress) => tasks.reportProgress(taskId, progress.total ? (progress.succeeded + progress.failed) / progress.total : 0, progress)
-      );
+        (progress) => tasks.reportExportProgress(taskId, progress)
+      ).finally(() => recordPerformanceElapsed('export-run', started));
       signal?.throwIfAborted();
       return report;
     }
@@ -2051,6 +2109,7 @@ app.on('before-quit', (event) => {
         ...(imageCache ? [imageCache.stop().then(() => traceCrash('image-cache-stopped'))] : []),
         ...(imageFiles ? [imageFiles.close()] : []),
         ...(xmpMetadata ? [xmpMetadata.close()] : []),
+        ...(fileWorkflows ? [fileWorkflows.stop()] : []),
         ...(taskRunner ? [taskRunner.stop()] : []),
         ...(agentRuntime ? [agentRuntime.stop()] : []),
         ...(agentMcp ? [agentMcp.stop()] : []),

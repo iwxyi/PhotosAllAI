@@ -42,6 +42,8 @@ import type {
   ProviderProfile,
   ExportPreset,
   ExportReport,
+  ExportProgress,
+  PerformanceSample,
   ImageCacheStats,
   GenerationTrashSummary,
   DiagnosticSnapshot,
@@ -303,15 +305,15 @@ function preparePhotoDrag(event: React.DragEvent, photo: Photo, selection: Selec
 const FOLDER_APPEARANCE_KEY = 'photoallisai.folder-appearance.v1';
 const FOLDER_COLORS = ['none', 'red', 'orange', 'yellow', 'green', 'blue', 'purple'] as const;
 type FolderColor = typeof FOLDER_COLORS[number];
-type FolderAppearance = { sectionCollapsed: boolean; expandedIds: string[]; colors: Record<string, FolderColor> };
+type FolderAppearance = { sectionCollapsed: boolean; expandedIds: string[]; collapsedIds: string[]; colors: Record<string, FolderColor> };
 
 function loadFolderAppearance(): FolderAppearance {
   try {
     const saved = JSON.parse(window.localStorage.getItem(FOLDER_APPEARANCE_KEY) ?? '') as Partial<FolderAppearance>;
     const legacy = saved as Partial<FolderAppearance> & { collapsed?: boolean };
-    return { sectionCollapsed: Boolean(legacy.sectionCollapsed ?? legacy.collapsed), expandedIds: legacy.expandedIds ?? [], colors: legacy.colors ?? {} };
+    return { sectionCollapsed: Boolean(legacy.sectionCollapsed ?? legacy.collapsed), expandedIds: legacy.expandedIds ?? [], collapsedIds: legacy.collapsedIds ?? [], colors: legacy.colors ?? {} };
   } catch {
-    return { sectionCollapsed: false, expandedIds: [], colors: {} };
+    return { sectionCollapsed: false, expandedIds: [], collapsedIds: [], colors: {} };
   }
 }
 
@@ -466,16 +468,19 @@ function PaneSplitter({ orientation, value, minimum, maximum, label, onChange, i
   }}><span /></div>;
 }
 
-function BufferedPreviewImage({ src, previewSrc, alt, className, onReady }: { src: string; previewSrc?: string | undefined; alt: string; className: string; onReady?: (image: HTMLImageElement) => void }): React.JSX.Element {
+function BufferedPreviewImage({ src, previewSrc, fastPreviewSrc, alt, className, onReady }: { src: string; previewSrc?: string | undefined; fastPreviewSrc?: string | undefined; alt: string; className: string; onReady?: (image: HTMLImageElement) => void }): React.JSX.Element {
   const [displayed, setDisplayed] = useState({ src, alt });
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
   const [showLoading, setShowLoading] = useState(false);
   const [ready, setReady] = useState(() => DECODED_IMAGE_SOURCES.has(src));
   const onReadyRef = useRef(onReady);
+  const previousSource = useRef(src);
   useLayoutEffect(() => { onReadyRef.current = onReady; }, [onReady]);
   const visible = displayed;
   useEffect(() => {
     if (!src) return;
+    const switching = previousSource.current !== src;
+    previousSource.current = src;
     const decoded = VIEWER_IMAGE_PRELOADS.get(src);
     if (decoded) {
       onReadyRef.current?.(decoded);
@@ -489,6 +494,7 @@ function BufferedPreviewImage({ src, previewSrc, alt, className, onReady }: { sr
     setShowLoading(false);
     const indicatorTimer = window.setTimeout(() => { if (active) setShowLoading(true); }, 1_100);
     const images: HTMLImageElement[] = [];
+    let fullSizeReady = false;
     const load = (source: string, fullSize: boolean) => {
       const image = new window.Image();
       images.push(image);
@@ -497,7 +503,8 @@ function BufferedPreviewImage({ src, previewSrc, alt, className, onReady }: { sr
         if (!active) return;
         rememberDecodedImage(source);
         if (image.naturalHeight > 0) rememberImageAspectRatio(source, image.naturalWidth / image.naturalHeight);
-        if (!fullSize && DECODED_IMAGE_SOURCES.has(src)) return;
+        if (!fullSize && fullSizeReady) return;
+        if (fullSize) fullSizeReady = true;
         onReadyRef.current?.(image);
         setDisplayed({ src: source, alt });
         setFailedSrc(null);
@@ -513,21 +520,24 @@ function BufferedPreviewImage({ src, previewSrc, alt, className, onReady }: { sr
       };
       image.src = source;
     };
-    if (previewSrc && previewSrc !== src) {
-      const decodedPreview = VIEWER_IMAGE_PRELOADS.get(previewSrc);
+    const immediatePreview = switching && fastPreviewSrc ? fastPreviewSrc : previewSrc;
+    if (immediatePreview && immediatePreview !== src) {
+      const decodedPreview = VIEWER_IMAGE_PRELOADS.get(immediatePreview);
       if (decodedPreview) {
         onReadyRef.current?.(decodedPreview);
-        setDisplayed({ src: previewSrc, alt });
+        setDisplayed({ src: immediatePreview, alt });
         setReady(true);
-      } else load(previewSrc, false);
+      } else load(immediatePreview, false);
     }
-    load(src, true);
+    const upgrade = switching && fastPreviewSrc && fastPreviewSrc !== src ? window.setTimeout(() => load(src, true), 120) : undefined;
+    if (upgrade === undefined) load(src, true);
     return () => {
       active = false;
       window.clearTimeout(indicatorTimer);
+      if (upgrade !== undefined) window.clearTimeout(upgrade);
       for (const image of images) { image.onload = null; image.onerror = null; image.src = ''; }
     };
-  }, [alt, previewSrc, src]);
+  }, [alt, fastPreviewSrc, previewSrc, src]);
   return <>{visible.src ? <img className={`${className} buffered-image${ready || DECODED_IMAGE_SOURCES.has(visible.src) ? ' is-ready' : ''}`} src={visible.src} alt={visible.alt} draggable={false} onLoad={(event) => { rememberDecodedImage(visible.src); if (event.currentTarget.naturalHeight > 0) rememberImageAspectRatio(visible.src, event.currentTarget.naturalWidth / event.currentTarget.naturalHeight); setFailedSrc(null); setReady(true); onReadyRef.current?.(event.currentTarget); }} onError={() => { setFailedSrc(visible.src); setReady(false); }} /> : null}{failedSrc === visible.src && src === visible.src && <div className="preview-unavailable"><Image size={36} /><strong>预览暂不可用</strong><span>图像服务将在后台生成屏幕预览</span></div>}{showLoading && <span className="preview-loading" aria-label="正在载入下一张照片"><span className="working-pulse" /></span>}</>;
 }
 
@@ -535,6 +545,15 @@ const catalogImageVisibility = new Map<Element, (visible: boolean) => void>();
 const catalogImageObservers = new Map<Element | null, { observer: IntersectionObserver; count: number }>();
 const catalogImageUpgradeVisibility = new Map<Element, (visible: boolean) => void>();
 const catalogImageUpgradeObservers = new Map<Element | null, { observer: IntersectionObserver; count: number }>();
+const catalogScrollMotion = new WeakMap<Element, { at: number; top: number; fast: boolean }>();
+const CATALOG_THUMBNAIL_SCROLL_IDLE_MS = 120;
+const CATALOG_GROUP_PAGE_SETTLE_MS = 220;
+
+function catalogScrollIdleDelay(grid: Element | null | undefined, visible = false): number {
+  const motion = grid && catalogScrollMotion.get(grid);
+  if (!motion || visible && !motion.fast) return 0;
+  return Math.max(0, CATALOG_THUMBNAIL_SCROLL_IDLE_MS - (performance.now() - motion.at));
+}
 const videoDurationCache = new Map<string, number>();
 
 function VideoDurationBadge({ assetId }: { assetId: string }): React.JSX.Element {
@@ -778,10 +797,12 @@ const CatalogImage = memo(CatalogImageImpl, (previous, next) => previous.src ===
 function GalleryThumbnail({ src, previewSrc, alt = '', eager = false }: { src: string; previewSrc?: string; alt?: string; eager?: boolean }): React.JSX.Element {
   const ref = useRef<HTMLImageElement>(null);
   const cached = READY_CATALOG_IMAGES.get(src);
-  const [near, setNear] = useState(eager || Boolean(cached));
+  const [near, setNear] = useState(eager);
   const [visible, setVisible] = useState(eager);
+  const visibleAtRequest = useRef(eager);
   const [displayed, setDisplayed] = useState(cached ?? '');
-  const [request, setRequest] = useState(cached ?? (eager ? src : ''));
+  const [request, setRequest] = useState('');
+  const completedRequest = useRef('');
   const [retry, setRetry] = useState(0);
   useEffect(() => {
     const element = ref.current;
@@ -791,7 +812,7 @@ function GalleryThumbnail({ src, previewSrc, alt = '', eager = false }: { src: s
     if (!nearEntry) {
       nearEntry = { observer: new IntersectionObserver((entries) => {
         for (const entry of entries) catalogImageVisibility.get(entry.target)?.(entry.isIntersecting);
-      }, { root, rootMargin: '500px 0px 1000px 0px' }), count: 0 };
+      }, { root, rootMargin: '200px 0px 450px 0px' }), count: 0 };
       catalogImageObservers.set(root, nearEntry);
     }
     let visibleEntry = catalogImageUpgradeObservers.get(root);
@@ -804,7 +825,10 @@ function GalleryThumbnail({ src, previewSrc, alt = '', eager = false }: { src: s
     nearEntry.count += 1;
     visibleEntry.count += 1;
     catalogImageVisibility.set(element, setNear);
-    catalogImageUpgradeVisibility.set(element, setVisible);
+    catalogImageUpgradeVisibility.set(element, (inViewport) => {
+      visibleAtRequest.current = inViewport;
+      setVisible(inViewport);
+    });
     nearEntry.observer.observe(element);
     visibleEntry.observer.observe(element);
     return () => {
@@ -816,46 +840,93 @@ function GalleryThumbnail({ src, previewSrc, alt = '', eager = false }: { src: s
       if (--visibleEntry.count === 0) { visibleEntry.observer.disconnect(); catalogImageUpgradeObservers.delete(root); }
     };
   }, []);
+  const shouldRequest = near || eager;
   useEffect(() => {
-    if (near && !request && retry === 0) setRequest(src);
-  }, [near, request, retry, src]);
-  useEffect(() => {
-    if (!near || !retry) return;
-    const timer = window.setTimeout(() => setRequest(`${src}${src.includes('?') ? '&' : '?'}retry=${retry}`), Math.min(250 * 2 ** retry, 4000));
-    return () => window.clearTimeout(timer);
-  }, [near, retry, src]);
+    if (displayed) return;
+    if (!shouldRequest) { setRequest(''); return; }
+    const id = src.startsWith('photoasset://') ? crypto.randomUUID() : undefined;
+    const grid = ref.current?.closest('.catalog-grid');
+    let url: string | undefined;
+    let timer: number | undefined;
+    const start = () => {
+      const idleDelay = catalogScrollIdleDelay(grid, visibleAtRequest.current);
+      if (idleDelay > 0) {
+        timer = window.setTimeout(start, idleDelay);
+        return;
+      }
+      const params = new URLSearchParams();
+      if (retry) params.set('retry', String(retry));
+      if (id) {
+        params.set('requestId', id);
+        if (visibleAtRequest.current) params.set('priority', 'visible');
+      }
+      url = params.size ? `${src}${src.includes('?') ? '&' : '?'}${params}` : src;
+      setRequest(url);
+    };
+    if (retry) timer = window.setTimeout(start, Math.min(250 * 2 ** retry, 4000));
+    else if (catalogScrollIdleDelay(grid) > 0) timer = window.setTimeout(start, 75);
+    else if (eager || visibleAtRequest.current) start();
+    else timer = window.setTimeout(start, 55);
+    return () => {
+      if (timer !== undefined) window.clearTimeout(timer);
+      if (id && url && completedRequest.current !== url) window.desktopApi.cancelPreviewRequest(id);
+    };
+  }, [displayed, eager, retry, shouldRequest, src]);
   useEffect(() => {
     const element = ref.current;
     if (!element || !previewSrc || !visible || !displayed) return;
     let active = true;
     let timer = 0;
+    let loading: HTMLImageElement | undefined;
+    let requestId: string | undefined;
+    const grid = element.closest('.catalog-grid');
     const upgrade = () => {
       const pixels = Math.max(element.clientWidth, element.clientHeight) * window.devicePixelRatio;
       const next = pixels <= 384 ? null : pixels <= 1024 && previewSrc.startsWith('photoasset://preview/')
         ? previewSrc.replace('photoasset://preview/', 'photoasset://medium/') : previewSrc;
-      if (!next || next === displayed) return;
+      if (!next || next === displayed || displayed.startsWith(`${next}${next.includes('?') ? '&' : '?'}requestId=`) || loading) return;
       window.clearTimeout(timer);
-      timer = window.setTimeout(() => {
+      const startUpgrade = () => {
+        const idleDelay = catalogScrollIdleDelay(grid);
+        if (idleDelay > 0) { timer = window.setTimeout(startUpgrade, idleDelay); return; }
         const image = new window.Image();
-        image.onload = () => { void image.decode().catch(() => undefined).then(() => {
-          if (active) { rememberCatalogImage(src, next); setDisplayed(next); }
-        }); };
-        image.src = next;
-      }, 180);
+        loading = image;
+        requestId = next.startsWith('photoasset://') ? crypto.randomUUID() : undefined;
+        image.onload = () => {
+          requestId = undefined;
+          void image.decode().catch(() => undefined).then(() => {
+            if (active) { rememberCatalogImage(src, image.src); setDisplayed(image.src); }
+          });
+        };
+        image.onerror = () => { loading = undefined; requestId = undefined; };
+        image.src = requestId ? `${next}${next.includes('?') ? '&' : '?'}requestId=${requestId}` : next;
+      };
+      timer = window.setTimeout(startUpgrade, 240);
     };
     upgrade();
     const observer = new ResizeObserver(upgrade);
     observer.observe(element);
-    return () => { active = false; window.clearTimeout(timer); observer.disconnect(); };
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+      observer.disconnect();
+      if (requestId) window.desktopApi.cancelPreviewRequest(requestId);
+      if (loading) { loading.onload = null; loading.onerror = null; }
+    };
   }, [displayed, previewSrc, src, visible]);
-  return <img ref={ref} src={displayed || request || undefined} alt={alt} decoding="async" draggable={false}
+  return <img ref={ref} src={displayed || (shouldRequest ? request : '') || undefined} alt={alt} decoding="async" draggable={false}
     className={displayed ? 'is-ready' : ''}
     onLoad={(event) => {
       const loaded = event.currentTarget.src;
-      if (!displayed) { rememberCatalogImage(src, loaded); setDisplayed(loaded); }
+      if (!displayed && request) {
+        completedRequest.current = request;
+        rememberCatalogImage(src, loaded);
+        setDisplayed(loaded);
+      }
     }}
     onError={() => {
-      if (displayed) return;
+      if (displayed || !shouldRequest || !request) return;
+      completedRequest.current = request;
       setRequest('');
       setRetry((attempt) => attempt + 1);
     }} />;
@@ -1275,6 +1346,13 @@ function Sidebar({
   const [inlineFolderRename, setInlineFolderRename] = useState(false);
   const folderRenameLock = useRef(false);
   const [folderAppearance, setFolderAppearance] = useState<FolderAppearance>(loadFolderAppearance);
+  const setFolderExpanded = (id: string, expanded: boolean) => {
+    setFolderAppearance((current) => ({
+      ...current,
+      expandedIds: expanded ? [...new Set([...current.expandedIds, id])] : current.expandedIds.filter((folderId) => folderId !== id),
+      collapsedIds: expanded ? current.collapsedIds.filter((folderId) => folderId !== id) : [...new Set([...current.collapsedIds, id])]
+    }));
+  };
   const [navigationFolders, setNavigationFolders] = useState<CatalogNavigationFolder[]>([]);
   const [folderBranchLoading, setFolderBranchLoading] = useState(true);
   const folderBranchRequest = useRef(0);
@@ -1318,9 +1396,9 @@ function Sidebar({
       }
       if (ancestors.length) setFolderAppearance((current) => {
         const expanded = new Set(current.expandedIds);
-        if (ancestors.every((id) => expanded.has(id))) return current;
-        ancestors.forEach((id) => expanded.add(id));
-        return { ...current, expandedIds: [...expanded] };
+        const collapsed = new Set(current.collapsedIds);
+        const reveal = ancestors.filter((id) => !expanded.has(id) && !collapsed.has(id));
+        return reveal.length ? { ...current, expandedIds: [...current.expandedIds, ...reveal] } : current;
       });
     }).catch(() => {
       if (request === folderBranchRequest.current) setNavigationFolders(folders.map((folder) => ({ ...folder, hasChildren: true })));
@@ -1373,6 +1451,8 @@ function Sidebar({
     append(null);
     return result;
   }, [expandedFolderIds, folderChildren]);
+  const folderTabStopId = displayedFolders.some((folder) => folder.id === selectedFolderId)
+    ? selectedFolderId : displayedFolders[0]?.id;
   const folderGeometry = useMemo(() => {
     const ends = new Array<number>(displayedFolders.length).fill(displayedFolders.length);
     const stack: number[] = [];
@@ -1561,7 +1641,8 @@ function Sidebar({
     try {
       const { folder } = await window.desktopApi.createCatalogFolder({ parentFolderId: parentId });
       await onRefreshAlbums();
-      setFolderAppearance((current) => ({ ...current, sectionCollapsed: false, expandedIds: [...new Set([...current.expandedIds, parentId])] }));
+      setFolderAppearance((current) => ({ ...current, sectionCollapsed: false }));
+      setFolderExpanded(parentId, true);
       onSelectFolder(folder.id);
       setInlineFolderRename(true);
       setFolderRenameCandidate(folder);
@@ -1601,8 +1682,8 @@ function Sidebar({
             const expanded = folderAppearance.expandedIds.includes(folder.id);
             const hasChildren = knownChildFolders.get(folder.id) ?? (folderChildren.get(folder.id)?.length ?? 0) > 0;
             return <div className={`folder-entry color-${color}`} key={folder.id} role="none">
-              {hasChildren ? <button className="folder-disclosure" type="button" aria-label={`${expanded ? '收起' : '展开'} ${folder.name}`} aria-expanded={expanded} style={{ left: 3 + folder.depth * 13 }} onClick={() => setFolderAppearance((current) => ({ ...current, expandedIds: expanded ? current.expandedIds.filter((id) => id !== folder.id) : [...current.expandedIds, folder.id] }))}><ChevronRight size={11} className={expanded ? 'is-expanded' : ''} /></button> : <span className="folder-disclosure-spacer" style={{ width: 18, marginLeft: 3 + folder.depth * 13 }} />}
-              <button className={`nav-row folder-row${selectedFolderIds.includes(folder.id) ? ' is-selected' : ''}${folderDropTargetId === folder.id ? ' is-drop-target' : ''}${draggedFolderId === folder.id ? ' is-dragging' : ''}`} style={{ paddingLeft: 25 + folder.depth * 13 }} type="button" role="treeitem" aria-level={folder.depth + 1} aria-selected={selectedFolderIds.includes(folder.id)} aria-expanded={hasChildren ? expanded : undefined} tabIndex={selectedFolderId === folder.id || (!selectedFolderId && index === 0) ? 0 : -1} draggable={!isDemo} onDragStart={(event) => {
+              {hasChildren ? <button className="folder-disclosure" type="button" aria-label={`${expanded ? '收起' : '展开'} ${folder.name}`} aria-expanded={expanded} style={{ left: 3 + folder.depth * 13 }} onClick={() => setFolderExpanded(folder.id, !expanded)}><ChevronRight size={11} className={expanded ? 'is-expanded' : ''} /></button> : <span className="folder-disclosure-spacer" style={{ width: 18, marginLeft: 3 + folder.depth * 13 }} />}
+              <button className={`nav-row folder-row${selectedFolderIds.includes(folder.id) ? ' is-selected' : ''}${folderDropTargetId === folder.id ? ' is-drop-target' : ''}${draggedFolderId === folder.id ? ' is-dragging' : ''}`} style={{ paddingLeft: 25 + folder.depth * 13 }} type="button" role="treeitem" aria-level={folder.depth + 1} aria-selected={selectedFolderIds.includes(folder.id)} aria-expanded={hasChildren ? expanded : undefined} tabIndex={folderTabStopId === folder.id ? 0 : -1} draggable={!isDemo} onDragStart={(event) => {
                 event.dataTransfer.effectAllowed = 'move';
                 event.dataTransfer.setData('application/x-photoallisai-folder', folder.id);
                 event.dataTransfer.setData('text/plain', folder.name);
@@ -1615,14 +1696,14 @@ function Sidebar({
                   if (target) { onSelectFolder(target.id); requestAnimationFrame(() => document.querySelector<HTMLElement>(`[data-folder-id="${CSS.escape(target.id)}"]`)?.focus()); }
                 } else if (event.key === 'ArrowRight' && hasChildren && !expanded) {
                   event.preventDefault();
-                  setFolderAppearance((current) => ({ ...current, expandedIds: [...current.expandedIds, folder.id] }));
+                  setFolderExpanded(folder.id, true);
                 } else if (event.key === 'ArrowRight' && hasChildren && expanded) {
                   event.preventDefault();
                   const child = displayedFolders[index + 1];
                   if (child?.parentId === folder.id) { onSelectFolder(child.id); requestAnimationFrame(() => document.querySelector<HTMLElement>(`[data-folder-id="${CSS.escape(child.id)}"]`)?.focus()); }
                 } else if (event.key === 'ArrowLeft') {
                   event.preventDefault();
-                  if (expanded) setFolderAppearance((current) => ({ ...current, expandedIds: current.expandedIds.filter((id) => id !== folder.id) }));
+                  if (expanded) setFolderExpanded(folder.id, false);
                   else if (folder.parentId) { const parent = visibleFolders.find((item) => item.id === folder.parentId); if (parent) { onSelectFolder(parent.id); requestAnimationFrame(() => document.querySelector<HTMLElement>(`[data-folder-id="${CSS.escape(parent.id)}"]`)?.focus()); } }
                 } else if (event.key === 'F2' && !isDemo) { event.preventDefault(); startFolderRename(folder); }
                 else if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); selectFolderRow(folder, event); }
@@ -1644,7 +1725,7 @@ function Sidebar({
                   setDraggedFolderId(null);
                   if (sourceFolderId === folder.id) { setFolderActionNotice('不能把文件夹移动到自身。'); return; }
                   void onMoveFolder(sourceFolderId, folder.id).then((moved) => {
-                    setFolderAppearance((current) => ({ ...current, expandedIds: [...new Set([...current.expandedIds, folder.id])] }));
+                    setFolderExpanded(folder.id, true);
                     onSelectFolder(moved.id);
                     setFolderActionNotice(`已将文件夹移入「${folder.name}」。`);
                   }).catch((error: unknown) => {
@@ -1710,7 +1791,7 @@ function Sidebar({
             <button type="button" role="menuitem" disabled={isDemo || folderActionBusy} onClick={async () => { setFolderActionBusy(true); setFolderContextMenu(null); try { const reports = []; for (const folder of topLevelFolders(contextFolders)) reports.push(await onSynchronizeFolder(folder.id)); await onRefreshAlbums(); setFolderActionNotice(`同步完成：新增 ${reports.reduce((sum, report) => sum + report.discovered, 0)} 张，离线 ${reports.reduce((sum, report) => sum + report.offline, 0)} 张。`); } catch { setFolderActionNotice('同步失败，请检查文件夹权限或磁盘连接。'); } finally { setFolderActionBusy(false); } }}><RefreshCw size={14} /><span>{contextFolders.length > 1 ? `同步所选 ${contextFolders.length} 个文件夹` : '同步文件夹'}</span></button>
             <button type="button" role="menuitem" disabled={isDemo || folderActionBusy} onClick={async () => { setFolderActionBusy(true); setFolderContextMenu(null); try { const reports = await Promise.all(topLevelFolders(contextFolders).map((folder) => window.desktopApi.clearFolderImageCache(folder.id))); setFolderActionNotice(`已清理 ${reports.reduce((sum, report) => sum + report.removedFiles, 0)} 个缩略图和预览缓存文件。重新打开图片可测试首次加载。`); } catch { setFolderActionNotice('图片缓存清理失败，请稍后重试。'); } finally { setFolderActionBusy(false); } }}><RotateCcw size={14} /><span>{contextFolders.length > 1 ? `清空所选 ${contextFolders.length} 个文件夹的图片缓存` : '清空图片缓存'}</span></button>
             <details className="metadata-context-submenu"><summary><Tags size={14} /><span>元数据与缓存</span><ChevronRight size={13} /></summary><div className="filmstrip-submenu"><button type="button" disabled={isDemo || folderActionBusy} onClick={() => void syncFolderXmp('read')}><FolderOpen size={14} /><span>{contextFolders.length > 1 ? `从所选 ${contextFolders.length} 个文件夹读取元数据` : '从文件中读取元数据'}</span></button><button type="button" title="只写 Lightroom 支持的 RAW XMP 旁车，不修改图片文件" disabled={isDemo || folderActionBusy} onClick={() => void syncFolderXmp('write')}><Copy size={14} /><span>{contextFolders.length > 1 ? `将元数据保存到所选 ${contextFolders.length} 个文件夹` : '将元数据保存到文件'}</span></button><button type="button" disabled={isDemo || folderActionBusy} onClick={() => void refreshFolderCache()}><RefreshCw size={14} /><span>更新缩略图与元数据缓存</span></button></div></details>
-            {contextHasChildren && <button type="button" role="menuitem" onClick={() => { setFolderAppearance((current) => ({ ...current, expandedIds: contextExpanded ? current.expandedIds.filter((id) => id !== contextFolder.id) : [...current.expandedIds, contextFolder.id] })); setFolderContextMenu(null); }}><ChevronRight className={contextExpanded ? 'is-expanded' : ''} size={14} /><span>{contextExpanded ? '收起子文件夹' : '展开子文件夹'}</span></button>}
+            {contextHasChildren && <button type="button" role="menuitem" onClick={() => { setFolderExpanded(contextFolder.id, !contextExpanded); setFolderContextMenu(null); }}><ChevronRight className={contextExpanded ? 'is-expanded' : ''} size={14} /><span>{contextExpanded ? '收起子文件夹' : '展开子文件夹'}</span></button>}
             <span className="folder-menu-separator" /><button type="button" role="menuitem" disabled={isDemo || folderActionBusy} onClick={() => { void onRelinkFolder(contextFolder.id).catch((error: unknown) => setFolderActionNotice(relinkErrorMessage(error))); setFolderContextMenu(null); }}><RotateCcw size={14} /><span>{contextFolder.isRoot ? '更新关联路径…' : '重新关联子文件夹…'}</span></button>
             {contextFolder.isRoot && <button className="is-danger" type="button" role="menuitem" disabled={isDemo || folderActionBusy} onClick={() => { setFolderRemovalError(''); setFolderRemovalCandidate(contextFolder); setFolderContextMenu(null); }}><FolderMinus size={14} /><span>取消关联…</span></button>}
             <button className="is-danger" type="button" role="menuitem" disabled={isDemo || folderActionBusy} onClick={() => { setFolderRemovalError(''); setFolderDeleteCandidates(topLevelFolders(contextFolders)); setFolderContextMenu(null); }}><Trash2 size={14} /><span>{contextFolders.length > 1 ? `删除所选 ${contextFolders.length} 个文件夹…` : '删除文件夹…'}</span></button>
@@ -2562,13 +2643,14 @@ function Viewer({
       setDisplayedGeneratedSource(generatedSource);
       return;
     }
+    if (!displayedGeneratedSource) return;
     // Keep the outgoing AI image until the incoming base image can be displayed.
     let active = true;
     const image = new window.Image();
     image.src = photo.originalSrc ?? photo.src;
     void image.decode().catch(() => undefined).then(() => { if (active) setDisplayedGeneratedSource(undefined); });
     return () => { active = false; };
-  }, [generatedSource, resultsLoading, isDemo, photo.originalSrc, photo.src]);
+  }, [displayedGeneratedSource, generatedSource, resultsLoading, isDemo, photo.originalSrc, photo.src]);
   const originalStage = workflowStages[0];
   const originalMember = originalStage ? photo.workflow?.members.find((member) => member.stageId === originalStage.id && !member.asset.offline && !isRawPhoto(member.asset)) ?? photo.workflow?.members.find((member) => member.stageId === originalStage.id && !member.asset.offline) : undefined;
   const originalPhoto = (originalMember ? mapCatalogAssets([originalMember.asset])[0] : undefined) ?? photo;
@@ -2585,6 +2667,7 @@ function Viewer({
     : holdPreviousVersion && comparisonPhoto ? comparisonPhoto.originalSrc ?? comparisonPhoto.src
       : rawBase.originalSrc ?? rawBase.src;
   const basePreviewSource = holdPreviousVersion && parentResult ? undefined : holdPreviousVersion && comparisonPhoto ? comparisonPhoto.src : rawBase.src;
+  const baseThumbnailSource = holdPreviousVersion ? undefined : rawBase.thumbnailSrc;
   const activeSource = displayedGeneratedSource && !showOriginal && !holdPreviousVersion ? displayedGeneratedSource : baseSource;
   const lastDisplayedFileKey = useRef<string | null>(null);
   useLayoutEffect(() => {
@@ -2721,15 +2804,16 @@ function Viewer({
     return boundPan(nextPan, nextZoom, fittedSize, { width: container.clientWidth, height: container.clientHeight });
   }, [fittedSize]);
   const captureAspectRatio = (source: string, image: HTMLImageElement) => {
-    const decodedSource = image.src === new URL(source, window.location.href).href ? source
-      : source === baseSource && basePreviewSource && image.src === new URL(basePreviewSource, window.location.href).href ? basePreviewSource : null;
+    const decodedSource = image.src === new URL(source, window.location.href).href ? source : source === baseSource
+      ? [basePreviewSource, baseThumbnailSource].find((candidate) => candidate && image.src === new URL(candidate, window.location.href).href)
+      : undefined;
     if (!decodedSource) return;
     if (image.naturalWidth > 0 && image.naturalHeight > 0) {
       sourceSizes.current.set(decodedSource, { width: image.naturalWidth, height: image.naturalHeight });
       if (source === activeSource) {
         const ratio = image.naturalWidth / image.naturalHeight;
         setImageAspectRatio(ratio);
-        setNaturalWidth(image.naturalWidth);
+        setNaturalWidth(decodedSource === baseThumbnailSource ? rawBase.width ?? image.naturalWidth : image.naturalWidth);
         const container = canvasWrapRef.current;
         if (container) {
           const availableWidth = Math.max(1, container.clientWidth);
@@ -2879,7 +2963,7 @@ function Viewer({
 
         >
           {!baseSource && !displayedGeneratedSource && <div className="preview-unavailable"><Image size={36} /><strong>预览暂不可用</strong><span>图像服务将在后台生成屏幕预览</span></div>}
-          {baseSource ? <BufferedPreviewImage className="base-image" src={baseSource} previewSrc={basePreviewSource} alt={photo.fileName} onReady={(image) => captureAspectRatio(baseSource, image)} /> : null}
+          {baseSource ? <BufferedPreviewImage className="base-image" src={baseSource} previewSrc={basePreviewSource} fastPreviewSrc={baseThumbnailSource} alt={photo.fileName} onReady={(image) => captureAspectRatio(baseSource, image)} /> : null}
           {displayedGeneratedSource && !showOriginal && !holdPreviousVersion && (
             <div
               className="generated-layer"
@@ -3432,7 +3516,7 @@ function TaskBatchGroup({ tasks, photos: providedPhotos, children, onOpenViewer:
   const summary = <><ChevronRight size={14} />{batchIcon}<span className="task-batch-heading"><span className="task-batch-title-row"><strong>{title}</strong><small className="task-batch-time">{formatTaskTime(startedAt)}（用时 {formatTaskDuration(startedAt, stats.active + stats.queued + stats.paused > 0 ? Date.now() : lastUpdatedAt)}）</small></span><small>{first.kind === 'generation' ? `${assetCount || 1} 张图片 · ${stats.total} 个版本` : `${taskImageName(first, photos)}${tasks.length > 1 ? ` 等 ${stats.total} 项` : ` · ${stats.total} 项`}`}</small></span><span className="task-batch-counts"><span>成功 {stats.completed}</span>{(!compact || stats.active > 0) && <span>处理中 {stats.active}</span>}{(!compact || stats.queued > 0) && <span>等待 {stats.queued}</span>}{stats.paused > 0 && <span>暂停 {stats.paused}</span>}{(!compact || stats.failed > 0) && <span className={stats.failed > 0 ? 'failed-count' : ''}>失败 {stats.failed}</span>}{stats.canceled > 0 && <span>取消 {stats.canceled}</span>}</span><progress aria-label="批次进度" max={Math.max(stats.total, 1)} value={stats.settled} /></>;
   const members = () => typeof children === 'function' ? children() : children ?? tasks.map((task) => {
     const photo = photos.find((item) => item.id === task.assetId);
-    return <div className="task-batch-member" key={task.id}><div className="task-row task-activity-row" data-task-id={task.id}><button className="task-member-preview" data-label-color={photo?.labelColor ?? undefined} type="button" disabled={!photo || !onOpenViewer} onClick={() => { if (photo && onOpenViewer) onOpenViewer(photo.id); }} aria-label={photo ? `预览 ${photo.fileName}` : '任务图片预览'}>{(photo?.thumbnailSrc || photo?.src) ? <img src={photo.thumbnailSrc || photo.src} alt={photo.fileName} /> : <TaskKindIcon kind={task.kind} />}</button><span className="task-title"><strong>{taskImageName(task, photos)}</strong><small>{taskScope(task)}</small></span><span className={`task-state state-${task.status}`}>{taskStage(task)}</span></div>{task.status === 'failed' && ((task.kind === 'analysis' || task.kind === 'collection-analysis') ? <AnalysisFailure code={task.errorCode} taskId={task.id} className="task-analysis-failure" /> : <div className="task-analysis-failure" role="alert">{task.kind === 'export' ? exportFailureMessage(task.errorCode ?? '') : task.kind === 'generation' ? generationFailureMessage(task.errorCode) : '任务执行失败'} <code>{task.errorCode}</code></div>)}<TaskAnalysisResult task={task} /><TaskOutput task={task} photos={photos} batchTasks={tasks} onOpenViewer={openViewer} />{task.kind === 'export' && task.result && <div className="task-analysis-result">成功 {Number(task.result.succeeded) || 0} · 失败 {Number(task.result.failed) || 0}{exportTaskReport(task)?.files.map((file) => <p key={file.resultId}>{file.fileName}</p>)}{exportTaskReport(task)?.failures.map((failure) => <p key={failure.resultId}>{exportFailureMessage(failure.errorCode)} · {failure.errorCode}</p>)}</div>}</div>;
+    return <div className="task-batch-member" key={task.id}><div className="task-row task-activity-row" data-task-id={task.id}><button className="task-member-preview" data-label-color={photo?.labelColor ?? undefined} type="button" disabled={!photo || !onOpenViewer} onClick={() => { if (photo && onOpenViewer) onOpenViewer(photo.id); }} aria-label={photo ? `预览 ${photo.fileName}` : '任务图片预览'}>{(photo?.thumbnailSrc || photo?.src) ? <img src={photo.thumbnailSrc || photo.src} alt={photo.fileName} /> : <TaskKindIcon kind={task.kind} />}</button><span className="task-title"><strong>{taskImageName(task, photos)}</strong><small>{taskScope(task)}</small></span><span className={`task-state state-${task.status}`}>{taskStage(task)}</span></div>{task.status === 'failed' && ((task.kind === 'analysis' || task.kind === 'collection-analysis') ? <AnalysisFailure code={task.errorCode} taskId={task.id} className="task-analysis-failure" /> : <div className="task-analysis-failure" role="alert">{task.kind === 'export' ? exportFailureMessage(task.errorCode ?? '') : task.kind === 'generation' ? generationFailureMessage(task.errorCode) : '任务执行失败'} <code>{task.errorCode}</code></div>)}<TaskAnalysisResult task={task} /><TaskOutput task={task} photos={photos} batchTasks={tasks} onOpenViewer={openViewer} />{task.kind === 'export' && <ExportActivityReport task={task} />}</div>;
   });
   return <details ref={detailRef} className={`task-batch-group${compact ? ' is-compact' : ''}`} data-task-ids={tasks.map((task) => task.id).join(' ')} onToggle={(event) => { setOpen(event.currentTarget.open); onOpenChange?.(event.currentTarget.open); }}><summary className="task-batch-summary" data-task-batch={first.id}>{summary}<TaskBatchButtons tasks={tasks} retryable={groupSummary ? groupSummary.failed + groupSummary.canceled > 0 : undefined} /></summary>{open && <div className="task-batch-members">{members()}</div>}</details>;
 }
@@ -3484,6 +3568,10 @@ function TaskBar({ panelVisibility, onTogglePanel, suspended, open, onToggle, on
   );
 }
 
+function reportCatalogPhase(id: string, phase: PerformanceSample['phase'], elapsedMs: number): void {
+  window.desktopApi.reportCatalogTiming({ id, phase, elapsedMs, at: Date.now() });
+}
+
 type LibraryWorkspaceProps = {
   active?: boolean;
   onCloseViewer?: () => void;
@@ -3523,6 +3611,8 @@ type LibraryWorkspaceProps = {
   hasMore: boolean;
   loadingMore: boolean;
   catalogDataScope: string;
+  catalogCountPending: boolean;
+  catalogTiming: { id: string; started: number } | null;
   onSelectFolder: (folderId: string | null) => void;
   onSelectFolders: (folderIds: string[]) => void;
   onSelectAlbum: (albumId: string | null) => void;
@@ -3579,6 +3669,9 @@ function collectionTitle(props: Pick<LibraryWorkspaceProps, 'catalogFolders' | '
 function CatalogWorkspace(props: LibraryWorkspaceProps & { onOpenPhotoContextMenu?: (event: React.MouseEvent, photo: Photo) => void }): React.JSX.Element {
   const [dimensionIndexTask, setDimensionIndexTask] = useState<BackgroundFileTask | null>(null);
   const [versionTarget, setVersionTarget] = useState(readVersionTarget);
+  const usesGenerationFamilies = versionTarget === 'latest-ai' || versionTarget === 'preferred-ai';
+  const [failedFamilyScope, setFailedFamilyScope] = useState<string | null>(null);
+  const familyScope = JSON.stringify([versionTarget, props.catalogDataScope]);
   const [versionResults, setVersionResults] = useState<Record<string, GenerationResult[]>>(() => Object.fromEntries(CATALOG_VERSION_RESULTS));
   const [generationCounts, setGenerationCounts] = useState<Record<string, number>>({});
   const [rawCompanions, setRawCompanions] = useState<Record<string, Photo>>(() => Object.fromEntries(CATALOG_RAW_COMPANIONS));
@@ -3602,9 +3695,8 @@ function CatalogWorkspace(props: LibraryWorkspaceProps & { onOpenPhotoContextMen
     window.addEventListener(VERSION_TARGET_CHANGED_EVENT, update);
     return () => window.removeEventListener(VERSION_TARGET_CHANGED_EVENT, update);
   }, []);
-  const versionAssetIds = useMemo(() => props.availablePhotos.map((photo) => photo.id), [props.availablePhotos]);
   useEffect(() => {
-    if (props.isDemo || !previewWindowPhotos.length) return;
+    if (props.isDemo || usesGenerationFamilies || !previewWindowPhotos.length) return;
     let active = true;
     const ids = [...new Set(previewWindowPhotos.map((photo) => photo.id))]
       .filter((id) => generationCounts[id] === undefined);
@@ -3626,8 +3718,9 @@ function CatalogWorkspace(props: LibraryWorkspaceProps & { onOpenPhotoContextMen
       }).catch(() => undefined);
     }, 120);
     return () => { active = false; window.clearTimeout(timer); };
-  }, [previewWindowPhotos, props.isDemo, generationCounts]);
+  }, [previewWindowPhotos, props.isDemo, generationCounts, usesGenerationFamilies]);
   useEffect(() => window.desktopApi.onGenerationResultsChanged(() => {
+    if (usesGenerationFamilies) { setGenerationCounts({}); return; }
     const ids = [...new Set(previewWindowPhotos.map((photo) => photo.id))];
     const visible = new Set(ids);
     setGenerationCounts((current) => Object.fromEntries(Object.entries(current).filter(([id]) => visible.has(id))));
@@ -3639,7 +3732,7 @@ function CatalogWorkspace(props: LibraryWorkspaceProps & { onOpenPhotoContextMen
         return next;
       });
     }).catch(() => undefined);
-  }), [previewWindowPhotos]);
+  }), [previewWindowPhotos, usesGenerationFamilies]);
   useEffect(() => {
     if (props.isDemo) return;
     const candidates = versionTarget === 'raw' ? props.availablePhotos : previewWindowPhotos;
@@ -3648,8 +3741,9 @@ function CatalogWorkspace(props: LibraryWorkspaceProps & { onOpenPhotoContextMen
     let active = true;
     const timer = window.setTimeout(() => { void (async () => {
       const next: Record<string, Photo> = {};
-      for (let offset = 0; offset < photos.length; offset += 100) {
+      for (let offset = 0; active && offset < photos.length; offset += 100) {
         const companions = await window.desktopApi.previewCatalogCompanions(photos.slice(offset, offset + 100).map((photo) => photo.id));
+        if (!active) return;
         const rawFiles = companions.files.filter((file) => file.kind === 'raw' && file.assetId);
         const rawIds = [...new Set(rawFiles.map((file) => file.assetId!))];
         if (!rawIds.length) continue;
@@ -3675,7 +3769,7 @@ function CatalogWorkspace(props: LibraryWorkspaceProps & { onOpenPhotoContextMen
   }, [props.isDemo, props.availablePhotos, previewWindowPhotos, resolvedRawCompanionIds, versionTarget]);
   useEffect(() => {
     if (props.isDemo) return;
-    const queriedIds = versionTarget === 'latest-ai' || versionTarget === 'preferred-ai'
+    const queriedIds = usesGenerationFamilies
       ? previewWindowPhotos.map((photo) => photo.id) : [];
     const pendingIds = queriedIds.filter((id) => !resolvedGenerationIds.has(id));
     let active = true;
@@ -3708,15 +3802,20 @@ function CatalogWorkspace(props: LibraryWorkspaceProps & { onOpenPhotoContextMen
           });
           setResolvedGenerationIds((current) => new Set([...current, ...ids]));
         }
-      } catch { /* Keep the last known versions until the next change. */ }
+      } catch { if (active) setFailedFamilyScope(familyScope); }
     };
-    if (pendingIds.length) void refresh(pendingIds);
+    const timer = pendingIds.length ? window.setTimeout(() => { void refresh(pendingIds); }, resolvedGenerationIds.size ? 110 : 0) : undefined;
     const unsubscribe = window.desktopApi.onGenerationResultsChanged(() => {
       void refresh([...visibleIds].filter((id) => resolvedGenerationIds.has(id)));
     });
-    return () => { active = false; unsubscribe(); };
-  }, [versionAssetIds, versionTarget, previewWindowPhotos, props.isDemo, props.availablePhotos, resolvedGenerationIds]);
+    return () => {
+      active = false;
+      if (timer !== undefined) window.clearTimeout(timer);
+      unsubscribe();
+    };
+  }, [versionTarget, previewWindowPhotos, props.isDemo, props.availablePhotos, resolvedGenerationIds, usesGenerationFamilies, familyScope]);
   const versionStages = useMemo(() => [...new Map(props.availablePhotos.flatMap((photo) => resolveViewerVersion(photo, [], versionTarget).stages).map((stage) => [stage.id, stage])).values()], [props.availablePhotos, versionTarget]);
+  const generatedCount = (id: string) => usesGenerationFamilies ? versionResults[id]?.length ?? 0 : generationCounts[id] ?? 0;
   const rawAvailable = useMemo(() => props.availablePhotos.some((photo) => isRawPhoto(photo) || photo.workflow?.members.some((member) => isRawPhoto(member.asset) && !member.asset.offline) || Boolean(rawCompanions[photo.id])), [props.availablePhotos, rawCompanions]);
   const visibleRawCompanions = versionTarget === 'raw' ? rawCompanions : EMPTY_RAW_COMPANIONS;
   const previewPhoto = useCallback((photo: Photo): Photo => {
@@ -3795,28 +3894,29 @@ function CatalogWorkspace(props: LibraryWorkspaceProps & { onOpenPhotoContextMen
   const groupDetailsRef = useRef(groupDetails);
   const needsDetails = props.photoFilters.groupBy.some((dimension) => metadataDimensions.has(dimension));
   const [groupFolderDetails, setGroupFolderDetails] = useState<CatalogFolder[]>([]);
-  const requestedGroupFolderIds = useRef(new Set<string>());
   const groupFolderIds = useMemo(() => props.photoFilters.groupBy.includes('folder')
     ? [...new Set(props.availablePhotos.map((photo) => photo.folderId).filter((id): id is string => Boolean(id)))]
     : [], [props.availablePhotos, props.photoFilters.groupBy]);
   useEffect(() => {
     if (!groupFolderIds.length || props.isDemo) return;
     const known = new Set([...props.catalogFolders, ...groupFolderDetails].map((folder) => folder.id));
-    const missing = groupFolderIds.filter((id) => !known.has(id) && !requestedGroupFolderIds.current.has(id));
+    const missing = groupFolderIds.filter((id) => !known.has(id));
     if (!missing.length) return;
-    for (const id of missing) requestedGroupFolderIds.current.add(id);
     let active = true;
-    const batches = Array.from({ length: Math.ceil(missing.length / 128) }, (_, index) => missing.slice(index * 128, (index + 1) * 128));
-    void Promise.all(batches.map(async (ids) => {
-      try {
-        return (await window.desktopApi.listCatalogFolderNavigation({ expandedIds: [], selectedFolderIds: ids })).folders;
-      } catch {
-        for (const id of ids) requestedGroupFolderIds.current.delete(id);
-        return [];
+    const load = async () => {
+      const newFolders: CatalogFolder[] = [];
+      for (let offset = 0; active && offset < missing.length; offset += 128) {
+        try {
+          const result = await window.desktopApi.listCatalogFolderNavigation({
+            expandedIds: [], selectedFolderIds: missing.slice(offset, offset + 128)
+          });
+          newFolders.push(...result.folders);
+        } catch { /* Keep known folder labels until the next catalog change. */ }
       }
-    })).then((results) => {
-      if (active) setGroupFolderDetails((current) => [...new Map([...current, ...results.flat()].map((folder) => [folder.id, folder])).values()]);
-    });
+      if (!active || !newFolders.some((folder) => !known.has(folder.id))) return;
+      setGroupFolderDetails((current) => [...new Map([...current, ...newFolders].map((folder) => [folder.id, folder])).values()]);
+    };
+    void load();
     return () => { active = false; };
   }, [groupFolderIds, groupFolderDetails, props.catalogFolders, props.isDemo]);
   const foldersForGrouping = useMemo(() => {
@@ -3848,7 +3948,8 @@ function CatalogWorkspace(props: LibraryWorkspaceProps & { onOpenPhotoContextMen
     const entry = groupDetails[photo.id];
     return entry && entry.modifiedAt === photo.modifiedAt ? [[photo.id, entry.data]] : [];
   })) as Record<string, FileDetails | null>, [groupDetails, props.availablePhotos]);
-  const folderNamesPending = props.photoFilters.groupBy.includes('folder') && groupFolderIds.some((id) => !foldersForGrouping.some((folder) => folder.id === id));
+  const knownGroupingFolderIds = useMemo(() => new Set(foldersForGrouping.map((folder) => folder.id)), [foldersForGrouping]);
+  const folderNamesPending = groupFolderIds.some((id) => !knownGroupingFolderIds.has(id));
   const groupingPending = (needsDetails && missingDetails.length > 0) || folderNamesPending;
   const groupingScope = JSON.stringify([props.selectedFolderId, props.selectedFolderIds, props.selectedAlbumId, props.selectedSmartCollection, props.selectedTagId, props.favoriteOnly, props.searchQuery, props.sortBy, props.sortDirection, props.photoFilters.mediaType, props.photoFilters.minimumRating, props.photoFilters.ratingOperator, props.photoFilters.flags, props.photoFilters.colors, props.photoFilters.groupBy]);
   const establishedGrouping = useRef<string | null>(null);
@@ -3856,8 +3957,8 @@ function CatalogWorkspace(props: LibraryWorkspaceProps & { onOpenPhotoContextMen
   const grouped = props.photoFilters.groupBy.length > 0 && (!groupingPending || establishedGrouping.current === groupingScope);
   const groupablePhotos = useMemo(() => grouped && groupingPending
     ? props.availablePhotos.filter((photo) => (!needsDetails || Boolean(groupDetails[photo.id] && groupDetails[photo.id]?.modifiedAt === photo.modifiedAt))
-      && (!props.photoFilters.groupBy.includes('folder') || !photo.folderId || foldersForGrouping.some((folder) => folder.id === photo.folderId)))
-    : props.availablePhotos, [grouped, groupingPending, props.availablePhotos, props.photoFilters.groupBy, needsDetails, groupDetails, foldersForGrouping]);
+      && (!props.photoFilters.groupBy.includes('folder') || !photo.folderId || knownGroupingFolderIds.has(photo.folderId)))
+    : props.availablePhotos, [grouped, groupingPending, props.availablePhotos, props.photoFilters.groupBy, needsDetails, groupDetails, knownGroupingFolderIds]);
   const photoGroups = useMemo(() => groupCatalogPhotos(groupablePhotos, grouped ? props.photoFilters.groupBy : [], foldersForGrouping, props.photoFilters.groupOrder, metadata, props.catalogPhotoFolderIds), [groupablePhotos, grouped, props.photoFilters.groupBy, props.photoFilters.groupOrder, foldersForGrouping, props.catalogPhotoFolderIds, metadata]);
   const defaultGroupTitle = collectionTitle(props);
   const setFilter = <K extends keyof PhotoFilters>(key: K, value: React.SetStateAction<PhotoFilters[K]>) => {
@@ -3866,6 +3967,8 @@ function CatalogWorkspace(props: LibraryWorkspaceProps & { onOpenPhotoContextMen
   const selection = props.selection;
   const setSelection = props.onSelectionChange;
   const gridRef = useRef<HTMLElement>(null);
+  const paginationAnchorTop = useRef<number | null>(null);
+  const paginationAnchoredAt = useRef(0);
   const scrollFrame = useRef<number | null>(null);
   const scrollSaveTimer = useRef<number | null>(null);
   const scrollRestore = useRef<{ key: string; top: number } | null>(null);
@@ -4040,13 +4143,25 @@ function CatalogWorkspace(props: LibraryWorkspaceProps & { onOpenPhotoContextMen
   const { hasMore, loadingMore, onLoadMore } = props;
   const loadMoreWhenNearEnd = useCallback((element: HTMLElement) => {
     if (!hasMore || loadingMore || props.catalogDataScope !== dataScope) return;
+    if (paginationAnchoredAt.current && performance.now() - paginationAnchoredAt.current < CATALOG_GROUP_PAGE_SETTLE_MS) return;
+    // A correction after regrouping can move the scrollbar without any user
+    // input. Only a subsequent scroll should request another page.
+    if (paginationAnchorTop.current !== null) {
+      if (Math.abs(element.scrollTop - paginationAnchorTop.current) < 1) return;
+      paginationAnchorTop.current = null;
+    }
     const remaining = element.scrollHeight - element.scrollTop - element.clientHeight;
     if (remaining <= Math.max(1_200, element.clientHeight * 6)) onLoadMore();
   }, [hasMore, loadingMore, onLoadMore, props.catalogDataScope, dataScope]);
   const handleCatalogScroll = useCallback((event: React.UIEvent<HTMLElement>) => {
+    const grid = event.currentTarget;
+    const at = performance.now();
+    const top = grid.scrollTop;
+    const previous = catalogScrollMotion.get(grid);
+    const speed = previous ? Math.abs(top - previous.top) * 1_000 / Math.max(1, at - previous.at) : 0;
+    catalogScrollMotion.set(grid, { at, top, fast: speed > Math.max(1_200, listViewport.height * 2.5) });
     setColumnMenu(null);
     if (!scrollRestore.current) {
-      const top = event.currentTarget.scrollTop;
       if (scrollSaveTimer.current !== null) window.clearTimeout(scrollSaveTimer.current);
       scrollSaveTimer.current = window.setTimeout(() => { saveCatalogScroll(scrollKey, top); scrollSaveTimer.current = null; }, 200);
     }
@@ -4061,7 +4176,18 @@ function CatalogWorkspace(props: LibraryWorkspaceProps & { onOpenPhotoContextMen
       const threshold = viewMode === 'list' ? 228 : viewMode === 'grid' ? Math.max(400, estimatedGridStride * 5) : 500;
       setListViewport((current) => current.height === height && Math.abs(current.top - top) < threshold ? current : { top, height });
     });
-  }, [loadMoreWhenNearEnd, scrollKey, viewMode, thumbnailSize]);
+  }, [loadMoreWhenNearEnd, scrollKey, viewMode, thumbnailSize, listViewport.height]);
+  const handleCatalogWheel = (event: React.WheelEvent<HTMLElement>) => {
+    scrollRestore.current = null;
+    scrollRestoredKey.current = scrollKey;
+    if (event.deltaY <= 0 || event.ctrlKey || paginationAnchorTop.current === null || !event.nativeEvent.isTrusted) return;
+    const grid = event.currentTarget;
+    if (performance.now() - paginationAnchoredAt.current < CATALOG_GROUP_PAGE_SETTLE_MS) return;
+    if (grid.scrollHeight - grid.scrollTop - grid.clientHeight > 1) return;
+    // At the very bottom, a real wheel gesture may have no scroll event.
+    paginationAnchorTop.current = null;
+    loadMoreWhenNearEnd(grid);
+  };
   useEffect(() => () => {
     if (scrollFrame.current !== null) cancelAnimationFrame(scrollFrame.current);
     if (scrollSaveTimer.current !== null) window.clearTimeout(scrollSaveTimer.current);
@@ -4079,6 +4205,8 @@ function CatalogWorkspace(props: LibraryWorkspaceProps & { onOpenPhotoContextMen
   useLayoutEffect(() => {
     if (scrollSaveTimer.current !== null) window.clearTimeout(scrollSaveTimer.current);
     scrollSaveTimer.current = null;
+    paginationAnchorTop.current = null;
+    paginationAnchoredAt.current = 0;
     scrollRestore.current = { key: scrollKey, top: readCatalogScroll(scrollKey) };
     scrollRestoredKey.current = null;
     if (gridRef.current && props.catalogDataScope === dataScope) gridRef.current.scrollTop = 0;
@@ -4112,8 +4240,10 @@ function CatalogWorkspace(props: LibraryWorkspaceProps & { onOpenPhotoContextMen
     // A fast scrollbar jump can reach the end before the newly appended page
     // has been painted. Recheck after each page so loading continues without
     // requiring another user scroll event.
-    if (!hasMore || loadingMore || !gridRef.current) return;
-    loadMoreWhenNearEnd(gridRef.current);
+    const grid = gridRef.current;
+    if (!hasMore || loadingMore || !grid || grid.classList.contains('is-initial-layout-pending')) return;
+    if (grid.scrollTop === 0 && grid.scrollHeight > grid.clientHeight) return;
+    loadMoreWhenNearEnd(grid);
   }, [props.availablePhotos.length, hasMore, loadingMore, loadMoreWhenNearEnd]);
 
   useEffect(() => {
@@ -4248,7 +4378,7 @@ function CatalogWorkspace(props: LibraryWorkspaceProps & { onOpenPhotoContextMen
   const selectButton = (photo: Photo) => <input className="catalog-list-select" type="checkbox" aria-label={`选择 ${photo.fileName}`} checked={selection.selectedIds.has(photo.id)} onClick={(event) => event.stopPropagation()} onChange={() => selectPhoto(photo, 'toggle')} />;
   const photoImage = (photo: Photo) => {
     const preview = previewPhoto(photo);
-    return <span className="catalog-list-thumb">{preview.thumbnailSrc || preview.src ? <CatalogImage src={preview.thumbnailSrc ?? preview.src} alt="" eager={eagerCatalogIds.has(photo.id)} /> : <Image size={18} />}{mediaTypeForFormat(photo.format) === 'video' && <VideoHoverPreview assetId={photo.id} />}{photo.liveMotionUrl && <span className="catalog-media-badge is-live" title="实况照片" aria-label="实况照片"><Sparkles size={11} /></span>}{mediaTypeForFormat(photo.format) === 'video' && <VideoDurationBadge assetId={photo.id} />}{(generationCounts[photo.id] ?? 0) > 0 && <span className="catalog-generation-count" title={`${generationCounts[photo.id]!} 张 AI 生成图`} aria-label={`${generationCounts[photo.id]!} 张 AI 生成图`}><Sparkles size={9} />{generationCounts[photo.id]!}</span>}</span>;
+    return <span className="catalog-list-thumb">{preview.thumbnailSrc || preview.src ? <CatalogImage src={preview.thumbnailSrc ?? preview.src} alt="" eager={eagerCatalogIds.has(photo.id)} /> : <Image size={18} />}{mediaTypeForFormat(photo.format) === 'video' && <VideoHoverPreview assetId={photo.id} />}{photo.liveMotionUrl && <span className="catalog-media-badge is-live" title="实况照片" aria-label="实况照片"><Sparkles size={11} /></span>}{mediaTypeForFormat(photo.format) === 'video' && <VideoDurationBadge assetId={photo.id} />}{generatedCount(photo.id) > 0 && <span className="catalog-generation-count" title={`${generatedCount(photo.id)} 张 AI 生成图`} aria-label={`${generatedCount(photo.id)} 张 AI 生成图`}><Sparkles size={9} />{generatedCount(photo.id)}</span>}</span>;
   };
   const columns = catalogColumns.filter((column) => visibleColumns.includes(column.id));
   const listStyle = { gridTemplateColumns: `24px ${columns.map((column) => column.width).join(' ')}` };
@@ -4368,10 +4498,68 @@ function CatalogWorkspace(props: LibraryWorkspaceProps & { onOpenPhotoContextMen
   const rawLayoutReady = props.isDemo || versionTarget !== 'raw' || props.availablePhotos.every((photo) => isRawPhoto(photo)
     || photo.workflow?.members.some((member) => isRawPhoto(member.asset) && !member.asset.offline)
     || resolvedRawCompanionIds.has(photo.id));
-  const versionLayoutReady = rawLayoutReady && (props.isDemo || (versionTarget !== 'latest-ai' && versionTarget !== 'preferred-ai') || previewWindowPhotos.every((photo) => resolvedGenerationIds.has(photo.id)));
-  const catalogLayoutReady = versionLayoutReady && (viewMode === 'grid' || viewMode === 'list' || (viewMode === 'justified' ? Boolean(justifiedLayout) : Boolean(masonryLayout)));
+  const versionLayoutReady = rawLayoutReady && (props.isDemo || !usesGenerationFamilies || failedFamilyScope === familyScope
+    || (previewWindowPhotos.length > 0 && props.availablePhotos.includes(previewWindowPhotos[0]!)
+      && previewWindowPhotos.every((photo) => resolvedGenerationIds.has(photo.id))));
+  const needsAspectLayout = viewMode === 'justified' || viewMode === 'masonry';
+  const hasAspectLayout = viewMode === 'justified' ? Boolean(justifiedLayout) : Boolean(masonryLayout);
+  const catalogLayoutReady = versionLayoutReady && (!needsAspectLayout || hasAspectLayout);
+  // Only gate the initial paint for the selected version. New windows coming
+  // into view during scrolling must not hide the existing gallery.
+  const paintedAspectScope = useRef<string | null>(null);
+  const aspectScope = JSON.stringify([props.catalogDataScope, viewMode, versionTarget]);
+  const initialAspectPending = needsAspectLayout && !catalogLayoutReady && paintedAspectScope.current !== aspectScope;
+  useLayoutEffect(() => {
+    if (needsAspectLayout && catalogLayoutReady && props.availablePhotos.length) paintedAspectScope.current = aspectScope;
+  }, [aspectScope, catalogLayoutReady, needsAspectLayout, props.availablePhotos.length]);
   const gridVisiblePhotos = useMemo(() => gridWindow ? props.availablePhotos.slice(gridWindow.startRow * gridColumns, gridWindow.endRow * gridColumns) : null, [props.availablePhotos, gridWindow, gridColumns]);
   const justifiedPhotos = useMemo(() => photoGroups.flatMap((group) => group.items), [photoGroups]);
+  const previousGroupedLayout = useRef<{ key: string; count: number; width: number; size: number; positions: () => Map<string, { top: number; bottom: number }> } | null>(null);
+  useLayoutEffect(() => {
+    const previous = previousGroupedLayout.current;
+    if (!grouped) { previousGroupedLayout.current = null; return; }
+    // Calculate positions only when a page extends the current collection.
+    const positions = () => {
+      const result = new Map<string, { top: number; bottom: number }>();
+      if (justifiedLayout) for (const row of justifiedLayout.rows) {
+        for (let index = row.start; index < row.end; index += 1) {
+          result.set(justifiedPhotos[index]!.id, { top: row.top + 8, bottom: row.top + 8 + row.height });
+        }
+      } else if (masonryLayout) for (const [id, card] of masonryLayout.positions) {
+        result.set(id, { top: card.top, bottom: card.top + card.height });
+      } else if (groupedGridLayout) for (const { group, rowsStart } of groupedGridLayout) {
+        for (const [index, photo] of group.items.entries()) {
+          const top = rowsStart + Math.floor(index / gridColumns) * gridRowStride;
+          result.set(photo.id, { top, bottom: top + gridRowHeight });
+        }
+      } else if (viewMode === 'list') for (const { group, start } of listGroupLayout) {
+        for (const [index, photo] of group.items.entries()) {
+          const top = start + 49 + index * 57;
+          result.set(photo.id, { top, bottom: top + 57 });
+        }
+      }
+      return result;
+    };
+    const count = props.availablePhotos.length;
+    previousGroupedLayout.current = { key: scrollKey, count, width: gridWidth, size: thumbnailSize, positions };
+    const grid = gridRef.current;
+    if (!grid || !grid.scrollTop || scrollRestore.current || !previous || previous.key !== scrollKey || previous.count >= count
+      || previous.width !== gridWidth || previous.size !== thumbnailSize) return;
+    const top = grid.scrollTop;
+    const viewportBottom = top + grid.clientHeight;
+    const next = positions();
+    let anchor: { top: number; nextTop: number } | undefined;
+    for (const [id, card] of previous.positions()) {
+      const nextCard = next.get(id);
+      if (nextCard && card.bottom > top && card.top < viewportBottom
+        && (!anchor || Math.abs(card.top - top) < Math.abs(anchor.top - top))) anchor = { top: card.top, nextTop: nextCard.top };
+    }
+    if (!anchor || Math.abs(anchor.nextTop - anchor.top) < 1) return;
+    grid.scrollTop = top + anchor.nextTop - anchor.top;
+    paginationAnchorTop.current = grid.scrollTop;
+    paginationAnchoredAt.current = performance.now();
+    setListViewport({ top: grid.scrollTop, height: grid.clientHeight });
+  }, [grouped, scrollKey, props.availablePhotos.length, gridWidth, thumbnailSize, justifiedLayout, justifiedPhotos, masonryLayout, groupedGridLayout, gridColumns, gridRowStride, gridRowHeight, viewMode, listGroupLayout]);
   const justifiedVisibleGroups = useMemo(() => justifiedWindow?.rows.map((row) => ({ key: `row:${row.start}`, title: '', count: row.end - row.start, items: justifiedPhotos.slice(row.start, row.end), showHeader: false })), [justifiedWindow, justifiedPhotos]);
   const gridVisibleGroups = useMemo(() => {
     if (justifiedVisibleGroups) return justifiedVisibleGroups;
@@ -4385,6 +4573,29 @@ function CatalogWorkspace(props: LibraryWorkspaceProps & { onOpenPhotoContextMen
     const visible = (viewMode === 'list' ? listGroups : gridVisibleGroups).flatMap((group) => group.items);
     setPreviewWindowPhotos((current) => current.length === visible.length && current.every((photo, index) => photo === visible[index]) ? current : visible);
   }, [viewMode, listGroups, gridVisibleGroups]);
+  useLayoutEffect(() => {
+    if (!props.catalogTiming || props.catalogDataScope !== dataScope) return;
+    const grid = gridRef.current;
+    if (!grid) return;
+    const { id, started } = props.catalogTiming;
+    let cardSeen = false;
+    const observer = new MutationObserver(update);
+    const timer = window.setTimeout(() => observer.disconnect(), 15_000);
+    function update() {
+      if (!cardSeen && grid && getComputedStyle(grid).visibility !== 'hidden' && grid.querySelector('.catalog-card, .catalog-list-row')) {
+        cardSeen = true;
+        reportCatalogPhase(id, 'catalog-first-card', performance.now() - started);
+      }
+      if (cardSeen && grid?.querySelector('img.is-ready')) {
+        reportCatalogPhase(id, 'catalog-first-thumbnail', performance.now() - started);
+        observer.disconnect();
+        window.clearTimeout(timer);
+      }
+    }
+    observer.observe(grid, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] });
+    update();
+    return () => { observer.disconnect(); window.clearTimeout(timer); };
+  }, [props.catalogTiming, props.catalogDataScope, dataScope]);
   const groupHeadingContent = (title: string, count: number) => <span className="catalog-group-heading-content"><strong>{title}</strong><span title="当前已加载的照片数量">{count} 张</span></span>;
   const listRows = listGroups.flatMap((group) => [...(group.showHeader ? [<header className="catalog-group-heading" key={`group:${group.key}`}>{groupHeadingContent(group.title, group.count)}</header>] : []), ...group.items.map((photo) => <div className={`catalog-list-row${selection.selectedIds.has(photo.id) ? ' is-selected' : ''}${selection.focusId === photo.id ? ' is-focused' : ''}`} style={listStyle} role="option" aria-selected={selection.selectedIds.has(photo.id)} tabIndex={0} key={photo.id} data-asset-id={photo.id} data-label-color={photo.labelColor ?? undefined} aria-description={photo.labelColor ? `${photoColorName(photo.labelColor)}标签` : undefined} draggable={!props.isDemo} onDragStart={(event) => dragDisplayed(event, photo)} onDragEnd={finishPhotoDrag} onClick={(event) => selectPhoto(photo, event.shiftKey ? 'range' : event.metaKey || event.ctrlKey ? 'toggle' : 'replace')} onKeyDown={(event) => { if (event.key === 'Enter') props.onOpenViewer(photo.id, grouped ? orderedIds : undefined); }} onContextMenu={(event) => props.onOpenPhotoContextMenu?.(event, photo)} onDoubleClick={() => { selectPhoto(photo, 'replace'); props.onOpenViewer(photo.id, grouped ? orderedIds : undefined); }}>
     {selectButton(photo)}{columns.map((column) => <span className={`catalog-list-cell catalog-list-cell-${column.id}`} key={column.id}>{field(photo, column.id)}</span>)}
@@ -4396,7 +4607,7 @@ function CatalogWorkspace(props: LibraryWorkspaceProps & { onOpenPhotoContextMen
           <PhotoFilterBar scope="图库" search={props.filterSearch} setSearch={props.onSearchChange} mediaType={props.photoFilters.mediaType} setMediaType={(value) => setFilter('mediaType', value)} minimumRating={minimumRating} setMinimumRating={(value) => setFilter('minimumRating', value)} ratingOperator={ratingOperator} setRatingOperator={(value) => setFilter('ratingOperator', value)} flags={flags} setFlags={(value) => setFilter('flags', value)} colors={colors} setColors={(value) => setFilter('colors', value)} onlyFavorites={false} setOnlyFavorites={props.onFavoriteOnlyChange} favoriteOnly={props.favoriteOnly} onFavoriteOnlyChange={props.onFavoriteOnlyChange} renderTools={(filterTools) => <CatalogBrowseControls value={props.photoFilters} onChange={(next) => props.onPhotoFiltersChange((current) => ({ ...current, ...next }))} pending={missingDetails.length + (needsDetails ? Math.max(0, props.totalCount - props.availablePhotos.length) : 0)} total={props.totalCount} tools={{
             ...filterTools,
             title: <strong className="catalog-toolbar-title" title={defaultGroupTitle}>{defaultGroupTitle}</strong>,
-            count: <span className="catalog-toolbar-count" title="当前集合的文件数量">{props.totalCount} 张</span>,
+            count: <span className="catalog-toolbar-count" title={props.catalogCountPending ? '正在计算当前集合的精确数量' : '当前集合的文件数量'}>{props.catalogCountPending ? `已加载 ${props.availablePhotos.length} 张` : `${props.totalCount} 张`}</span>,
             workflow: !props.isDemo && <FileWorkflowControl scope={{ folderId: props.selectedFolderId, albumId: props.selectedAlbumId }} folders={props.catalogFolders} scopeName={collectionTitle(props)} />,
             version: !props.isDemo && <VersionTargetSelect stages={versionStages} value={versionTarget} onChange={saveVersionTarget} label="图库流程版本" rawAvailable={rawAvailable} />,
             view: <div className="catalog-view-switcher" role="group" aria-label="图库视图">
@@ -4413,9 +4624,9 @@ function CatalogWorkspace(props: LibraryWorkspaceProps & { onOpenPhotoContextMen
             {props.catalogFolders.length === 0 && <button className="primary-action compact" type="button" onClick={() => void props.onImportFolders()}><Plus size={14} />选择文件夹</button>}
           </section>
         ) : viewMode === 'list' ? (
-          <section className={`catalog-list-view${listWindow ? ' is-windowed' : ''}`} role="listbox" aria-multiselectable="true" ref={gridRef} tabIndex={0} onWheel={() => { scrollRestore.current = null; scrollRestoredKey.current = scrollKey; }} onPointerDown={() => { scrollRestore.current = null; scrollRestoredKey.current = scrollKey; }} onScroll={handleCatalogScroll} onKeyDown={(event) => { if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'a' && !(event.target instanceof Element && event.target.closest('input, textarea, select, [contenteditable="true"]'))) { event.preventDefault(); setSelection(selectAll(orderedIds)); } else if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(event.key) && orderedIds.length && !(event.target instanceof Element && event.target.closest('input, textarea, select, [role="slider"]'))) { event.preventDefault(); const current = Math.max(0, orderedIds.indexOf(selection.focusId ?? props.selectedAssetId ?? orderedIds[0]!)); const nextId = orderedIds[clamp(current + (event.key === 'ArrowLeft' || event.key === 'ArrowUp' ? -1 : 1), 0, orderedIds.length - 1)]!; setSelection((value) => updateSelection(value, orderedIds, nextId, event.shiftKey ? 'range' : 'replace')); props.onSelectedAssetChange(nextId); event.currentTarget.querySelector<HTMLElement>(`[data-asset-id="${nextId}"]`)?.scrollIntoView({ block: 'nearest' }); } }} aria-label="图库列表视图"><div className="catalog-list-header" style={listStyle} onContextMenu={(event) => { event.preventDefault(); setColumnMenu({ x: event.clientX, y: event.clientY }); }}><input className="catalog-list-select" type="checkbox" aria-label="全选当前列表" title="全选当前列表" checked={allVisibleSelected} ref={(element) => { if (element) element.indeterminate = someVisibleSelected && !allVisibleSelected; }} onChange={() => setSelection(allVisibleSelected ? { selectedIds: new Set(), anchorId: null, focusId: null } : selectAll(orderedIds))} />{columns.map((column) => <span key={column.id}>{column.label}</span>)}</div>{listWindow && <div aria-hidden="true" style={{ height: listWindow.before }} />}{listRows}{listWindow && <div aria-hidden="true" style={{ height: listWindow.after }} />}{props.hasMore && <button className="catalog-load-more" type="button" disabled={props.loadingMore} onClick={props.onLoadMore}>{props.loadingMore ? '加载中…' : '加载更多'}</button>}</section>
+          <section className={`catalog-list-view${listWindow ? ' is-windowed' : ''}`} role="listbox" aria-multiselectable="true" ref={gridRef} tabIndex={0} onWheel={handleCatalogWheel} onPointerDown={() => { scrollRestore.current = null; scrollRestoredKey.current = scrollKey; }} onScroll={handleCatalogScroll} onKeyDown={(event) => { if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'a' && !(event.target instanceof Element && event.target.closest('input, textarea, select, [contenteditable="true"]'))) { event.preventDefault(); setSelection(selectAll(orderedIds)); } else if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(event.key) && orderedIds.length && !(event.target instanceof Element && event.target.closest('input, textarea, select, [role="slider"]'))) { event.preventDefault(); const current = Math.max(0, orderedIds.indexOf(selection.focusId ?? props.selectedAssetId ?? orderedIds[0]!)); const nextId = orderedIds[clamp(current + (event.key === 'ArrowLeft' || event.key === 'ArrowUp' ? -1 : 1), 0, orderedIds.length - 1)]!; setSelection((value) => updateSelection(value, orderedIds, nextId, event.shiftKey ? 'range' : 'replace')); props.onSelectedAssetChange(nextId); event.currentTarget.querySelector<HTMLElement>(`[data-asset-id="${nextId}"]`)?.scrollIntoView({ block: 'nearest' }); } }} aria-label="图库列表视图"><div className="catalog-list-header" style={listStyle} onContextMenu={(event) => { event.preventDefault(); setColumnMenu({ x: event.clientX, y: event.clientY }); }}><input className="catalog-list-select" type="checkbox" aria-label="全选当前列表" title="全选当前列表" checked={allVisibleSelected} ref={(element) => { if (element) element.indeterminate = someVisibleSelected && !allVisibleSelected; }} onChange={() => setSelection(allVisibleSelected ? { selectedIds: new Set(), anchorId: null, focusId: null } : selectAll(orderedIds))} />{columns.map((column) => <span key={column.id}>{column.label}</span>)}</div>{listWindow && <div aria-hidden="true" style={{ height: listWindow.before }} />}{listRows}{listWindow && <div aria-hidden="true" style={{ height: listWindow.after }} />}{props.hasMore && <button className="catalog-load-more" type="button" disabled={props.loadingMore} onClick={props.onLoadMore}>{props.loadingMore ? '加载中…' : '加载更多'}</button>}</section>
         ) : (
-          <section className={`catalog-grid${viewMode === 'masonry' ? ' catalog-masonry' : ''}${viewMode === 'justified' ? ' catalog-justified' : ''}${grouped ? ' is-grouped' : ''}${gridWindow || groupedGridWindow || justifiedWindow || masonryWindow ? ' is-windowed' : ''}${catalogLayoutReady ? '' : ' is-layout-pending'}`} style={{ '--thumbnail-size': `${thumbnailSize}px`, '--thumbnail-height': `${Math.round(thumbnailSize * 112 / 155)}px`, '--virtual-row-height': `${gridRowHeight}px` } as React.CSSProperties} role="listbox" aria-label="图库照片" aria-multiselectable="true" aria-busy={!catalogLayoutReady} data-loaded-count={props.availablePhotos.length} ref={gridRef} tabIndex={0} onWheel={() => { scrollRestore.current = null; scrollRestoredKey.current = scrollKey; }} onScroll={handleCatalogScroll} onPointerDown={(event) => {
+          <section className={`catalog-grid${viewMode === 'masonry' ? ' catalog-masonry' : ''}${viewMode === 'justified' ? ' catalog-justified' : ''}${grouped ? ' is-grouped' : ''}${gridWindow || groupedGridWindow || justifiedWindow || masonryWindow ? ' is-windowed' : ''}${catalogLayoutReady ? '' : ' is-layout-pending'}${initialAspectPending ? ' is-initial-layout-pending' : ''}`} style={{ '--thumbnail-size': `${thumbnailSize}px`, '--thumbnail-height': `${Math.round(thumbnailSize * 112 / 155)}px`, '--virtual-row-height': `${gridRowHeight}px` } as React.CSSProperties} role="listbox" aria-label="图库照片" aria-multiselectable="true" aria-busy={!catalogLayoutReady} data-loaded-count={props.availablePhotos.length} ref={gridRef} tabIndex={0} onWheel={handleCatalogWheel} onScroll={handleCatalogScroll} onPointerDown={(event) => {
             scrollRestore.current = null; scrollRestoredKey.current = scrollKey;
             if (event.button !== 0 || (event.target !== event.currentTarget && !(event.target instanceof Element && event.target.classList.contains('catalog-group-grid')))) return;
             event.currentTarget.setPointerCapture(event.pointerId);
@@ -4462,7 +4673,7 @@ function CatalogWorkspace(props: LibraryWorkspaceProps & { onOpenPhotoContextMen
                 const preview = previewPhoto(photo);
                 const justifiedSize = justifiedSizes[photo.id];
                 return <button className={`catalog-card${selection.selectedIds.has(photo.id) ? ' is-selected' : ''}${selection.selectedIds.size > 1 && selection.selectedIds.has(photo.id) ? ' is-multi-selected' : ''}${selection.focusId === photo.id ? ' is-focused' : ''}${photo.offline ? ' is-offline' : ''}`} style={masonryWindow ? masonryLayout!.positions.get(photo.id) : viewMode === 'justified' && justifiedSize ? { width: justifiedSize.width, '--thumbnail-height': `${justifiedSize.height}px` } as React.CSSProperties : undefined} type="button" role="option" aria-selected={selection.selectedIds.has(photo.id)} aria-grabbed={selection.selectedIds.has(photo.id)} data-asset-id={photo.id} data-index-width={preview.width ?? undefined} data-index-height={preview.height ?? undefined} data-label-color={photo.labelColor ?? undefined} aria-description={photo.labelColor ? `${photoColorName(photo.labelColor)}标签` : undefined} draggable key={photo.id} onDragStart={(event) => dragDisplayed(event, photo)} onDragEnd={finishPhotoDrag} onContextMenu={(event) => props.onOpenPhotoContextMenu?.(event, photo)} onClick={(event) => selectPhoto(photo, event.shiftKey ? 'range' : event.metaKey || event.ctrlKey ? 'toggle' : 'replace')} onDoubleClick={() => { if (!selection.selectedIds.has(photo.id)) selectPhoto(photo, 'replace'); props.onOpenViewer(photo.id, grouped ? orderedIds : undefined); }}>
-              <span className="catalog-card-image"><span className="raw-placeholder"><Image size={25} /><small>{photo.format}</small></span>{preview.thumbnailSrc || preview.src ? <GalleryThumbnail key={preview.thumbnailSrc ?? preview.src} src={preview.thumbnailSrc ?? preview.src} previewSrc={preview.src} eager={eagerCatalogIds.has(photo.id)} /> : null}{mediaTypeForFormat(photo.format) === 'video' && <VideoHoverPreview assetId={photo.id} />}{photo.liveMotionUrl && <span className="catalog-media-badge is-live" title="实况照片" aria-label="实况照片"><Sparkles size={12} /></span>}{mediaTypeForFormat(photo.format) === 'video' && <VideoDurationBadge assetId={photo.id} />}{(generationCounts[photo.id] ?? 0) > 0 && <span className="catalog-generation-count" title={`${generationCounts[photo.id]!} 张 AI 生成图`} aria-label={`${generationCounts[photo.id]!} 张 AI 生成图`}><Sparkles size={11} />{generationCounts[photo.id]!}</span>}{selection.selectedIds.size > 1 && selection.selectedIds.has(photo.id) && <span className="selection-check"><Check size={12} /></span>}{photo.offline && <i className="offline-badge">离线</i>}</span>
+              <span className="catalog-card-image"><span className="raw-placeholder"><Image size={25} /><small>{photo.format}</small></span>{preview.thumbnailSrc || preview.src ? <GalleryThumbnail key={preview.thumbnailSrc ?? preview.src} src={preview.thumbnailSrc ?? preview.src} previewSrc={preview.src} eager={eagerCatalogIds.has(photo.id)} /> : null}{mediaTypeForFormat(photo.format) === 'video' && <VideoHoverPreview assetId={photo.id} />}{photo.liveMotionUrl && <span className="catalog-media-badge is-live" title="实况照片" aria-label="实况照片"><Sparkles size={12} /></span>}{mediaTypeForFormat(photo.format) === 'video' && <VideoDurationBadge assetId={photo.id} />}{generatedCount(photo.id) > 0 && <span className="catalog-generation-count" title={`${generatedCount(photo.id)} 张 AI 生成图`} aria-label={`${generatedCount(photo.id)} 张 AI 生成图`}><Sparkles size={11} />{generatedCount(photo.id)}</span>}{selection.selectedIds.size > 1 && selection.selectedIds.has(photo.id) && <span className="selection-check"><Check size={12} /></span>}{photo.offline && <i className="offline-badge">离线</i>}</span>
               <span className="catalog-photo-badges"><PhotoFlag photo={photo} /></span>
               <span className="catalog-card-meta"><strong title={photo.fileName}>{photo.fileName}</strong>{photo.rating > 0 && <span className="catalog-card-rating" aria-label={`${photo.rating} 星`}>{Array.from({ length: photo.rating }, (_, index) => <Star key={index} size={10} fill="currentColor" />)}</span>}{photo.workflow && <small title={`${photo.workflow.name} · 按规则关联`}>{photo.workflow.members.length} 版本</small>}{photo.workflowConflict && <small title="多条流程规则同时匹配，已保留独立显示">规则冲突</small>}</span>
             </button>;
@@ -4623,10 +4834,7 @@ function PopulatedLibraryWorkspace(props: PopulatedLibraryWorkspaceProps): React
         while (VIEWER_IMAGE_PRELOADS.size > 4) VIEWER_IMAGE_PRELOADS.delete(VIEWER_IMAGE_PRELOADS.keys().next().value!);
       }).catch(() => undefined).finally(() => VIEWER_IMAGE_PRELOAD_PENDING.delete(src));
     };
-    if (document.visibilityState === 'visible') for (const photo of neighbors) {
-      preload(photo.src);
-      if (photo.originalSrc) preload(photo.originalSrc);
-    }
+    if (document.visibilityState === 'visible') for (const photo of neighbors) preload(photo.thumbnailSrc ?? photo.src);
   }, [availablePhotos, orderedIds, selected.id, view]);
   const collectionName = selectedFolderId
     ? catalogFolders.find((folder) => folder.id === selectedFolderId)?.name ?? '文件夹'
@@ -6617,8 +6825,34 @@ function exportFailureMessage(errorCode: string): string {
 }
 
 function exportTaskReport(task: PersistedTask): ExportReport | null {
-  // Export results are validated and stripped of private fields at the main-process IPC boundary.
-  return task.kind === 'export' && task.result ? task.result as ExportReport : null;
+  return task.kind === 'export' && Array.isArray(task.result?.files) && Array.isArray(task.result?.failures)
+    ? task.result as ExportReport : null;
+}
+
+function useLiveExportReport(task: PersistedTask | undefined): ExportReport | null {
+  const saved = task && exportTaskReport(task);
+  const id = task?.kind === 'export' && task.result && !saved ? task.id : undefined;
+  const updatedAt = task?.updatedAt;
+  const [live, setLive] = useState<ExportReport | null>(null);
+  useEffect(() => {
+    if (!id) return;
+    let active = true;
+    void window.desktopApi.getExportTaskReport(id).then((report) => {
+      if (active) setLive(report);
+    }).catch(() => undefined);
+    return () => { active = false; };
+  }, [id, updatedAt]);
+  return saved ?? (live?.id === id ? live : null);
+}
+
+function ExportActivityReport({ task }: { task: PersistedTask }) {
+  const report = useLiveExportReport(task);
+  if (!task.result) return null;
+  return <div className="task-analysis-result">
+    成功 {Number(task.result.succeeded) || 0} · 失败 {Number(task.result.failed) || 0}
+    {report?.files.map((file) => <p key={file.resultId}>{file.fileName}</p>)}
+    {report?.failures.map((failure) => <p key={failure.resultId}>{exportFailureMessage(failure.errorCode)} · {failure.errorCode}</p>)}
+  </div>;
 }
 
 const fileOperationLabels: Record<FileOperationHistoryItem['kind'], string> = {
@@ -6657,6 +6891,10 @@ function TaskCenterPage({ onCatalogChanged, onOpenViewer: openViewer, photos: pr
   const [countDraft, setCountDraft] = useState(1);
   const [undoBusyId, setUndoBusyId] = useState<string | null>(null);
   const [expandedExportTaskId, setExpandedExportTaskId] = useState<string | null>(null);
+  const expandedExportTask = expandedExportTaskId
+    ? Object.values(membersByGroup).flatMap((page) => page.items).find((task) => task.id === expandedExportTaskId)
+    : undefined;
+  const expandedExportReport = useLiveExportReport(expandedExportTask);
   const [taskView, setTaskView] = useState<'all' | 'running' | 'failed' | 'history'>('all');
   const [taskCategory, setTaskCategory] = useState<'all' | 'generation' | 'file'>('all');
   const fetchPage = useCallback(() => window.desktopApi.listTaskGroupPage({ category: taskCategory, view: taskView, limit: 30, cursor: groupCursor }), [taskCategory, taskView, groupCursor]);
@@ -6953,8 +7191,9 @@ function TaskCenterPage({ onCatalogChanged, onOpenViewer: openViewer, photos: pr
           return <TaskBatchGroup key={batch.id} tasks={batchTasks} summary={batch} photos={photos} onOpenViewer={onOpenViewer} onOpenChange={(open) => {
             if (open && !membersByGroup[batch.id]) void loadGroupMembers(batch);
           }}>{() => <>{!page && <div className="task-load-more">{loadingGroup === batch.id ? '正在加载批次…' : <button className="secondary-action compact" type="button" onClick={() => void loadGroupMembers(batch)}>重新加载</button>}</div>}{page?.items.map((task) => {
-          const report = exportTaskReport(task);
           const reportOpen = expandedExportTaskId === task.id;
+          const report = reportOpen ? expandedExportReport ?? exportTaskReport(task) : exportTaskReport(task);
+          const exportProgress = task.kind === 'export' && task.result ? task.result as ExportProgress : null;
           return <Fragment key={task.id}>
           <div className="task-table-row" data-task-id={task.id}>
             <span className="task-kind"><button className="task-member-preview task-table-preview" data-label-color={photos.find((photo) => photo.id === task.assetId)?.labelColor ?? undefined} type="button" disabled={!photos.find((photo) => photo.id === task.assetId)} onClick={() => { if (task.assetId) onOpenViewer(task.assetId, batchTasks.flatMap((item) => item.assetId ? [item.assetId] : [])); }} aria-label={`预览 ${taskImageName(task, photos)}`}>{(photos.find((photo) => photo.id === task.assetId)?.thumbnailSrc || photos.find((photo) => photo.id === task.assetId)?.src) ? <img className="task-item-thumbnail" src={photos.find((photo) => photo.id === task.assetId)!.thumbnailSrc || photos.find((photo) => photo.id === task.assetId)!.src} alt={taskImageName(task, photos)} /> : <TaskKindIcon kind={task.kind} />}</button><span><strong title={taskImageName(task, photos)}>{taskImageName(task, photos)}</strong><small>{taskLabels[task.kind]}</small></span></span>
@@ -6963,21 +7202,21 @@ function TaskCenterPage({ onCatalogChanged, onOpenViewer: openViewer, photos: pr
             <span>{task.attempt + 1}</span>
             <time dateTime={new Date(task.updatedAt).toISOString()}>{formatTaskTime(task.updatedAt)}</time>
             <span className="task-row-actions">
-              {report && <IconButton label={reportOpen ? '收起导出报告' : '查看导出报告'} active={reportOpen} pressed={reportOpen} onClick={() => setExpandedExportTaskId(reportOpen ? null : task.id)}>{reportOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}</IconButton>}
+              {exportProgress && <IconButton label={reportOpen ? '收起导出报告' : '查看导出报告'} active={reportOpen} pressed={reportOpen} onClick={() => setExpandedExportTaskId(reportOpen ? null : task.id)}>{reportOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}</IconButton>}
             </span>
           </div>
           {task.status === 'failed' && (task.kind === 'analysis' || task.kind === 'collection-analysis') && <AnalysisFailure code={task.errorCode} taskId={task.id} className="task-analysis-failure" />}
           <TaskAnalysisResult task={task} />
           <TaskOutput task={task} photos={photos} batchTasks={batchTasks} onOpenViewer={onOpenViewer} />
           {task.status === 'failed' && task.kind !== 'analysis' && task.kind !== 'collection-analysis' && <div className="task-analysis-failure" role="alert">{task.kind === 'export' ? exportFailureMessage(task.errorCode ?? '') : task.kind === 'generation' ? generationFailureMessage(task.errorCode) : '任务执行失败'} <code>{task.errorCode}</code></div>}
-          {reportOpen && report && <section className="export-task-report" aria-label="导出报告">
-            <header><span><strong>导出报告</strong><small>{report.canceled ? '已取消' : report.failed > 0 ? '部分项目未导出' : '所有文件均已导出'}</small></span><button className="secondary-action compact" type="button" onClick={async () => { if (!await window.desktopApi.revealExportDestination(task.id)) setMessage('导出目录已移动或暂时无法打开。'); }}><FolderOpen size={13} />打开导出目录</button></header>
-            <div className="export-report-summary"><span>总计 <strong>{report.total}</strong></span><span>成功 <strong>{report.succeeded}</strong></span><span className={report.failed > 0 ? 'has-failures' : ''}>失败 <strong>{report.failed}</strong></span></div>
+          {reportOpen && exportProgress && <section className="export-task-report" aria-label="导出报告">
+            <header><span><strong>导出报告</strong><small>{exportProgress.canceled ? '已取消' : task.status === 'processing' ? '正在导出' : exportProgress.failed > 0 ? '部分项目未导出' : '所有文件均已导出'}</small></span><button className="secondary-action compact" type="button" onClick={async () => { if (!await window.desktopApi.revealExportDestination(task.id)) setMessage('导出目录已移动或暂时无法打开。'); }}><FolderOpen size={13} />打开导出目录</button></header>
+            <div className="export-report-summary"><span>总计 <strong>{exportProgress.total}</strong></span><span>成功 <strong>{exportProgress.succeeded}</strong></span><span className={exportProgress.failed > 0 ? 'has-failures' : ''}>失败 <strong>{exportProgress.failed}</strong></span></div>
             <div className="export-report-files">
-              {report.files.slice(0, 100).map((file) => <div key={file.resultId}><Check size={12} /><span>{file.fileName}</span><em>已导出</em></div>)}
-              {report.failures.slice(0, 100).map((failure) => <div className="is-failed" key={failure.resultId}><CircleAlert size={12} /><span>{exportFailureMessage(failure.errorCode)}</span><em>{failure.errorCode}</em></div>)}
-              {report.files.length + report.failures.length > 200 && <div className="is-empty">仅显示前 100 条成功与失败记录</div>}
-              {report.files.length === 0 && report.failures.length === 0 && <div className="is-empty">任务取消前没有发布文件</div>}
+              {report?.files.slice(0, 100).map((file) => <div key={file.resultId}><Check size={12} /><span>{file.fileName}</span><em>已导出</em></div>)}
+              {report?.failures.slice(0, 100).map((failure) => <div className="is-failed" key={failure.resultId}><CircleAlert size={12} /><span>{exportFailureMessage(failure.errorCode)}</span><em>{failure.errorCode}</em></div>)}
+              {report && report.files.length + report.failures.length > 200 && <div className="is-empty">仅显示前 100 条成功与失败记录</div>}
+              {report && report.files.length === 0 && report.failures.length === 0 && <div className="is-empty">任务取消前没有发布文件</div>}
             </div>
           </section>}
           </Fragment>;
@@ -7798,6 +8037,10 @@ export function App(): React.JSX.Element {
     return () => window.removeEventListener('keydown', cancel);
   }, [closeViewer, viewerPhoto, viewerPreloading]);
   const [catalogTotal, setCatalogTotal] = useState(0);
+  const [catalogCountPending, setCatalogCountPending] = useState(false);
+  const catalogCountRequest = useRef(0);
+  const [catalogTiming, setCatalogTiming] = useState<LibraryWorkspaceProps['catalogTiming']>(null);
+  const catalogSelectionStarted = useRef<number | null>(null);
   const [nextCursor, setNextCursor] = useState<CatalogAssetCursor | null>(null);
   const [catalogReady, setCatalogReady] = useState(false);
   const [catalogLoadError, setCatalogLoadError] = useState('');
@@ -7950,6 +8193,19 @@ export function App(): React.JSX.Element {
   const refreshCatalog = useCallback(async (folderId: string | null = selectedFolderId, preserveLoaded = false, refreshNavigation = true) => {
     const folderIds = folderId && folderId === selectedFolderId && selectedFolderIds.length > 1 ? selectedFolderIds : [];
     const request = ++catalogRequest.current;
+    const countRequest = ++catalogCountRequest.current;
+    const timing = { id: crypto.randomUUID(), started: catalogSelectionStarted.current ?? performance.now() };
+    catalogSelectionStarted.current = null;
+    let longestTask = 0;
+    const observer = PerformanceObserver.supportedEntryTypes.includes('longtask') ? new PerformanceObserver((list) => {
+      for (const entry of list.getEntries()) longestTask = Math.max(longestTask, entry.duration);
+    }) : undefined;
+    observer?.observe({ type: 'longtask' });
+    const input: ListCatalogAssetsInput = {
+      ...catalogFilterInput, folderId: folderIds.length ? null : folderId, folderIds, tagId: selectedTagId,
+      albumId: selectedAlbumId, smartCollection: selectedSmartCollection, favoriteOnly, sortBy,
+      ...(sortDirection ? { sortDirection } : {}), query: searchQuery
+    };
     const collectionsRequest = ++smartCollectionsRequest.current;
     catalogRefreshInFlight.current = true;
     setCatalogLoadError('');
@@ -7965,16 +8221,13 @@ export function App(): React.JSX.Element {
           selectedFolderIds: folderIds.length ? folderIds : folderId ? [folderId] : []
         }),
         window.desktopApi.listCatalogTags(),
-        window.desktopApi.listCatalogAlbums(),
-        window.desktopApi.listCatalogSmartCollections()
-      ]).then(([navigation, tags, albums, smartCollections]) => {
+        window.desktopApi.listCatalogAlbums()
+      ]).then(([navigation, tags, albums]) => {
         if (request !== catalogRequest.current || collectionsRequest !== smartCollectionsRequest.current) return;
         catalogNavigationLoaded.current = true;
         setCatalogFolders(navigation.folders);
         setCatalogTags(tags);
         setCatalogAlbums(albums);
-        setCatalogSmartCollections(smartCollections);
-        if (selectedSmartCollection && !smartCollections.some((collection) => collection.id === selectedSmartCollection)) setSelectedSmartCollection(null);
         if (selectedTagId && !tags.some((tag) => tag.id === selectedTagId)) setSelectedTagId(null);
         if (selectedAlbumId && !albums.some((album) => album.id === selectedAlbumId)) setSelectedAlbumId(null);
       }).catch(() => { /* The next refresh retries navigation. */ }).finally(() => {
@@ -7982,12 +8235,13 @@ export function App(): React.JSX.Element {
       });
     }
     try {
-      const page = await window.desktopApi.listCatalogAssetPage({ ...catalogFilterInput, folderId: folderIds.length ? null : folderId, folderIds, tagId: selectedTagId, albumId: selectedAlbumId, smartCollection: selectedSmartCollection, favoriteOnly, sortBy, ...(sortDirection ? { sortDirection } : {}), query: searchQuery, cursor: null, limit: 200 });
+      const page = await window.desktopApi.listCatalogAssetPage({ ...input, deferTotalCount: true, limit: 200 }, timing.id);
+      reportCatalogPhase(timing.id, 'catalog-ipc', performance.now() - timing.started);
       if (request !== catalogRequest.current) return;
       const accumulated = [...page.items];
       let cursor = page.nextCursor;
       while (preserveLoaded && cursor && accumulated.length < loadedCount) {
-        const nextPage = await window.desktopApi.listCatalogAssetPage({ ...catalogFilterInput, folderId: folderIds.length ? null : folderId, folderIds, tagId: selectedTagId, albumId: selectedAlbumId, smartCollection: selectedSmartCollection, favoriteOnly, sortBy, ...(sortDirection ? { sortDirection } : {}), query: searchQuery, cursor, totalCountHint: page.totalCount, limit: 500 });
+        const nextPage = await window.desktopApi.listCatalogAssetPage({ ...input, cursor, totalCountHint: page.totalCount, limit: 500 });
         if (request !== catalogRequest.current) return;
         accumulated.push(...nextPage.items);
         cursor = nextPage.nextCursor;
@@ -8018,19 +8272,55 @@ export function App(): React.JSX.Element {
           };
         }
       }
-      setCatalogTotal(page.totalCount);
+      setCatalogTotal(Math.max(page.totalCount, nextPhotos.length));
+      setCatalogCountPending(Boolean(page.countToken));
+      setCatalogTiming(timing);
       setNextCursor(cursor);
       setCatalogReady(true);
+      if (page.countToken) {
+        const readExactCount = async (token: string) => {
+          let count = await window.desktopApi.resolveCatalogAssetCount(token, timing.id).catch(() => null);
+          for (let attempt = 0; count === null && countRequest === catalogCountRequest.current && attempt < 3; attempt += 1) {
+            if (attempt) await new Promise<void>((resolve) => window.setTimeout(resolve, 250 * attempt));
+            if (countRequest !== catalogCountRequest.current) return;
+            const fresh = await window.desktopApi.listCatalogAssetPage({ ...input, deferTotalCount: true, limit: 1 });
+            if (countRequest !== catalogCountRequest.current) return;
+            count = fresh.countToken ? await window.desktopApi.resolveCatalogAssetCount(fresh.countToken, timing.id) : fresh.totalCount;
+          }
+          if (countRequest !== catalogCountRequest.current) return;
+          if (count === null) throw new Error('CATALOG_COUNT_CHANGED');
+          setCatalogTotal(Math.max(count, loadedCatalogCount.current));
+          setCatalogCountPending(false);
+          const paging = viewerPaging.current;
+          if (paging && paging.input.folderId === input.folderId) paging.totalCount = count;
+        };
+        void readExactCount(page.countToken).catch(() => {
+          if (countRequest === catalogCountRequest.current) {
+            setNavigationNotice('暂时无法计算总数，当前仍可浏览照片。');
+          }
+        });
+      }
     } catch (error) {
       if (request === catalogRequest.current) {
         setCatalogLoadError(error instanceof Error ? error.message : '无法加载图库');
         setCatalogReady(true);
       }
     } finally {
+      for (const entry of observer?.takeRecords() ?? []) longestTask = Math.max(longestTask, entry.duration);
+      observer?.disconnect();
+      if (longestTask) reportCatalogPhase(timing.id, 'catalog-long-task', longestTask);
+      if (loadNavigation) window.setTimeout(() => {
+        if (collectionsRequest !== smartCollectionsRequest.current) return;
+        void window.desktopApi.listCatalogSmartCollections().then((collections) => {
+          if (collectionsRequest !== smartCollectionsRequest.current) return;
+          setCatalogSmartCollections(collections);
+          if (selectedSmartCollection && !collections.some((collection) => collection.id === selectedSmartCollection)) setSelectedSmartCollection(null);
+        }).catch(() => undefined);
+      }, 120);
       if (request === catalogRequest.current) catalogRefreshInFlight.current = false;
       if (request === catalogRequest.current && !catalogPagePending.current) setLoadingMore(false);
     }
-  }, [favoriteOnly, catalogFilterInput, searchQuery, selectedAlbumId, selectedFolderId, selectedFolderIds, selectedSmartCollection, selectedTagId, sortBy, sortDirection, selectionScope, groupedBrowse, setNavigationNotice, closeViewer]);
+  }, [favoriteOnly, catalogFilterInput, searchQuery, selectedAlbumId, selectedFolderId, selectedFolderIds, selectedSmartCollection, selectedTagId, sortBy, sortDirection, selectionScope, groupedBrowse, setNavigationNotice]);
 
   useEffect(() => {
     if (!sessionReady) return;
@@ -8048,7 +8338,7 @@ export function App(): React.JSX.Element {
         ? current.map((photo) => patches.has(photo.id) ? { ...photo, ...patches.get(photo.id)! } : photo) : current);
     });
     if (updatedAssets && updatedAssets.length === 0) {
-      void refreshCatalog(selectedFolderId, true);
+      void refreshCatalog(selectedFolderId, true, false);
       return;
     }
     if (patches && viewerPhotoRef.current) {
@@ -8287,7 +8577,7 @@ export function App(): React.JSX.Element {
       });
       loadedCatalogCount.current += additions.length;
       if (additions.length > 0) setCatalogPhotos((current) => [...current, ...additions]);
-      setCatalogTotal(Math.max(page.totalCount, loadedCatalogCount.current));
+      setCatalogTotal((current) => Math.max(current, page.totalCount, loadedCatalogCount.current));
       setNextCursor(page.nextCursor);
     } catch (error) {
       setNavigationNotice(error instanceof Error ? error.message : '无法继续加载照片');
@@ -8308,7 +8598,9 @@ export function App(): React.JSX.Element {
       }
       void loadMoreCatalog();
     };
-    timer = window.setTimeout(loadWhenIdle, 1_200);
+    // Give the initial page time to render. Once idle prefetch has started,
+    // keep the idle check but avoid another full pause between pages.
+    timer = window.setTimeout(loadWhenIdle, catalogPhotos.length > 200 ? 150 : 1_200);
     return () => window.clearTimeout(timer);
   }, [activeTab, viewerPhoto, viewerPreloading, catalogDataScope, selectionScope, nextCursor, loadingMore, catalogPhotos.length, loadMoreCatalog]);
 
@@ -8519,6 +8811,8 @@ export function App(): React.JSX.Element {
     selectedAssetId,
     selection: sharedSelection,
     totalCount: displayTotal,
+    catalogCountPending,
+    catalogTiming,
     filterSearch: searchDraft,
     photoFilters,
     onPhotoFiltersChange: setPhotoFilters,
@@ -8535,8 +8829,8 @@ export function App(): React.JSX.Element {
     onSelectionChange: setSharedSelection,
     onFavoriteOnlyChange: setFavoriteOnly,
     onSortByChange: setSortBy,
-    onSelectFolder: (id) => { setSelectedFolderId(id); setSelectedFolderIds(id ? [id] : []); setSelectedAlbumId(null); setSelectedSmartCollection(null); },
-    onSelectFolders: (ids) => { setSelectedFolderIds(ids); setSelectedFolderId(ids[0] ?? null); setSelectedAlbumId(null); setSelectedSmartCollection(null); },
+    onSelectFolder: (id) => { if (id !== selectedFolderId) catalogSelectionStarted.current = performance.now(); setSelectedFolderId(id); setSelectedFolderIds(id ? [id] : []); setSelectedAlbumId(null); setSelectedSmartCollection(null); },
+    onSelectFolders: (ids) => { catalogSelectionStarted.current = performance.now(); setSelectedFolderIds(ids); setSelectedFolderId(ids[0] ?? null); setSelectedAlbumId(null); setSelectedSmartCollection(null); },
     onSelectAlbum: (id) => { setSelectedAlbumId(id); setSelectedFolderId(null); setSelectedFolderIds([]); setSelectedSmartCollection(null); },
     onSelectSmartCollection: (id) => { setSelectedSmartCollection(id); setSelectedFolderId(null); setSelectedFolderIds([]); setSelectedAlbumId(null); },
     onSelectTag: setSelectedTagId,

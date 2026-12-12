@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, readdir, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { Worker } from 'node:worker_threads';
+import { recordPerformanceElapsed } from './performance-samples';
 
 import { publishTemporaryFileSafely } from './safe-file-write';
 
@@ -15,27 +16,33 @@ export type DatabaseBackupResult = {
 export class DatabaseBackupService {
   readonly #databasePath: string;
   #automaticBackupTail: Promise<void> = Promise.resolve();
+  #backupTail: Promise<unknown> = Promise.resolve();
 
   constructor(databasePath: string) {
     this.#databasePath = path.resolve(databasePath);
   }
 
-  async create(destinationPath: string): Promise<DatabaseBackupResult> {
+  create(destinationPath: string): Promise<DatabaseBackupResult> {
+    const backup = this.#backupTail.then(() => this.#createSnapshot(destinationPath));
+    this.#backupTail = backup.catch(() => undefined);
+    return backup;
+  }
+
+  async #createSnapshot(destinationPath: string): Promise<DatabaseBackupResult> {
     const destination = path.resolve(destinationPath);
     if (destination === this.#databasePath) throw new Error('BACKUP_DESTINATION_IS_SOURCE');
     await mkdir(path.dirname(destination), { recursive: true });
     const temporary = `${destination}.${process.pid}.${randomUUID()}.tmp`;
     await unlink(temporary).catch(() => undefined);
 
-    const database = new DatabaseSync(this.#databasePath);
-    database.exec('PRAGMA busy_timeout = 10000;');
+    const started = performance.now();
     try {
-      database.prepare('VACUUM INTO ?').run(temporary);
+      await createSQLiteSnapshot(this.#databasePath, temporary);
     } catch (error) {
       await unlink(temporary).catch(() => undefined);
       throw error;
     } finally {
-      database.close();
+      recordPerformanceElapsed('backup-snapshot', started);
     }
     await publishTemporaryFileSafely(destination, temporary);
     const file = await stat(destination);
@@ -172,4 +179,23 @@ function parseAutomaticBackupTimestamp(fileName: string): number | null {
   if (!match) return null;
   const timestamp = Number(match[1]);
   return Number.isSafeInteger(timestamp) && timestamp >= 0 ? timestamp : null;
+}
+
+
+function createSQLiteSnapshot(source: string, destination: string): Promise<void> {
+  const worker = new Worker(`
+    const { parentPort, workerData } = require('node:worker_threads');
+    const { DatabaseSync } = require('node:sqlite');
+    const database = new DatabaseSync(workerData.source);
+    try {
+      database.exec('PRAGMA busy_timeout = 10000');
+      database.prepare('VACUUM INTO ?').run(workerData.destination);
+    } finally { database.close(); }
+    parentPort.postMessage('done');
+  `, { eval: true, workerData: { source, destination } });
+  return new Promise((resolve, reject) => {
+    worker.once('message', () => resolve());
+    worker.once('error', reject);
+    worker.once('exit', (code) => reject(new Error(`Database snapshot worker exited without a result (${code})`)));
+  });
 }

@@ -31,6 +31,15 @@ export const libraryIntegrityReportSchema = z.object({
 });
 export type LibraryIntegrityReport = z.infer<typeof libraryIntegrityReportSchema>;
 
+export const performanceSampleSchema = z.object({
+  id: z.string().uuid(),
+  phase: z.enum(['catalog-query', 'catalog-count', 'catalog-ipc', 'catalog-first-card', 'catalog-first-thumbnail', 'catalog-long-task',
+    'analysis-provider', 'generation-provider', 'export-run', 'backup-snapshot']),
+  elapsedMs: z.number().min(0).max(86_400_000),
+  at: z.number().int().nonnegative()
+});
+export type PerformanceSample = z.infer<typeof performanceSampleSchema>;
+
 export const diagnosticSnapshotSchema = z.object({
   appVersion: z.string(),
   platform: z.enum(['darwin', 'win32', 'linux']),
@@ -98,7 +107,8 @@ export const diagnosticSnapshotSchema = z.object({
       status: z.enum(['pending', 'completed', 'skipped', 'failed'])
     })
   }),
-  integrity: libraryIntegrityReportSchema
+  integrity: libraryIntegrityReportSchema,
+  recentPerformance: z.array(performanceSampleSchema).max(64).optional()
 });
 export type DiagnosticSnapshot = z.infer<typeof diagnosticSnapshotSchema>;
 
@@ -371,6 +381,7 @@ export const listCatalogAssetsInputSchema = z.object({
   cursor: catalogAssetCursorSchema.nullable().default(null),
   cursorDirection: z.enum(['after', 'before']).default('after'),
   totalCountHint: z.number().int().nonnegative().max(10_000_000).optional(),
+  deferTotalCount: z.boolean().optional(),
   offset: z.number().int().nonnegative().max(10_000_000).optional(),
   limit: z.number().int().min(1).max(500).default(200)
 });
@@ -381,6 +392,7 @@ export const catalogAssetPageSchema = z.object({
   items: z.array(catalogAssetSchema),
   totalCount: z.number().int().nonnegative(),
   nextCursor: catalogAssetCursorSchema.nullable(),
+  countToken: z.string().uuid().optional(),
   workflowStatus: fileWorkflowStatusSchema.optional()
 });
 
@@ -1294,16 +1306,20 @@ export const saveExportPresetInputSchema = exportPresetSchema.omit({ id: true, c
 });
 export type SaveExportPresetInput = z.input<typeof saveExportPresetInputSchema>;
 
-export const exportReportSchema = z.object({
+export const exportProgressSchema = z.object({
   id: z.string().uuid().nullable(),
   canceled: z.boolean(),
   total: z.number().int().nonnegative(),
   succeeded: z.number().int().nonnegative(),
-  failed: z.number().int().nonnegative(),
+  failed: z.number().int().nonnegative()
+});
+
+export const exportReportSchema = exportProgressSchema.extend({
   files: z.array(z.object({ resultId: z.string().uuid(), fileName: z.string().min(1) })),
   failures: z.array(z.object({ resultId: z.string().uuid(), errorCode: z.string().min(1) }))
 });
 
+export type ExportProgress = z.infer<typeof exportProgressSchema>;
 export type ExportReport = z.infer<typeof exportReportSchema>;
 
 export const imageCacheStatsSchema = z.object({
@@ -1346,7 +1362,9 @@ export interface DesktopApi {
   getWorkspaceSession(): Promise<WorkspaceSession>;
   saveWorkspaceSession(session: WorkspaceSession): Promise<WorkspaceSession>;
   listCatalogAssets(): Promise<CatalogAsset[]>;
-  listCatalogAssetPage(input: ListCatalogAssetsInput): Promise<CatalogAssetPage>;
+  listCatalogAssetPage(input: ListCatalogAssetsInput, diagnosticId?: string): Promise<CatalogAssetPage>;
+  resolveCatalogAssetCount(token: string, diagnosticId?: string): Promise<number | null>;
+  reportCatalogTiming(sample: PerformanceSample): void;
   listCatalogFolders(input?: { background?: boolean }): Promise<CatalogFolder[]>;
   listCatalogFolderNavigation(input: { expandedIds: string[]; selectedFolderIds: string[] }): Promise<CatalogFolderNavigation>;
   listCatalogTags(): Promise<CatalogTag[]>;
@@ -1448,6 +1466,7 @@ export interface DesktopApi {
   updateGenerationResultReview(input: UpdateGenerationResultReviewInput): Promise<GenerationResult>;
   revealGenerationResult(resultId: string): Promise<boolean>;
   exportGenerationResults(input: ExportGenerationResultsInput): Promise<PersistedTask | null>;
+  getExportTaskReport(taskId: string): Promise<ExportReport | null>;
   revealExportDestination(taskId: string): Promise<boolean>;
   listExportPresets(): Promise<ExportPreset[]>;
   saveExportPreset(input: SaveExportPresetInput): Promise<ExportPreset>;

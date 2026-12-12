@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -66,6 +66,31 @@ describe('generation result export', () => {
     expect(report.failures[0]).toEqual({ resultId: missingId, errorCode: 'EXPORT_RESULT_NOT_FOUND' });
     expect(await readdir(destination)).not.toContain(expect.stringContaining('.tmp'));
     service.close();
+  });
+
+  it('publishes bounded progress for 5,000 items and reconstructs the same full report', async () => {
+    const { service, destination, databasePath } = await fixture();
+    const reader = new DatabaseSync(databasePath, { readOnly: true });
+    try {
+      const runId = randomUUID();
+      const ids = [firstId, ...Array.from({ length: 4_999 }, () => randomUUID())];
+      let largestSnapshot = 0;
+      let lastLiveReport;
+      const started = performance.now();
+      const report = await service.exportToDirectory(ids, destination, undefined, undefined, runId, (snapshot) => {
+        largestSnapshot = Math.max(largestSnapshot, JSON.stringify(snapshot).length);
+        if (snapshot.succeeded + snapshot.failed === snapshot.total) {
+          expect(reader.prepare('SELECT report_json FROM export_runs WHERE id = ?').get(runId)).toEqual({ report_json: '{}' });
+          lastLiveReport = service.readReport(runId, ids);
+        }
+      });
+      console.info('5k incremental export bookkeeping (one real file, remaining sources missing)', { elapsedMs: Math.round(performance.now() - started), largestSnapshot });
+      expect(largestSnapshot).toBeLessThan(150);
+      expect(report).toEqual(lastLiveReport);
+      expect(report.failures.map((failure) => failure.resultId)).toEqual(ids.slice(1));
+      expect(service.readReport(runId, ids)).toEqual(report);
+      expect(reader.prepare('SELECT COUNT(*) AS count FROM export_run_failures WHERE run_id = ?').get(runId)).toEqual({ count: 0 });
+    } finally { reader.close(); service.close(); }
   });
 
   it('applies a preset naming pattern and skip conflict policy', async () => {
