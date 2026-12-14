@@ -12,6 +12,8 @@ import {
   generationTrashSummarySchema,
   emptyGenerationTrashReportSchema,
   trashedGenerationResultSchema,
+  type GenerationCardPreview,
+  type GenerationCardSummary,
   type GenerationResult,
   type GenerationTrashSummary,
   type EmptyGenerationTrashReport,
@@ -102,8 +104,48 @@ function safeImageDimensions(bytes: Uint8Array): { width?: number; height?: numb
   }
 }
 
+const GENERATION_CARD_CACHE_LIMIT = 2_048;
+const generationFamilyResultFilter = `WHERE family.kind = 'result'
+          AND NOT (family.root_id = generated.asset_id AND generated.output_folder_id IS NOT NULL)`;
+
+function generationFamilySql(rootValues: string): string {
+  return `
+        WITH RECURSIVE roots(id) AS (VALUES ${rootValues}), family(root_id, kind, id) AS (
+          SELECT roots.id, 'asset', roots.id FROM roots
+          UNION
+          SELECT roots.id, 'asset', duplicate.id
+          FROM roots JOIN assets original ON original.id = roots.id
+          JOIN assets duplicate ON duplicate.content_hash = original.content_hash
+          WHERE original.content_hash IS NOT NULL
+            AND duplicate.removed_at IS NULL AND duplicate.trashed_at IS NULL
+          UNION
+          SELECT family.root_id, 'result', generated.id
+          FROM family JOIN generation_results generated ON generated.asset_id = family.id
+          WHERE family.kind = 'asset' AND generated.trashed_at IS NULL
+          UNION
+          SELECT family.root_id, 'result', generated.id
+          FROM family JOIN generation_results generated
+            ON json_extract(generated.input_sources, '$[0].assetId') = family.id
+          WHERE family.kind = 'asset' AND generated.trashed_at IS NULL
+            AND json_extract(generated.input_sources, '$[0].kind') = 'asset'
+          UNION
+          SELECT family.root_id, 'result', generated.id
+          FROM family JOIN generation_results generated
+            ON json_extract(generated.input_sources, '$[0].resultId') = family.id
+          WHERE family.kind = 'result' AND generated.trashed_at IS NULL
+            AND json_extract(generated.input_sources, '$[0].kind') = 'result'
+          UNION
+          SELECT family.root_id, 'asset', generated.asset_id
+          FROM family JOIN generation_results generated ON generated.id = family.id
+          WHERE family.kind = 'result' AND generated.output_folder_id IS NOT NULL
+        )
+  `;
+}
+
 export class GenerationService {
   readonly #database: DatabaseSync;
+  readonly #cardCache = new Map<string, GenerationCardSummary>();
+  #cardCacheDataVersion: number | undefined;
   readonly #generatedDirectory: string;
   readonly #trashDirectory: string;
   readonly #providers: ProviderResolver;
@@ -123,7 +165,10 @@ export class GenerationService {
     moveFile: VerifiedFileMover = moveFileVerified,
     onResultChanged: (assetId: string, resultId?: string) => void = () => undefined
   ) {
-    this.#onResultChanged = onResultChanged;
+    this.#onResultChanged = (assetId, resultId) => {
+      this.#cardCache.clear();
+      onResultChanged(assetId, resultId);
+    };
     this.#generatedDirectory = generatedDirectory;
     this.#trashDirectory = path.resolve(path.dirname(generatedDirectory), 'trash', 'generation');
     this.#providers = providers;
@@ -237,44 +282,76 @@ export class GenerationService {
       if (!ids.length) continue;
       const roots = ids.map(() => '(?)').join(',');
       const rows = this.#database.prepare(`
-        WITH RECURSIVE roots(id) AS (VALUES ${roots}), family(root_id, kind, id) AS (
-          SELECT roots.id, 'asset', roots.id FROM roots
-          UNION
-          SELECT roots.id, 'asset', duplicate.id
-          FROM roots JOIN assets original ON original.id = roots.id
-          JOIN assets duplicate ON duplicate.content_hash = original.content_hash
-          WHERE original.content_hash IS NOT NULL
-            AND duplicate.removed_at IS NULL AND duplicate.trashed_at IS NULL
-          UNION
-          SELECT family.root_id, 'result', generated.id
-          FROM family JOIN generation_results generated ON generated.asset_id = family.id
-          WHERE family.kind = 'asset' AND generated.trashed_at IS NULL
-          UNION
-          SELECT family.root_id, 'result', generated.id
-          FROM family JOIN generation_results generated
-            ON json_extract(generated.input_sources, '$[0].assetId') = family.id
-          WHERE family.kind = 'asset' AND generated.trashed_at IS NULL
-            AND json_extract(generated.input_sources, '$[0].kind') = 'asset'
-          UNION
-          SELECT family.root_id, 'result', generated.id
-          FROM family JOIN generation_results generated
-            ON json_extract(generated.input_sources, '$[0].resultId') = family.id
-          WHERE family.kind = 'result' AND generated.trashed_at IS NULL
-            AND json_extract(generated.input_sources, '$[0].kind') = 'result'
-          UNION
-          SELECT family.root_id, 'asset', generated.asset_id
-          FROM family JOIN generation_results generated ON generated.id = family.id
-          WHERE family.kind = 'result' AND generated.output_folder_id IS NOT NULL
-        )
+        ${generationFamilySql(roots)}
         SELECT family.root_id, generated.* FROM family
         JOIN generation_results generated ON generated.id = family.id
-        WHERE family.kind = 'result'
-          AND NOT (family.root_id = generated.asset_id AND generated.output_folder_id IS NOT NULL)
-        ORDER BY family.root_id, generated.created_at DESC, generated.version DESC
+        ${generationFamilyResultFilter}
+        ORDER BY family.root_id, generated.created_at DESC, generated.version DESC, generated.id ASC
       `).all(...ids) as Array<ResultRow & { root_id: string }>;
       for (const row of rows) result[row.root_id]!.push(this.#toResult(row));
     }
     return result;
+  }
+
+  listCardSummaries(assetIds: readonly string[]): Record<string, GenerationCardSummary> {
+    // Catalog writes through a separate connection can change duplicate
+    // relationships. Generation writes invalidate via the change callback.
+    const { data_version } = this.#database.prepare('PRAGMA data_version').get() as { data_version: number };
+    if (data_version !== this.#cardCacheDataVersion) {
+      this.#cardCache.clear();
+      this.#cardCacheDataVersion = data_version;
+    }
+    const output: Record<string, GenerationCardSummary> = Object.create(null);
+    const missing: string[] = [];
+    for (const id of new Set(assetIds)) {
+      const cached = this.#cardCache.get(id);
+      if (cached) {
+        this.#cardCache.delete(id);
+        this.#cardCache.set(id, cached);
+        output[id] = cached;
+      } else {
+        output[id] = { count: 0, latest: null, preferred: null };
+        missing.push(id);
+      }
+    }
+
+    type CardRow = Pick<ResultRow, 'id' | 'batch_id' | 'version' | 'review_state' | 'width' | 'height'> & { root_id: string };
+    const preview = (row: CardRow): GenerationCardPreview => ({
+      id: row.id, resultUrl: `photoresult://result/${row.id}`,
+      ...(row.width && row.height ? { width: row.width, height: row.height } : {})
+    });
+    for (let offset = 0; offset < missing.length; offset += 300) {
+      const ids = missing.slice(offset, offset + 300);
+      const roots = ids.map(() => '(?)').join(',');
+      const rows = this.#database.prepare(`
+        ${generationFamilySql(roots)}
+        SELECT family.root_id, generated.id, generated.batch_id, generated.version,
+               generated.review_state, generated.width, generated.height
+        FROM family JOIN generation_results generated ON generated.id = family.id
+        ${generationFamilyResultFilter}
+        ORDER BY family.root_id, generated.created_at DESC, generated.version DESC, generated.id ASC
+      `).iterate(...ids) as Iterable<CardRow>;
+      let currentRoot: string | undefined;
+      let latestBatch: string | undefined;
+      let latestVersion = 0;
+      for (const row of rows) {
+        const card = output[row.root_id]!;
+        if (currentRoot !== row.root_id) {
+          currentRoot = row.root_id;
+          latestBatch = row.batch_id;
+          latestVersion = row.version;
+          card.latest = preview(row);
+        } else if (row.batch_id === latestBatch && row.version < latestVersion) {
+          latestVersion = row.version;
+          card.latest = preview(row);
+        }
+        if (!card.preferred && row.review_state === 'preferred') card.preferred = card.latest?.id === row.id ? card.latest : preview(row);
+        card.count += 1;
+      }
+    }
+    for (const id of missing) this.#cardCache.set(id, output[id]!);
+    while (this.#cardCache.size > GENERATION_CARD_CACHE_LIMIT) this.#cardCache.delete(this.#cardCache.keys().next().value!);
+    return output;
   }
 
   listTrashed(assetId: string): TrashedGenerationResult[] {
@@ -730,7 +807,7 @@ export class GenerationService {
       return { bytes, mime: format === 'jpg' ? 'image/jpeg' : `image/${format}` };
     }));
     if (inputs.reduce((total, input) => total + input.bytes.byteLength, 0) > 50 * 1024 * 1024) throw new Error('GENERATION_INPUTS_TOO_LARGE');
-    const bytes = await requestGeneratedImage(provider, payload.prompt, inputs, signal, requestId);
+    const bytes = await requestGeneratedImage(provider, payload.prompt, inputs, signal, requestId, 'edit', payload.aspectRatio);
     signal?.throwIfAborted();
     let format: 'png' | 'jpg' | 'webp';
     try { format = detectImageFormat(bytes); }
@@ -832,7 +909,7 @@ export class GenerationService {
       return { bytes, mime: format === 'jpg' ? 'image/jpeg' : `image/${format}` };
     }));
     if (inputs.reduce((total, input) => total + input.bytes.byteLength, 0) > 50 * 1024 * 1024) throw new Error('GENERATION_INPUTS_TOO_LARGE');
-    const bytes = await requestGeneratedImage(provider, payload.prompt, inputs, signal, requestId, inputs.length ? 'edit' : 'generate');
+    const bytes = await requestGeneratedImage(provider, payload.prompt, inputs, signal, requestId, inputs.length ? 'edit' : 'generate', payload.aspectRatio);
     signal?.throwIfAborted();
     let format: 'png' | 'jpg' | 'webp';
     try { format = detectImageFormat(bytes); }
@@ -1174,9 +1251,13 @@ async function requestGeneratedImage(
   inputs: Array<{ bytes: Buffer; mime: string }>,
   signal?: AbortSignal,
   requestId?: string,
-  operation: 'edit' | 'generate' = 'edit'
+  operation: 'edit' | 'generate' = 'edit',
+  aspectRatio?: string
 ): Promise<Buffer> {
   const aceData = provider.profile.kind === 'acedata-nano-banana';
+  if (aceData && aspectRatio && !['1:1', '3:2', '2:3', '16:9', '9:16', '4:3', '3:4'].includes(aspectRatio)) {
+    throw new Error('GENERATION_ASPECT_RATIO_UNSUPPORTED');
+  }
   const endpoint = aceData
     ? `${provider.profile.baseUrl}/nano-banana/images`
     : `${provider.profile.baseUrl}/images/${operation === 'generate' ? 'generations' : 'edits'}`;
@@ -1186,11 +1267,12 @@ async function requestGeneratedImage(
         model: provider.profile.modelId,
         prompt,
         image_urls: inputs.map((input) => `data:${input.mime};base64,${input.bytes.toString('base64')}`),
-        count: 1
+        count: 1,
+        ...(aspectRatio ? { aspect_ratio: aspectRatio } : {})
       }
     : {
         model: provider.profile.modelId,
-        prompt,
+        prompt: aspectRatio ? `${prompt}\n\n输出宽高比：${aspectRatio}。` : prompt,
         n: 1,
         ...(operation === 'edit' ? { image: inputs.length === 1
           ? { mime_type: inputs[0]!.mime, data: inputs[0]!.bytes.toString('base64') }

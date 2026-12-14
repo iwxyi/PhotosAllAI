@@ -28,6 +28,7 @@ import type {
   CatalogTag,
   AnalysisResult,
   AnalysisRevision,
+  GenerationCardSummary,
   GenerationResult,
   TrashedGenerationResult,
   FileOperationHistoryItem,
@@ -60,7 +61,7 @@ import type {
 import { analysisResultSchema, collectionAnalysisReportSchema, generationResultSchema, agentTaskResultSchema } from '@photoallisai/contracts';
 import { groupTaskBatches, batchProgress } from './task-batches';
 import { TaskActions, TaskClearButton, TaskBatchButtons, TASKS_CHANGED_EVENT } from './task-actions';
-import { applyRetouchPlanPolicy, compareNaturalNames, composeGenerationPrompt, formatRetouchPlan, pickExportResults, selectAll, updateSelection, type ExportSelectionMode, type SelectionIntent, type SelectionState } from '@photoallisai/domain';
+import { applyRetouchPlanPolicy, buildPhotoTemplatePrompt, compareNaturalNames, composeGenerationPrompt, composeShotPrompt, readGenerationIntent, planTemplateForPhoto, prepareTemplateRuleBody, type TemplateRuleDecision, formatRetouchPlan, pickExportResults, selectAll, updateSelection, type ExportSelectionMode, type SelectionIntent, type SelectionState } from '@photoallisai/domain';
 import { getLocale, setLocale, t, useLocale, type Locale } from './i18n';
 import {
   Aperture,
@@ -127,6 +128,7 @@ import {
 
 import { photos, type Photo } from './mock-data';
 import { analysisFailureMessage, generationFailureMessage, fileOperationFailureMessage } from './error-messages';
+import { generationTaskDebug, photoFactsDebug, TemplateDebug, useDeveloperMode } from './template-debug';
 
 const THEME_CHANGE_EVENT = 'photoallisai-theme-change';
 
@@ -156,7 +158,6 @@ const E2E_DEMO_MODE = new URLSearchParams(window.location.search).get('e2e-demo'
 const DECODED_IMAGE_SOURCES = new Set<string>();
 const IMAGE_ASPECT_RATIOS = new Map<string, number>();
 const READY_CATALOG_IMAGES = new Map<string, string>();
-const CATALOG_VERSION_RESULTS = new Map<string, GenerationResult[]>();
 const CATALOG_RAW_COMPANIONS = new Map<string, Photo>();
 const EMPTY_RAW_COMPANIONS: Record<string, Photo> = {};
 const IMAGE_METADATA_CACHE_LIMIT = 4_096;
@@ -203,6 +204,16 @@ function rememberCatalogImage(src: string, loadedUrl: string): void {
 }
 const VIEWER_IMAGE_PRELOADS = new Map<string, HTMLImageElement>();
 const VIEWER_IMAGE_PRELOAD_PENDING = new Set<string>();
+const pendingViewerFamilies = new Map<string, Promise<GenerationResult[]>>();
+function requestViewerFamily(assetId: string, refresh = false): Promise<GenerationResult[]> {
+  const existing = pendingViewerFamilies.get(assetId);
+  if (!refresh && existing) return existing;
+  const request = window.desktopApi.listGenerationFamily(assetId).finally(() => {
+    if (pendingViewerFamilies.get(assetId) === request) pendingViewerFamilies.delete(assetId);
+  });
+  pendingViewerFamilies.set(assetId, request);
+  return request;
+}
 let activePhotoDragIds: string[] | null = null;
 let activePhotoDragItems: CopyDisplayedFilesInput['items'] | null = null;
 let activePhotoDragSources: HTMLElement[] = [];
@@ -468,7 +479,7 @@ function PaneSplitter({ orientation, value, minimum, maximum, label, onChange, i
   }}><span /></div>;
 }
 
-function BufferedPreviewImage({ src, previewSrc, fastPreviewSrc, alt, className, onReady }: { src: string; previewSrc?: string | undefined; fastPreviewSrc?: string | undefined; alt: string; className: string; onReady?: (image: HTMLImageElement) => void }): React.JSX.Element {
+function BufferedPreviewImage({ src, previewSrc, fastPreviewSrc, rapidNavigation = false, alt, className, onReady }: { src: string; previewSrc?: string | undefined; fastPreviewSrc?: string | undefined; rapidNavigation?: boolean; alt: string; className: string; onReady?: (image: HTMLImageElement) => void }): React.JSX.Element {
   const [displayed, setDisplayed] = useState({ src, alt });
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
   const [showLoading, setShowLoading] = useState(false);
@@ -529,7 +540,9 @@ function BufferedPreviewImage({ src, previewSrc, fastPreviewSrc, alt, className,
         setReady(true);
       } else load(immediatePreview, false);
     }
-    const upgrade = switching && fastPreviewSrc && fastPreviewSrc !== src ? window.setTimeout(() => load(src, true), 120) : undefined;
+    // Keep the decode queue clear during a burst. For a single step, give
+    // the lightweight preview a head start without imposing the burst delay.
+    const upgrade = switching && fastPreviewSrc && fastPreviewSrc !== src ? window.setTimeout(() => load(src, true), rapidNavigation ? 120 : 24) : undefined;
     if (upgrade === undefined) load(src, true);
     return () => {
       active = false;
@@ -537,7 +550,7 @@ function BufferedPreviewImage({ src, previewSrc, fastPreviewSrc, alt, className,
       if (upgrade !== undefined) window.clearTimeout(upgrade);
       for (const image of images) { image.onload = null; image.onerror = null; image.src = ''; }
     };
-  }, [alt, fastPreviewSrc, previewSrc, src]);
+  }, [alt, fastPreviewSrc, previewSrc, rapidNavigation, src]);
   return <>{visible.src ? <img className={`${className} buffered-image${ready || DECODED_IMAGE_SOURCES.has(visible.src) ? ' is-ready' : ''}`} src={visible.src} alt={visible.alt} draggable={false} onLoad={(event) => { rememberDecodedImage(visible.src); if (event.currentTarget.naturalHeight > 0) rememberImageAspectRatio(visible.src, event.currentTarget.naturalWidth / event.currentTarget.naturalHeight); setFailedSrc(null); setReady(true); onReadyRef.current?.(event.currentTarget); }} onError={() => { setFailedSrc(visible.src); setReady(false); }} /> : null}{failedSrc === visible.src && src === visible.src && <div className="preview-unavailable"><Image size={36} /><strong>预览暂不可用</strong><span>图像服务将在后台生成屏幕预览</span></div>}{showLoading && <span className="preview-loading" aria-label="正在载入下一张照片"><span className="working-pulse" /></span>}</>;
 }
 
@@ -1275,8 +1288,10 @@ function Sidebar({
   onSelectFolders,
   onSelectAlbum,
   onSelectSmartCollection,
+  onSmartCollectionChanged,
   onSelectAllPhotos,
   onRefreshAlbums,
+  onFolderChanged,
   onImportFolders,
   onRelinkFolder,
   onSynchronizeFolder,
@@ -1307,8 +1322,10 @@ function Sidebar({
   onSelectFolders: (folderIds: string[]) => void;
   onSelectAlbum: (albumId: string | null) => void;
   onSelectSmartCollection: (id: CatalogSmartCollection['id'] | null) => void;
+  onSmartCollectionChanged: (id: string, collection: CatalogSmartCollection | null) => void;
   onSelectAllPhotos: () => void;
   onRefreshAlbums: () => Promise<void>;
+  onFolderChanged: (folder: CatalogFolder, previousId?: string) => void;
   onImportFolders: () => Promise<void>;
   onRelinkFolder: (folderId: string) => Promise<void>;
   onSynchronizeFolder: (folderId: string) => Promise<{ discovered: number; offline: number }>;
@@ -1356,6 +1373,7 @@ function Sidebar({
   const [navigationFolders, setNavigationFolders] = useState<CatalogNavigationFolder[]>([]);
   const [folderBranchLoading, setFolderBranchLoading] = useState(true);
   const folderBranchRequest = useRef(0);
+  const [folderBranchRevision, setFolderBranchRevision] = useState(0);
   const [folderContextMenu, setFolderContextMenu] = useState<{ id: string; x: number; y: number } | null>(null);
   const [folderActionBusy, setFolderActionBusy] = useState(false);
   const [folderActionNotice, setFolderActionNotice] = useTransientNotice();
@@ -1372,11 +1390,12 @@ function Sidebar({
   useEffect(() => {
     if (!smartEditor) return;
     let active = true;
-    void window.desktopApi.listCatalogFolders().then((allFolders) => {
+    void window.desktopApi.listCatalogFolders({ includeUnindexed: true }).then((allFolders) => {
       if (active) setSmartEditorFolders(allFolders);
     });
     return () => { active = false; };
   }, [smartEditor]);
+  useEffect(() => window.desktopApi.onCatalogFolderNavigationChanged(() => setFolderBranchRevision((current) => current + 1)), []);
   useEffect(() => {
     if (isDemo) return;
     const request = ++folderBranchRequest.current;
@@ -1405,7 +1424,7 @@ function Sidebar({
     }).finally(() => {
       if (request === folderBranchRequest.current) setFolderBranchLoading(false);
     });
-  }, [folderAppearance.expandedIds, folders, isDemo, selectedFolderId, selectedFolderIds]);
+  }, [folderAppearance.expandedIds, folderBranchRevision, folders, isDemo, selectedFolderId, selectedFolderIds]);
   useLayoutEffect(() => {
     const element = sidebarScrollRef.current;
     if (!element) return;
@@ -1603,15 +1622,27 @@ function Sidebar({
     window.addEventListener('keydown', closeOnEscape);
     return () => window.removeEventListener('keydown', closeOnEscape);
   }, [folderRemovalBusy, folderRemovalCandidate]);
+  const showChangedFolder = (folder: CatalogFolder, previousId?: string) => {
+    // Ignore an older branch request until the changed selection triggers a new one.
+    folderBranchRequest.current += 1;
+    setNavigationFolders((current) => {
+      const prior = current?.find((item) => item.id === previousId);
+      const changed = { ...folder, hasChildren: prior?.hasChildren ?? false };
+      const children = (current ?? []).flatMap((item) => item.id === folder.id || item.id === previousId ? [] : [item]);
+      return [...children, changed];
+    });
+    onFolderChanged(folder, previousId);
+  };
   const renameFolder = async () => {
     if (!folderRenameCandidate || !folderRenameDraft.trim() || folderRenameLock.current) return;
     folderRenameLock.current = true;
     setFolderRenameBusy(true);
     try {
-      const { folder } = await window.desktopApi.renameCatalogFolder({ folderId: folderRenameCandidate.id, name: folderRenameDraft.trim() });
+      const previousId = folderRenameCandidate.id;
+      const { folder } = await window.desktopApi.renameCatalogFolder({ folderId: previousId, name: folderRenameDraft.trim() });
       setFolderRenameCandidate(null);
       setInlineFolderRename(false);
-      await onRefreshAlbums();
+      showChangedFolder(folder, previousId);
       onSelectFolder(folder.id);
       requestAnimationFrame(() => document.querySelector<HTMLElement>(`[data-folder-id="${CSS.escape(folder.id)}"]`)?.focus());
     } catch (error) {
@@ -1640,7 +1671,7 @@ function Sidebar({
     setFolderActionNotice('');
     try {
       const { folder } = await window.desktopApi.createCatalogFolder({ parentFolderId: parentId });
-      await onRefreshAlbums();
+      showChangedFolder(folder);
       setFolderAppearance((current) => ({ ...current, sectionCollapsed: false }));
       setFolderExpanded(parentId, true);
       onSelectFolder(folder.id);
@@ -1752,9 +1783,11 @@ function Sidebar({
                   const assetIds = raw ? JSON.parse(raw) as unknown : activePhotoDragIds;
                   const copy = folderDropCopies.current || event.ctrlKey || event.metaKey || event.altKey;
                   folderDropCopies.current = false;
-                  if (Array.isArray(assetIds) && assetIds.length > 0 && assetIds.every((id) => typeof id === 'string')) void onDropAssets(folder.id, assetIds, copy);
+                  if (Array.isArray(assetIds) && assetIds.length > 0 && assetIds.every((id) => typeof id === 'string')) {
+                    void onDropAssets(folder.id, assetIds, copy).then(() => setFolderBranchRevision((current) => current + 1));
+                  }
                 } catch { setFolderActionNotice('无法识别拖入的照片，请重试或使用“移动到文件夹”菜单。'); }
-              }} onDragEnter={(event) => { if (activePhotoDragIds?.length || Array.from(event.dataTransfer.types).some((type) => type === 'application/x-photoallisai-assets' || type === 'application/x-photoallisai-folder' || type === 'Files')) setFolderDropTargetId(folder.id); }} onContextMenu={(event) => { event.preventDefault(); if (!selectedFolderIds.includes(folder.id)) selectFolderRow(folder); setFolderContextMenu({ id: folder.id, x: event.clientX, y: event.clientY }); }}>
+              }} onDragEnter={(event) => { if (activePhotoDragIds?.length || Array.from(event.dataTransfer.types).some((type) => type === 'application/x-photoallisai-assets' || type === 'application/x-photoallisai-folder' || type === 'Files')) setFolderDropTargetId(folder.id); }} onContextMenu={(event) => { event.preventDefault(); setFolderContextMenu({ id: folder.id, x: event.clientX, y: event.clientY }); }}>
                 <Folder size={15} />
                 {inlineFolderRename && folderRenameCandidate?.id === folder.id ? <input className="folder-inline-name" aria-label="文件夹名称" autoFocus value={folderRenameDraft} disabled={folderRenameBusy} onFocus={(event) => { event.currentTarget.select(); event.currentTarget.scrollIntoView({ block: 'nearest' }); }} onChange={(event) => setFolderRenameDraft(event.target.value)} onClick={(event) => event.stopPropagation()} onPointerDown={(event) => event.stopPropagation()} onBlur={() => { if (folderRenameDraft.trim()) void renameFolder(); else { setFolderRenameCandidate(null); setInlineFolderRename(false); } }} onKeyDown={(event) => { event.stopPropagation(); if (event.key === 'Enter') { event.preventDefault(); void renameFolder(); } else if (event.key === 'Escape') { event.preventDefault(); setFolderRenameCandidate(null); setInlineFolderRename(false); } }} /> : <span>{folder.name}</span>}
                 <span className="row-count" title={folder.offlineCount > 0 ? `另有 ${folder.offlineCount} 张离线照片未显示` : undefined}>{folder.assetCount - folder.offlineCount}</span>
@@ -1832,8 +1865,8 @@ function Sidebar({
         <span>本地图库</span>
         <strong>{isDemo ? demoFolders.length : folders.filter((folder) => folder.isRoot).length} 个文件夹 · {libraryAssetCount.toLocaleString()} 张照片</strong>
       </div>
-      {smartEditor && smartEditorFolders && <SmartCollectionEditor collection={smartEditor.collection} folders={smartEditorFolders} albums={albums} onClose={() => setSmartEditor(null)} onSave={async (name, rule) => { const saved = await window.desktopApi.saveCatalogSmartCollection({ id: smartEditor.collection?.id, name, rule }); await onRefreshAlbums(); onSelectSmartCollection(saved.id); }} />}
-      {smartDeleteCandidate && <div className="modal-backdrop sidebar-modal" role="presentation"><section className="removal-dialog" role="alertdialog" aria-modal="true" aria-label="删除智能集合"><h2>删除「{smartDeleteCandidate.name}」？</h2><p>只删除集合规则，不会删除照片。</p><footer><button type="button" className="quiet-button" onClick={() => setSmartDeleteCandidate(null)}>取消</button><button type="button" className="danger-action" onClick={async () => { await window.desktopApi.deleteCatalogSmartCollection(smartDeleteCandidate.id); if (selectedSmartCollection === smartDeleteCandidate.id) onSelectSmartCollection(null); setSmartDeleteCandidate(null); await onRefreshAlbums(); }}>删除集合</button></footer></section></div>}
+      {smartEditor && smartEditorFolders && <SmartCollectionEditor collection={smartEditor.collection} folders={smartEditorFolders} albums={albums} onClose={() => setSmartEditor(null)} onSave={async (name, rule) => { const saved = await window.desktopApi.saveCatalogSmartCollection({ id: smartEditor.collection?.id, name, rule }); onSmartCollectionChanged(saved.id, saved); onSelectSmartCollection(saved.id); }} />}
+      {smartDeleteCandidate && <div className="modal-backdrop sidebar-modal" role="presentation"><section className="removal-dialog" role="alertdialog" aria-modal="true" aria-label="删除智能集合"><h2>删除「{smartDeleteCandidate.name}」？</h2><p>只删除集合规则，不会删除照片。</p><footer><button type="button" className="quiet-button" onClick={() => setSmartDeleteCandidate(null)}>取消</button><button type="button" className="danger-action" onClick={async () => { await window.desktopApi.deleteCatalogSmartCollection(smartDeleteCandidate.id); onSmartCollectionChanged(smartDeleteCandidate.id, null); if (selectedSmartCollection === smartDeleteCandidate.id) onSelectSmartCollection(null); setSmartDeleteCandidate(null); }}>删除集合</button></footer></section></div>}
       {albumManagerOpen && <div className="modal-backdrop sidebar-modal" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !albumBusy) setAlbumManagerOpen(false); }}><form className="album-dialog" role="dialog" aria-modal="true" aria-labelledby="album-dialog-title" onSubmit={async (event) => { event.preventDefault(); if (!albumName.trim() || albumBusy) return; setAlbumBusy(true); try { await window.desktopApi.saveCatalogAlbum({ id: editingAlbumId ?? undefined, name: albumName }); await onRefreshAlbums(); setAlbumName(''); setEditingAlbumId(null); } finally { setAlbumBusy(false); } }}><header><div><span className="dialog-icon"><FolderHeart size={16} /></span><div><h2 id="album-dialog-title">管理相册</h2><p>相册只管理图库关系，不会移动原文件。</p></div></div><IconButton label="关闭相册管理" onClick={() => setAlbumManagerOpen(false)}><X size={15} /></IconButton></header><div className="album-list">{albums.map((album) => <div className={`album-row${editingAlbumId === album.id ? ' is-selected' : ''}`} key={album.id}><button type="button" onClick={() => { setEditingAlbumId(album.id); setAlbumName(album.name); }}><FolderHeart size={14} /><span>{album.name}</span><small>{album.assetCount} 张</small></button><button type="button" aria-label={`删除相册 ${album.name}`} onClick={async () => { if (albumBusy) return; setAlbumBusy(true); try { await window.desktopApi.deleteCatalogAlbum(album.id); if (selectedAlbumId === album.id) onSelectAlbum(null); await onRefreshAlbums(); } finally { setAlbumBusy(false); } }}><Trash2 size={13} /></button></div>)}</div><label className="album-field"><span>{editingAlbumId ? '重命名相册' : '新建相册'}</span><input autoFocus value={albumName} maxLength={120} placeholder="例如：客户交付" onChange={(event) => setAlbumName(event.target.value)} /></label><footer><button className="quiet-button" type="button" onClick={() => setAlbumManagerOpen(false)}>关闭</button><button className="primary-action compact" type="submit" disabled={!albumName.trim() || albumBusy}>{editingAlbumId ? '保存名称' : '创建相册'}</button></footer></form></div>}
       {tagManagerOpen && <div className="modal-backdrop sidebar-modal" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !tagBusy) setTagManagerOpen(false); }}><section className="album-dialog tag-dialog" role="dialog" aria-modal="true" aria-labelledby="tag-dialog-title"><header><div><span className="dialog-icon"><Tags size={16} /></span><div><h2 id="tag-dialog-title">管理标签</h2><p>删除标签只会移除标签关系，不会删除照片或文件。</p></div></div><IconButton label="关闭标签管理" disabled={tagBusy} onClick={() => setTagManagerOpen(false)}><X size={15} /></IconButton></header><div className="tag-list">{tags.length === 0 ? <div className="operation-history-empty">暂无可管理标签</div> : tags.map((tag) => <div className={`tag-manager-row${tagDeleteCandidate === tag.id ? ' is-pending' : ''}`} key={tag.id}><span><strong>{tag.name}</strong><small>{tag.assetCount} 张照片</small></span>{tagDeleteCandidate === tag.id ? <div><button className="quiet-button" type="button" disabled={tagBusy} onClick={() => setTagDeleteCandidate(null)}>取消</button><button className="danger-action compact" type="button" disabled={tagBusy} onClick={async () => { setTagBusy(true); try { await window.desktopApi.deleteCatalogTag(tag.id); if (selectedTagId === tag.id) onSelectTag(null); await onRefreshAlbums(); setTagDeleteCandidate(null); } finally { setTagBusy(false); } }}>确认删除</button></div> : <button type="button" aria-label={`删除标签 ${tag.name}`} onClick={() => setTagDeleteCandidate(tag.id)}><Trash2 size={13} /></button>}</div>)}</div><footer><button className="quiet-button" type="button" disabled={tagBusy} onClick={() => setTagManagerOpen(false)}>关闭</button></footer></section></div>}
       {folderRemovalCandidate && <div className="modal-backdrop sidebar-modal" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !folderRemovalBusy) setFolderRemovalCandidate(null); }}><section className="removal-dialog" role="alertdialog" aria-modal="true" aria-labelledby="folder-removal-title" aria-describedby="folder-removal-description"><header><span className="dialog-icon"><FolderMinus size={17} /></span><div><h2 id="folder-removal-title">取消关联「{folderRemovalCandidate.name}」？</h2><p id="folder-removal-description">只会从本图库移除该路径的关联，不会删除、移动或修改磁盘上的任何文件。</p></div></header><div className="removal-impact"><Info size={15} /><span>其中 {folderRemovalCandidate.assetCount} 张照片会从图库和搜索结果中隐藏。AI 分析、生成版本、评分、标签和相册关系都会保留，重新关联同一路径后自动恢复。</span></div>{folderRemovalError && <div className="folder-removal-error" role="alert"><CircleAlert size={14} /><span>{folderRemovalError}</span></div>}<footer><button autoFocus className="quiet-button" type="button" disabled={folderRemovalBusy} onClick={() => setFolderRemovalCandidate(null)}>取消</button><button className="primary-action compact" type="button" disabled={folderRemovalBusy} onClick={async () => { setFolderRemovalBusy(true); setFolderRemovalError(''); try { await onUnregisterFolder(folderRemovalCandidate.id); setFolderRemovalCandidate(null); } catch (error) { const message = error instanceof Error ? error.message : String(error); setFolderRemovalError(message.includes('FOLDER_HAS_ACTIVE_TASKS') ? '此文件夹仍有正在运行或等待中的 AI 任务，请先取消或完成任务。' : message.includes('FOLDER_HAS_ACTIVE_FILE_OPERATIONS') ? '此文件夹仍有未完成的文件操作，请等待操作完成或恢复后重试。' : '无法移除此关联文件夹。请刷新图库后重试。'); } finally { setFolderRemovalBusy(false); } }}>{folderRemovalBusy ? '正在取消关联…' : '取消关联'}</button></footer></section></div>}
@@ -2121,12 +2154,16 @@ function Filmstrip({
   const lastAutoScrolledSelection = useRef('');
   const [viewport, setViewport] = useState({ width: 0, height: 100, scrollLeft: 0, scrollTop: 0 });
   const [initialRatios] = useState(() => new Map(IMAGE_ASPECT_RATIOS));
-  const [previewResults, setPreviewResults] = useState<Record<string, GenerationResult[]>>({});
+  const [previewSummaries, setPreviewSummaries] = useState<Record<string, GenerationCardSummary>>({});
+  const previewSummaryCache = useRef<Record<string, GenerationCardSummary>>({});
+  const livePreviewRevision = useRef(0);
+  const [previewRevision, setPreviewRevision] = useState(0);
+  const previewTarget = versionTarget === 'latest-ai' ? 'latest' : versionTarget === 'preferred-ai' ? 'preferred' : null;
   const previewPhoto = useCallback((photo: Photo): Photo => {
     if (!versionTarget) return photo;
     if (versionTarget === 'raw' && rawCompanions?.[photo.id]) return rawCompanions[photo.id]!;
-    const results = photo.id === selected.id && activeGenerationResults ? activeGenerationResults : previewResults[photo.id] ?? [];
-    const { result, member } = resolveViewerVersion(photo, results, versionTarget);
+    const { result: selectedResult, member } = resolveViewerVersion(photo, photo.id === selected.id ? activeGenerationResults ?? [] : [], versionTarget);
+    const result = photo.id === selected.id && activeGenerationResults ? selectedResult : previewTarget ? previewSummaries[photo.id]?.[previewTarget] : null;
     if (result) {
       const preview = { ...photo, src: result.resultUrl, thumbnailSrc: result.resultUrl };
       if (result.width && result.height) { preview.width = result.width; preview.height = result.height; }
@@ -2136,19 +2173,22 @@ function Filmstrip({
     if (!member) return photo;
     const displayed = mapCatalogAssets([member.asset])[0]!;
     return displayed;
-  }, [versionTarget, rawCompanions, activeGenerationResults, selected.id, previewResults]);
+  }, [versionTarget, rawCompanions, activeGenerationResults, selected.id, previewTarget, previewSummaries]);
   const dragDisplayed = (event: React.DragEvent, photo: Photo) => {
     const ids = preparePhotoDrag(event, photo, selection);
     if (!versionTarget || selected.temporary) return;
     const wanted = new Set(ids);
     const selectedPhotos = sourceItems.filter((item) => wanted.has(item.id));
     if (selectedPhotos.length !== ids.length) return;
-    const files = selectedPhotos.map((item) => displayedFileItem(
-      item,
-      item.id === selected.id && activeGenerationResults ? activeGenerationResults : previewResults[item.id] ?? [],
-      versionTarget,
-      rawCompanions?.[item.id]
-    ));
+    const files: CopyDisplayedFilesInput['items'] = selectedPhotos.map((item) => {
+      if (item.id === selected.id && activeGenerationResults) return displayedFileItem(item, activeGenerationResults, versionTarget, rawCompanions?.[item.id]);
+      const fallback = displayedFileItem(item, [], versionTarget, rawCompanions?.[item.id]);
+      if (!previewTarget || fallback.kind !== 'asset') return fallback;
+      const summary = previewSummaryCache.current[item.id];
+      if (!summary) return { kind: 'generation-target', assetId: item.id, fallbackAssetId: fallback.assetId, target: previewTarget };
+      const result = summary[previewTarget];
+      return result ? { kind: 'result', resultId: result.id } : fallback;
+    });
     activePhotoDragItems = files;
   };
 
@@ -2294,32 +2334,26 @@ function Filmstrip({
     }
   }
   const previewAssetKey = JSON.stringify((viewMode === 'grid' ? gridItems : visibleItems).map((photo) => photo.id));
+  useEffect(() => window.desktopApi.onGenerationResultsChanged(() => {
+    previewSummaryCache.current = {};
+    setPreviewRevision(++livePreviewRevision.current);
+  }), []);
   useEffect(() => {
-    if (versionTarget !== 'latest-ai' && versionTarget !== 'preferred-ai') return;
+    if (!previewTarget) return;
     let active = true;
-    const visibleIds = new Set(JSON.parse(previewAssetKey) as string[]);
-    const refresh = async (ids: string[]) => {
-      try {
-        const entries = Object.entries(await window.desktopApi.listGenerationFamilyPage(ids));
-        if (active) setPreviewResults((current) => {
-          let changed = false;
-          const next = { ...current };
-          for (const [id, results] of entries) {
-            const previous = current[id];
-            if (previous?.length === results.length && results.every((result, index) =>
-              previous[index]?.id === result.id && previous[index]?.reviewState === result.reviewState
-              && previous[index]?.resultUrl === result.resultUrl)) continue;
-            next[id] = results;
-            changed = true;
-          }
-          return changed ? next : current;
-        });
-      } catch { /* Keep available previews until the next refresh. */ }
-    };
-    void refresh([...visibleIds]);
-    const unsubscribe = window.desktopApi.onGenerationResultsChanged(() => { void refresh([...visibleIds]); });
-    return () => { active = false; unsubscribe(); };
-  }, [previewAssetKey, versionTarget]);
+    const visibleIds = JSON.parse(previewAssetKey) as string[];
+    const missing = visibleIds.filter((id) => !previewSummaryCache.current[id]);
+    if (!missing.length) return;
+    void window.desktopApi.listGenerationCardSummaries(missing).then((summaries) => {
+      if (!active || previewRevision !== livePreviewRevision.current) return;
+      const next = { ...previewSummaryCache.current, ...summaries };
+      const ids = Object.keys(next);
+      for (const id of ids.slice(0, Math.max(0, ids.length - 512))) delete next[id];
+      previewSummaryCache.current = next;
+      setPreviewSummaries(next);
+    }).catch(() => { /* Keep available previews until the next refresh. */ });
+    return () => { active = false; };
+  }, [previewAssetKey, previewTarget, previewRevision]);
 
   useEffect(() => {
     const selectPhotos = (event: Event) => {
@@ -2534,6 +2568,7 @@ function Viewer({
   initialVersionTarget,
   onVersionTargetChange,
   resultsLoading = false,
+  rapidNavigation = false,
   resultSequence,
   rawCompanion,
   onToolbarHostChange,
@@ -2551,6 +2586,7 @@ function Viewer({
   initialVersionTarget?: string | undefined;
   onVersionTargetChange?: ((target: string) => void) | undefined;
   resultsLoading?: boolean;
+  rapidNavigation?: boolean;
   resultSequence?: GenerationResult[] | undefined;
   rawCompanion?: Photo | null | undefined;
   onToolbarHostChange: (element: HTMLDivElement | null) => void;
@@ -2983,7 +3019,7 @@ function Viewer({
 
         >
           {!baseSource && !displayedGeneratedSource && <div className="preview-unavailable"><Image size={36} /><strong>预览暂不可用</strong><span>图像服务将在后台生成屏幕预览</span></div>}
-          {baseSource ? <BufferedPreviewImage className="base-image" src={baseSource} previewSrc={basePreviewSource} fastPreviewSrc={baseThumbnailSource} alt={photo.fileName} onReady={(image) => captureAspectRatio(baseSource, image)} /> : null}
+          {baseSource ? <BufferedPreviewImage className="base-image" src={baseSource} previewSrc={basePreviewSource} fastPreviewSrc={baseThumbnailSource} rapidNavigation={rapidNavigation} alt={photo.fileName} onReady={(image) => captureAspectRatio(baseSource, image)} /> : null}
           {displayedGeneratedSource && !showOriginal && !holdPreviousVersion && (
             <div
               className="generated-layer"
@@ -3124,6 +3160,7 @@ function AiPanel({
   onOpenAgent?: () => void;
 }): React.JSX.Element {
   const result = revision?.result;
+  const developerMode = useDeveloperMode();
   const [analysisDetailsOpen, setAnalysisDetailsOpen] = useState(() => {
     try { return localStorage.getItem(ANALYSIS_DETAILS_OPEN_KEY) === 'true'; } catch { return false; }
   });
@@ -3162,6 +3199,15 @@ function AiPanel({
           {isDemo ? <><div className="issue-row"><i className="severity high" /><span>背景路人分散注意力</span><em>严重</em></div><div className="issue-row"><i className="severity medium" /><span>面部中间调略暗</span><em>中等</em></div></> : result?.quality.issues.map((issue) => <div className="issue-row" key={`${issue.type}-${issue.description}`}><i className={`severity ${issue.severity >= 0.7 ? 'high' : 'medium'}`} /><span>{issue.description}</span><em title="识别置信度">{Math.round(issue.confidence * 100)}%</em></div>)}
           </div>
         </details>}
+        {developerMode && !isDemo && <>
+          <TemplateDebug title="原子事实" data={photoFactsDebug(revision)} />
+          {result && <TemplateDebug title="保留原则与分析建议" data={{
+            preservationRules: [...new Set(result.generativeActions.flatMap((action) => action.preserve))],
+            adjustments: result.adjustments,
+            generativeActions: result.generativeActions,
+            generationRecommendation: result.generationRecommendation
+          }} />}
+        </>}
         </section>
         <section className="ai-purpose-card ai-batch-destination" aria-label="批量修图">
           <header className="ai-purpose-heading"><Image size={15} /><strong>批量修图</strong><span>{workflowQueueCount} 张图片</span><IconButton label="打开批量修图" onClick={onOpenBatch}><ChevronRight size={14} /></IconButton></header>
@@ -3300,14 +3346,18 @@ function GlobalAiPanel({
       const policy = applyRetouchPlanPolicy(current.result, template?.plan, assetId === photo.id ? disabledActionIds : undefined);
       filteredSuggestions += policy.skippedActionIds.length;
       const analysis = policy.analysis;
-      const prompt = composeGenerationPrompt({ templateBody: template?.body ?? DEFAULT_GENERATION_TEMPLATE_BODY, plan: template?.plan, analysis, userInstruction: instruction });
+      const decision = planTemplateForPhoto(template, current.result.facts);
+      const prepared = prepareTemplateRuleBody(template?.body ?? DEFAULT_GENERATION_TEMPLATE_BODY, template?.plan?.variants, decision);
+      if (decision.status !== 'ready' || (template?.plan?.rules?.length && prepared.error)) { skipped += 1; continue; }
+      const plan = template?.plan && decision.variant ? { ...template.plan, useTemplateBody: true } : template?.plan;
+      const prompt = composeGenerationPrompt({ templateBody: prepared.body, plan, analysis, userInstruction: [...decision.instructions, instruction].filter(Boolean).join('\n') });
       for (let resultIndex = 1; resultIndex <= count; resultIndex += 1) {
-        await window.desktopApi.enqueueTask({ kind: 'generation', assetId, payload: { providerProfileId, batchId, prompt, templateId: template?.id ?? null, templateVersion: template?.version ?? null, resultIndex, storageMode, analysisRevisionId: current.id, disabledActionIds: current.result.generativeActions.filter((action) => action.enabled && !analysis.generativeActions.find((item) => item.id === action.id)?.enabled).map((action) => action.id), userInstruction: instruction } });
+        await window.desktopApi.enqueueTask({ kind: 'generation', assetId, payload: { providerProfileId, batchId, prompt, templateId: template?.id ?? null, templateVersion: template?.version ?? null, resultIndex, storageMode, ...(decision.final_params.aspect_ratio ? { aspectRatio: decision.final_params.aspect_ratio } : {}), analysisRevisionId: current.id, disabledActionIds: current.result.generativeActions.filter((action) => action.enabled && !analysis.generativeActions.find((item) => item.id === action.id)?.enabled).map((action) => action.id), userInstruction: instruction } });
         queued += 1;
       }
     }
     window.dispatchEvent(new Event(OPEN_TASK_DRAWER_EVENT));
-    return `${skipped > 0 ? `已加入 ${queued} 个生成任务；${skipped} 张未分析照片已跳过。` : `已加入 ${queued} 个生成任务。`}${filteredSuggestions ? `方案筛掉了 ${filteredSuggestions} 条不符合条件的分析建议。` : ''}`;
+    return `${skipped > 0 ? `已加入 ${queued} 个生成任务；${skipped} 张因缺少分析或方案需复核而跳过，可在批量工作区查看。` : `已加入 ${queued} 个生成任务。`}${filteredSuggestions ? `方案筛掉了 ${filteredSuggestions} 条不符合条件的分析建议。` : ''}`;
   };
   const trash = async (resultId: string) => { await window.desktopApi.trashGenerationResult({ resultId }); setRefreshVersion((value) => value + 1); window.dispatchEvent(new CustomEvent(OPERATION_NOTICE_EVENT, { detail: '生成版本已移到应用回收站，原图未受影响。' })); };
   const restore = async (resultId: string) => { await window.desktopApi.restoreGenerationResult({ resultId }); setRefreshVersion((value) => value + 1); window.dispatchEvent(new CustomEvent(OPERATION_NOTICE_EVENT, { detail: '生成版本已恢复。' })); };
@@ -3383,7 +3433,7 @@ function GlobalDetailsPanel({ photo, displayedFile }: { photo: Photo; displayedF
     let active = true;
     if (photo.temporary) return;
     const load = () => {
-      void Promise.all([window.desktopApi.listAnalysisRevisions(photo.id), window.desktopApi.listGenerationFamily(photo.id), window.desktopApi.listTrashedGenerationResults(photo.id)])
+      void Promise.all([window.desktopApi.listAnalysisRevisions(photo.id), requestViewerFamily(photo.id), window.desktopApi.listTrashedGenerationResults(photo.id)])
         .then(([revisions, results, trashed]) => { if (active) setState({ id: photo.id, revision: revisions[0], results, trashed }); })
         .catch((error: unknown) => { if (active) setState({ id: photo.id, results: [], trashed: [], error: error instanceof Error ? error.message : '无法读取版本' }); });
     };
@@ -3692,14 +3742,16 @@ function CatalogWorkspace(props: LibraryWorkspaceProps & { onOpenPhotoContextMen
   const usesGenerationFamilies = versionTarget === 'latest-ai' || versionTarget === 'preferred-ai';
   const [failedFamilyScope, setFailedFamilyScope] = useState<string | null>(null);
   const familyScope = JSON.stringify([versionTarget, props.catalogDataScope]);
-  const [versionResults, setVersionResults] = useState<Record<string, GenerationResult[]>>(() => Object.fromEntries(CATALOG_VERSION_RESULTS));
+  const resolvedFamilyScope = useRef<string | null>(null);
+  const [versionSummaries, setVersionSummaries] = useState<Record<string, GenerationCardSummary>>({});
+  const [familyRevision, setFamilyRevision] = useState(0);
+  const appliedFamilyRevision = useRef(0);
   const [generationCounts, setGenerationCounts] = useState<Record<string, number>>({});
   const [rawCompanions, setRawCompanions] = useState<Record<string, Photo>>(() => Object.fromEntries(CATALOG_RAW_COMPANIONS));
   const [resolvedRawCompanionIds, setResolvedRawCompanionIds] = useState<Set<string>>(() => new Set(CATALOG_RAW_COMPANIONS.keys()));
   // Seed the first lookup from the first visible page. This keeps version-aware
   // layout data available before the first paint instead of showing source ratios.
   const [previewWindowPhotos, setPreviewWindowPhotos] = useState<Photo[]>(() => props.availablePhotos.slice(0, 64));
-  const [resolvedGenerationIds, setResolvedGenerationIds] = useState<Set<string>>(() => new Set(CATALOG_VERSION_RESULTS.keys()));
   useEffect(() => {
     if (props.isDemo || props.availablePhotos.length > 0) { setDimensionIndexTask(null); return; }
     let active = true;
@@ -3787,81 +3839,87 @@ function CatalogWorkspace(props: LibraryWorkspaceProps & { onOpenPhotoContextMen
     }); }, 80);
     return () => { active = false; window.clearTimeout(timer); };
   }, [props.isDemo, props.availablePhotos, previewWindowPhotos, resolvedRawCompanionIds, versionTarget]);
+  useEffect(() => window.desktopApi.onGenerationResultsChanged(() => {
+    resolvedFamilyScope.current = null;
+    setFamilyRevision((current) => current + 1);
+  }), []);
   useEffect(() => {
-    if (props.isDemo) return;
-    const queriedIds = usesGenerationFamilies
-      ? previewWindowPhotos.map((photo) => photo.id) : [];
-    const pendingIds = queriedIds.filter((id) => !resolvedGenerationIds.has(id));
+    if (props.isDemo || !usesGenerationFamilies || !previewWindowPhotos.length
+      || !props.availablePhotos.includes(previewWindowPhotos[0]!)) return;
+    const queriedIds = previewWindowPhotos.map((photo) => photo.id);
+    // A result can affect duplicates and derived assets in other folders.
+    // Keep the currently painted cards until their new summaries arrive.
+    const invalidated = familyRevision !== appliedFamilyRevision.current;
+    const pendingIds = queriedIds.filter((id) => invalidated || !versionSummaries[id]);
+    if (!pendingIds.length) {
+      resolvedFamilyScope.current = familyScope;
+      return;
+    }
     let active = true;
-    const visibleIds = new Set(previewWindowPhotos.map((photo) => photo.id));
-    const refresh = async (ids: string[]) => {
+    const refresh = async () => {
       try {
-        const next: Record<string, GenerationResult[]> = {};
-        for (let offset = 0; offset < ids.length; offset += 500) {
-          Object.assign(next, await window.desktopApi.listGenerationFamilyPage(ids.slice(offset, offset + 500)));
+        const next: Record<string, GenerationCardSummary> = {};
+        for (let offset = 0; offset < pendingIds.length; offset += 500) {
+          Object.assign(next, await window.desktopApi.listGenerationCardSummaries(pendingIds.slice(offset, offset + 500)));
           if (!active) return;
         }
-        for (const id of ids) next[id] ??= [];
-        if (active) {
-          for (const [id, results] of Object.entries(next)) {
-            if (results.length) rememberCatalogVersion(CATALOG_VERSION_RESULTS, id, results);
-            else CATALOG_VERSION_RESULTS.delete(id);
+        resolvedFamilyScope.current = familyScope;
+        appliedFamilyRevision.current = familyRevision;
+        setVersionSummaries((current) => {
+          const merged = invalidated ? next : { ...current, ...next };
+          const keep = Math.max(CATALOG_VERSION_CACHE_LIMIT, queriedIds.length);
+          const ids = Object.keys(merged);
+          if (ids.length <= keep) return merged;
+          const visible = new Set(queriedIds);
+          let toRemove = ids.length - keep;
+          for (const id of ids) {
+            if (toRemove === 0) break;
+            if (!visible.has(id)) { delete merged[id]; toRemove -= 1; }
           }
-          setVersionResults((current) => {
-          let updated: Record<string, GenerationResult[]> | null = null;
-          for (const [id, results] of Object.entries(next)) {
-            const previous = current[id] ?? [];
-            if (previous.length === results.length && results.every((result, index) =>
-              previous[index]?.id === result.id && previous[index]?.reviewState === result.reviewState
-              && previous[index]?.width === result.width && previous[index]?.height === result.height)) continue;
-            updated ??= { ...current };
-            if (results.length) updated[id] = results;
-            else delete updated[id];
-          }
-          return updated ?? current;
-          });
-          setResolvedGenerationIds((current) => new Set([...current, ...ids]));
-        }
+          return merged;
+        });
       } catch { if (active) setFailedFamilyScope(familyScope); }
     };
-    const timer = pendingIds.length ? window.setTimeout(() => { void refresh(pendingIds); }, resolvedGenerationIds.size ? 110 : 0) : undefined;
-    const unsubscribe = window.desktopApi.onGenerationResultsChanged(() => {
-      void refresh([...visibleIds].filter((id) => resolvedGenerationIds.has(id)));
-    });
-    return () => {
-      active = false;
-      if (timer !== undefined) window.clearTimeout(timer);
-      unsubscribe();
-    };
-  }, [versionTarget, previewWindowPhotos, props.isDemo, props.availablePhotos, resolvedGenerationIds, usesGenerationFamilies, familyScope]);
+    // Initial layout waits for the selected versions. Debounce later windows
+    // during scrolling, but start the lookup immediately on folder changes.
+    const timer = resolvedFamilyScope.current === familyScope ? window.setTimeout(() => { void refresh(); }, 110) : undefined;
+    if (timer === undefined) void refresh();
+    return () => { active = false; if (timer !== undefined) window.clearTimeout(timer); };
+  }, [previewWindowPhotos, props.isDemo, props.availablePhotos, versionSummaries, usesGenerationFamilies, familyScope, familyRevision]);
   const versionStages = useMemo(() => [...new Map(props.availablePhotos.flatMap((photo) => resolveViewerVersion(photo, [], versionTarget).stages).map((stage) => [stage.id, stage])).values()], [props.availablePhotos, versionTarget]);
-  const generatedCount = (id: string) => usesGenerationFamilies ? versionResults[id]?.length ?? 0 : generationCounts[id] ?? 0;
+  const generatedCount = (id: string) => usesGenerationFamilies ? versionSummaries[id]?.count ?? 0 : generationCounts[id] ?? 0;
+  const generationTarget = versionTarget === 'latest-ai' ? 'latest' : versionTarget === 'preferred-ai' ? 'preferred' : null;
   const rawAvailable = useMemo(() => props.availablePhotos.some((photo) => isRawPhoto(photo) || photo.workflow?.members.some((member) => isRawPhoto(member.asset) && !member.asset.offline) || Boolean(rawCompanions[photo.id])), [props.availablePhotos, rawCompanions]);
   const visibleRawCompanions = versionTarget === 'raw' ? rawCompanions : EMPTY_RAW_COMPANIONS;
   const previewPhoto = useCallback((photo: Photo): Photo => {
     if (props.isDemo) return photo;
     if (versionTarget === 'raw' && visibleRawCompanions[photo.id]) return visibleRawCompanions[photo.id]!;
-    const { result, member } = resolveViewerVersion(photo, versionResults[photo.id] ?? [], versionTarget);
+    const result = generationTarget ? versionSummaries[photo.id]?.[generationTarget] : null;
     if (result) {
       const preview = { ...photo, src: result.resultUrl, thumbnailSrc: result.resultUrl };
       if (result.width && result.height) { preview.width = result.width; preview.height = result.height; }
       else { delete preview.width; delete preview.height; }
       return preview;
     }
-    if (!member) return photo;
-    const displayed = mapCatalogAssets([member.asset])[0]!;
-    return displayed;
-  }, [props.isDemo, versionTarget, visibleRawCompanions, versionResults]);
+    const { member } = resolveViewerVersion(photo, [], versionTarget);
+    return member ? mapCatalogAssets([member.asset])[0]! : photo;
+  }, [props.isDemo, versionTarget, visibleRawCompanions, versionSummaries, generationTarget]);
   const displayedItems = useCallback((ids: string[]): CopyDisplayedFilesInput['items'] => {
     const wanted = new Set(ids);
-    return props.availablePhotos.filter((photo) => wanted.has(photo.id)).map((photo) =>
-      displayedFileItem(photo, versionResults[photo.id] ?? [], versionTarget, rawCompanions[photo.id]));
-  }, [props.availablePhotos, rawCompanions, versionResults, versionTarget]);
+    return props.availablePhotos.filter((photo) => wanted.has(photo.id)).map((photo) => {
+      const fallback = displayedFileItem(photo, [], versionTarget, rawCompanions[photo.id]);
+      if (!generationTarget || fallback.kind !== 'asset') return fallback;
+      const summary = familyRevision === appliedFamilyRevision.current ? versionSummaries[photo.id] : undefined;
+      if (!summary) return { kind: 'generation-target', assetId: photo.id, fallbackAssetId: fallback.assetId, target: generationTarget };
+      const result = summary[generationTarget];
+      return result ? { kind: 'result', resultId: result.id } : fallback;
+    });
+  }, [props.availablePhotos, rawCompanions, versionSummaries, versionTarget, generationTarget, familyRevision]);
   const copyDisplayed = useCallback(async () => {
     const ids = props.selection.selectedIds.size ? [...props.selection.selectedIds] : props.selection.focusId ? [props.selection.focusId] : [];
-    const items = displayedItems(ids);
-    if (!items.length) return;
     try {
+      const items = displayedItems(ids);
+      if (!items.length) return;
       const count = await window.desktopApi.copyDisplayedFiles({ items });
       window.dispatchEvent(new CustomEvent(OPERATION_NOTICE_EVENT, { detail: `已复制 ${count} 个当前显示的文件` }));
     } catch {
@@ -3871,9 +3929,9 @@ function CatalogWorkspace(props: LibraryWorkspaceProps & { onOpenPhotoContextMen
   const copyImage = useCallback(async () => {
     const id = props.selection.selectedIds.size === 1 ? [...props.selection.selectedIds][0] : props.selection.focusId;
     if (!id || props.selection.selectedIds.size > 1) return;
-    const items = displayedItems([id]);
-    if (items.length !== 1) return;
     try {
+      const items = displayedItems([id]);
+      if (items.length !== 1) return;
       await window.desktopApi.copyDisplayedImage({ items });
       window.dispatchEvent(new CustomEvent(OPERATION_NOTICE_EVENT, { detail: '已复制图片' }));
     } catch {
@@ -3912,6 +3970,7 @@ function CatalogWorkspace(props: LibraryWorkspaceProps & { onOpenPhotoContextMen
   const filtered = Boolean(props.searchQuery.trim() || props.photoFilters.mediaType !== 'all' || minimumRating !== null || flags.length || colors.length || props.favoriteOnly);
   const [groupDetails, setGroupDetails] = useState<Record<string, { modifiedAt: number | undefined; data: FileDetails | null }>>({});
   const groupDetailsRef = useRef(groupDetails);
+  const groupDetailRequests = useRef(new Map<string, Promise<FileDetails | null | undefined>>());
   const needsDetails = props.photoFilters.groupBy.some((dimension) => metadataDimensions.has(dimension));
   const [groupFolderDetails, setGroupFolderDetails] = useState<CatalogFolder[]>([]);
   const groupFolderIds = useMemo(() => props.photoFilters.groupBy.includes('folder')
@@ -3952,22 +4011,33 @@ function CatalogWorkspace(props: LibraryWorkspaceProps & { onOpenPhotoContextMen
     const load = async () => {
       for (let pageStart = 0; active && pageStart < missing.length; pageStart += 256) {
         const batch = missing.slice(pageStart, pageStart + 256);
-        const details = await window.desktopApi.getFileDetailsPage(batch.map((photo) => photo.id)).catch(() => null);
-        if (!details) return;
-        if (active) {
-          const updates = Object.fromEntries(batch.map((photo) => [photo.id, { modifiedAt: photo.modifiedAt, data: details[photo.id] ?? null }]));
-          groupDetailsRef.current = { ...groupDetailsRef.current, ...updates };
-          setGroupDetails(groupDetailsRef.current);
+        const requests = groupDetailRequests.current;
+        const entries = batch.map((photo) => ({ photo, key: JSON.stringify([photo.id, photo.modifiedAt]) }));
+        const uncached = entries.filter(({ key }) => !requests.has(key));
+        if (uncached.length) {
+          const details = window.desktopApi.getFileDetailsPage(uncached.map(({ photo }) => photo.id)).catch(() => null);
+          for (const { key, photo } of uncached) {
+            const pending = details.then((result) => result ? result[photo.id] ?? null : undefined);
+            requests.set(key, pending);
+          }
+          void details.then(() => { for (const { key } of uncached) requests.delete(key); });
         }
+        const details = await Promise.all(entries.map(({ key }) => requests.get(key)));
+        if (!active) return;
+        const updates = Object.fromEntries(batch.flatMap((photo, index) => details[index] === undefined
+          ? [] : [[photo.id, { modifiedAt: photo.modifiedAt, data: details[index] ?? null }]]));
+        if (!Object.keys(updates).length) return;
+        groupDetailsRef.current = { ...groupDetailsRef.current, ...updates };
+        setGroupDetails(groupDetailsRef.current);
       }
     };
     void load();
     return () => { active = false; };
   }, [needsDetails, props.isDemo, props.availablePhotos]);
-  const metadata = useMemo(() => Object.fromEntries(props.availablePhotos.flatMap((photo) => {
+  const metadata = useMemo(() => !needsDetails ? {} : Object.fromEntries(props.availablePhotos.flatMap((photo) => {
     const entry = groupDetails[photo.id];
     return entry && entry.modifiedAt === photo.modifiedAt ? [[photo.id, entry.data]] : [];
-  })) as Record<string, FileDetails | null>, [groupDetails, props.availablePhotos]);
+  })) as Record<string, FileDetails | null>, [groupDetails, needsDetails, props.availablePhotos]);
   const knownGroupingFolderIds = useMemo(() => new Set(foldersForGrouping.map((folder) => folder.id)), [foldersForGrouping]);
   const folderNamesPending = groupFolderIds.some((id) => !knownGroupingFolderIds.has(id));
   const groupingPending = (needsDetails && missingDetails.length > 0) || folderNamesPending;
@@ -4519,8 +4589,8 @@ function CatalogWorkspace(props: LibraryWorkspaceProps & { onOpenPhotoContextMen
     || photo.workflow?.members.some((member) => isRawPhoto(member.asset) && !member.asset.offline)
     || resolvedRawCompanionIds.has(photo.id));
   const versionLayoutReady = rawLayoutReady && (props.isDemo || !usesGenerationFamilies || failedFamilyScope === familyScope
-    || (previewWindowPhotos.length > 0 && props.availablePhotos.includes(previewWindowPhotos[0]!)
-      && previewWindowPhotos.every((photo) => resolvedGenerationIds.has(photo.id))));
+    || (familyRevision === appliedFamilyRevision.current && previewWindowPhotos.length > 0 && props.availablePhotos.includes(previewWindowPhotos[0]!)
+      && previewWindowPhotos.every((photo) => Boolean(versionSummaries[photo.id]))));
   const needsAspectLayout = viewMode === 'justified' || viewMode === 'masonry';
   const hasAspectLayout = viewMode === 'justified' ? Boolean(justifiedLayout) : Boolean(masonryLayout);
   const catalogLayoutReady = versionLayoutReady && (!needsAspectLayout || hasAspectLayout);
@@ -4819,6 +4889,7 @@ function PopulatedLibraryWorkspace(props: PopulatedLibraryWorkspaceProps): React
   const trackedExportSurface = trackedExport?.surface ?? null;
   const selected = availablePhotos.find((photo) => photo.id === selectedAssetId) ?? availablePhotos.find((photo) => photo.id === selectedId) ?? availablePhotos[0]!;
   const navigationId = useRef(selected.id);
+  const lastNavigation = useRef({ at: -Infinity, rapidAssetId: '' });
   useLayoutEffect(() => { navigationId.current = selected.id; }, [selected.id]);
   const currentAnalysisRevision = analysisAssetId === selected.id ? analysisRevision : undefined;
   const currentGenerationResults = generationAssetId === selected.id ? generationResults
@@ -4969,6 +5040,8 @@ function PopulatedLibraryWorkspace(props: PopulatedLibraryWorkspaceProps): React
           if (view === 'viewer') props.onNavigateViewerBoundary?.(previousPressed ? -1 : 1);
           return;
         }
+        const at = performance.now();
+        lastNavigation.current = { at, rapidAssetId: event.repeat || at - lastNavigation.current.at < 120 ? nextPhoto.id : '' };
         navigationId.current = nextPhoto.id;
         setSelectedId(nextPhoto.id);
         onSelectedAssetChange(nextPhoto.id);
@@ -5051,16 +5124,18 @@ function PopulatedLibraryWorkspace(props: PopulatedLibraryWorkspaceProps): React
   useEffect(() => {
     if (isDemo) return;
     let active = true;
-    const refresh = () => {
-      void window.desktopApi.listGenerationFamily(selected.id).then((items) => {
-        if (active) {
+    let revision = 0;
+    const refresh = (changed = false) => {
+      const request = ++revision;
+      void requestViewerFamily(selected.id, changed).then((items) => {
+        if (active && request === revision) {
           setGenerationResults(items);
           setGenerationAssetId(selected.id);
         }
-      });
+      }).catch(() => { /* Keep the current result until the next refresh. */ });
     };
     refresh();
-    const unsubscribe = window.desktopApi.onGenerationResultsChanged(refresh);
+    const unsubscribe = window.desktopApi.onGenerationResultsChanged(() => refresh(true));
     return () => { active = false; unsubscribe(); };
   }, [isDemo, selected.id]);
 
@@ -5209,11 +5284,15 @@ function PopulatedLibraryWorkspace(props: PopulatedLibraryWorkspaceProps): React
       };
       const policy = applyRetouchPlanPolicy(analysis, template?.plan, assetId === selected.id ? disabledActionIds : undefined);
       filteredSuggestions += policy.skippedActionIds.length;
+      const decision = planTemplateForPhoto(template, revision.result.facts);
+      const prepared = prepareTemplateRuleBody(template?.body ?? DEFAULT_GENERATION_TEMPLATE_BODY, template?.plan?.variants, decision);
+      if (decision.status !== 'ready' || (template?.plan?.rules?.length && prepared.error)) { skipped += 1; continue; }
+      const plan = template?.plan && decision.variant ? { ...template.plan, useTemplateBody: true } : template?.plan;
       const prompt = composeGenerationPrompt({
-        templateBody: template?.body ?? DEFAULT_GENERATION_TEMPLATE_BODY,
-        plan: template?.plan,
+        templateBody: prepared.body,
+        plan,
         analysis: policy.analysis,
-        userInstruction: instruction
+        userInstruction: [...decision.instructions, instruction].filter(Boolean).join('\n')
       });
       for (let resultIndex = 1; resultIndex <= count; resultIndex += 1) {
         await window.desktopApi.enqueueTask({
@@ -5226,6 +5305,7 @@ function PopulatedLibraryWorkspace(props: PopulatedLibraryWorkspaceProps): React
             templateId: template?.id ?? null,
             templateVersion: template?.version ?? null,
             resultIndex,
+            ...(decision.final_params.aspect_ratio ? { aspectRatio: decision.final_params.aspect_ratio } : {}),
             storageMode: generationStorageMode,
             analysisRevisionId: revision.id,
             disabledActionIds: policy.skippedActionIds,
@@ -5237,7 +5317,7 @@ function PopulatedLibraryWorkspace(props: PopulatedLibraryWorkspaceProps): React
     }
     window.dispatchEvent(new Event(OPEN_TASK_DRAWER_EVENT));
     return `${skipped > 0
-      ? `已加入 ${queued} 个生成任务；${skipped} 张照片因尚未分析而跳过。`
+      ? `已加入 ${queued} 个生成任务；${skipped} 张因缺少分析或方案需复核而跳过，可在批量工作区查看。`
       : `已加入 ${queued} 个生成任务。`}${filteredSuggestions ? `方案筛掉了 ${filteredSuggestions} 条不符合条件的分析建议。` : ''}`;
   }, [currentAnalysisRevision, generationStorageMode, selected.id, selection.selectedIds]);
 
@@ -5537,7 +5617,7 @@ function PopulatedLibraryWorkspace(props: PopulatedLibraryWorkspaceProps): React
     <div className="workspace viewer-workspace">
       {view === 'library' ? <CatalogWorkspace {...props} onOpenPhotoContextMenu={(event, photo) => openPhotoContextMenu(event, photo)} /> :
       <main className="library-main" style={{ gridTemplateRows: `minmax(0, 1fr) 5px ${viewerLayout.filmstripHeight}px` }}>
-        <Viewer resultSequence={props.resultSequence} photo={selected} results={currentGenerationResults} resultsLoading={generationAssetId !== selected.id && currentGenerationResults.length === 0} initialVersionTarget={props.initialVersionTarget} onVersionTargetChange={setFilmstripVersionTarget} rawCompanion={rawCompanion} isDemo={isDemo} trackedExportNotice={trackedExport?.surface === 'viewer' ? trackedExport.notice : ''} onReview={reviewResult} onOpenContextMenu={(event, resultId) => openPhotoContextMenu(event, selected, true, undefined, resultId)} onClose={props.onCloseViewer} initialResultId={props.initialResultId} onToolbarHostChange={setViewerToolbarHost} onWorkflowStageChange={props.onWorkflowStageChange} onDisplayedFileChange={props.onDisplayedFileChange} />
+        <Viewer resultSequence={props.resultSequence} photo={selected} results={currentGenerationResults} resultsLoading={generationAssetId !== selected.id && currentGenerationResults.length === 0} rapidNavigation={lastNavigation.current.rapidAssetId === selected.id} initialVersionTarget={props.initialVersionTarget} onVersionTargetChange={setFilmstripVersionTarget} rawCompanion={rawCompanion} isDemo={isDemo} trackedExportNotice={trackedExport?.surface === 'viewer' ? trackedExport.notice : ''} onReview={reviewResult} onOpenContextMenu={(event, resultId) => openPhotoContextMenu(event, selected, true, undefined, resultId)} onClose={props.onCloseViewer} initialResultId={props.initialResultId} onToolbarHostChange={setViewerToolbarHost} onWorkflowStageChange={props.onWorkflowStageChange} onDisplayedFileChange={props.onDisplayedFileChange} />
         <PaneSplitter orientation="horizontal" value={viewerLayout.filmstripHeight} minimum={72} maximum={320} label="调整大图和胶片带高度" invert onChange={(value) => setViewerLayout('filmstripHeight', value)} />
         {props.resultSequence && props.onSelectViewerResult ? <ResultFilmstrip results={props.resultSequence} selectedId={props.initialResultId} onSelect={props.onSelectViewerResult} /> : <Filmstrip versionTarget={isDemo ? undefined : filmstripVersionTarget} rawCompanions={filmstripRawCompanions} activeGenerationResults={generationAssetId === selected.id ? currentGenerationResults : undefined} toolbarHost={viewerToolbarHost} items={availablePhotos} selected={selected} selection={selection} onSelect={selectPhoto} onSelectionChange={setSelection} onFocusPhoto={(photo) => { setSelectedId(photo.id); onSelectedAssetChange(photo.id); }} collectionName={collectionName} totalCount={totalCount} favoriteOnly={favoriteOnly} onFavoriteOnlyChange={onFavoriteOnlyChange} sortBy={sortBy} onSortByChange={onSortByChange} hasMore={hasMore} loading={loadingMore} onLoadMore={onLoadMore} onVisibleIdsChange={setFilmstripVisibleIds} onOpenContextMenu={(event, photo, options) => openPhotoContextMenu(event, photo, false, options)} />}
       </main>}
@@ -5632,7 +5712,39 @@ const emptyProviderForm: SaveProviderProfileInput = {
 type WorkflowStage = 'analysis' | 'collection' | 'optimization' | 'prompt' | 'generation' | 'review';
 type WorkflowRule = { id: string; text: string; enabled: boolean };
 type WorkflowAssetMeta = { id: string; fileName: string; src: string; thumbnailSrc?: string; format: string };
-type PromptGenerationItem = { id: string; outputFolderId: string; outputFolderName: string; prompt: string; referenceAssetIds: string[] };
+type PlannedWorkflowPhoto = {
+  assetId: string;
+  prompt: string;
+  status: 'ready' | 'needs_review' | 'skip';
+  reasons: string[];
+  batchId: string;
+  requestIds: string[];
+  decision: TemplateRuleDecision;
+  analysis: AnalysisRevision | undefined;
+  template: { id: string; version: number } | null;
+  automaticPrompt: string;
+  automaticError: string | undefined;
+  disabledActionIds: string[];
+  userInstruction: string;
+  simpleRule: boolean;
+  aspectRatio?: string | undefined;
+  unresolved?: boolean;
+  approved: boolean;
+  manual: boolean;
+};
+
+type PromptGenerationItem = {
+  id: string;
+  outputFolderId: string;
+  outputFolderName: string;
+  prompt: string;
+  referenceAssetIds: string[];
+  shotCount?: number;
+  aspectRatio?: string;
+  shotPoses?: string[];
+  samePerson?: boolean;
+  anchorResultId?: string | undefined;
+};
 type CollectionReport = { summary: string; groups: string[][]; keep: string[]; review: string[]; recommendations: string[] };
 type WorkflowDraft = {
   workflowAssetIds: string[];
@@ -5647,6 +5759,9 @@ type WorkflowDraft = {
   itemTemplateIds: Record<string, string>;
   promptItems: PromptGenerationItem[];
   collectionReport: CollectionReport | null;
+  separateTemplateText?: boolean;
+  manualPlanPrompts?: Record<string, string>;
+  manualPlanRatios?: Record<string, string>;
 };
 const WORKFLOW_DRAFT_KEY = 'photoallisai.ai-workflow.v1';
 const DEFAULT_WORKFLOW_RULES: WorkflowRule[] = [
@@ -5657,19 +5772,33 @@ const DEFAULT_WORKFLOW_RULES: WorkflowRule[] = [
 ];
 
 function loadWorkflowDraft(): WorkflowDraft {
-  const fallback: WorkflowDraft = { workflowAssetIds: [], workflowAssetMeta: {}, stage: 'analysis', templateId: '', generationCount: 1, globalRules: DEFAULT_WORKFLOW_RULES, selectedPromptTemplates: [], itemRules: {}, referenceAssetIds: {}, itemTemplateIds: {}, promptItems: [], collectionReport: null };
+  const fallback: WorkflowDraft = { workflowAssetIds: [], workflowAssetMeta: {}, stage: 'analysis', templateId: '', generationCount: 1, globalRules: DEFAULT_WORKFLOW_RULES, selectedPromptTemplates: [], itemRules: {}, referenceAssetIds: {}, itemTemplateIds: {}, promptItems: [], collectionReport: null, separateTemplateText: true };
   try {
     const value = JSON.parse(window.localStorage.getItem(WORKFLOW_DRAFT_KEY) ?? '') as Partial<WorkflowDraft>;
     const stages: WorkflowStage[] = ['analysis', 'collection', 'optimization', 'prompt', 'generation', 'review'];
     const validRules = (rules: unknown): rules is WorkflowRule[] => Array.isArray(rules) && rules.length <= 100 && rules.every((rule) => typeof rule === 'object' && rule !== null && typeof (rule as WorkflowRule).id === 'string' && typeof (rule as WorkflowRule).text === 'string' && typeof (rule as WorkflowRule).enabled === 'boolean');
+    const selectedPromptTemplates = Array.isArray(value.selectedPromptTemplates) ? value.selectedPromptTemplates.filter((item): item is { id: string; body: string } => typeof item === 'object' && item !== null && typeof item.id === 'string' && typeof item.body === 'string').slice(0, 100) : [];
+    let globalRules = validRules(value.globalRules) ? value.globalRules : fallback.globalRules;
+    if (!value.separateTemplateText && selectedPromptTemplates.length) {
+      let text = globalRules.filter((rule) => rule.enabled).map((rule) => rule.text).join('\n').trimEnd();
+      for (const template of selectedPromptTemplates.slice().reverse()) {
+        if (template.body && text.endsWith(template.body)) text = text.slice(0, -template.body.length).trimEnd();
+      }
+      globalRules = [{ id: 'batch-prompt', text, enabled: true }];
+    }
     return {
       workflowAssetIds: Array.isArray(value.workflowAssetIds) ? value.workflowAssetIds.filter((id): id is string => typeof id === 'string').slice(0, 10_000) : fallback.workflowAssetIds,
       workflowAssetMeta: value.workflowAssetMeta && typeof value.workflowAssetMeta === 'object' ? Object.fromEntries(Object.entries(value.workflowAssetMeta).filter(([, item]) => typeof item === 'object' && item !== null && typeof (item as WorkflowAssetMeta).id === 'string' && typeof (item as WorkflowAssetMeta).fileName === 'string' && typeof (item as WorkflowAssetMeta).src === 'string' && typeof (item as WorkflowAssetMeta).format === 'string').slice(0, 10_000)) as Record<string, WorkflowAssetMeta> : fallback.workflowAssetMeta,
       stage: stages.includes(value.stage as WorkflowStage) ? value.stage as WorkflowStage : fallback.stage,
       templateId: typeof value.templateId === 'string' ? value.templateId : '',
       generationCount: clamp(Number(value.generationCount) || 1, 1, 8),
-      globalRules: validRules(value.globalRules) ? value.globalRules : fallback.globalRules,
-      selectedPromptTemplates: Array.isArray(value.selectedPromptTemplates) ? value.selectedPromptTemplates.filter((item): item is { id: string; body: string } => typeof item === 'object' && item !== null && typeof item.id === 'string' && typeof item.body === 'string').slice(0, 100) : [],
+      globalRules, selectedPromptTemplates, separateTemplateText: true,
+      manualPlanRatios: value.manualPlanRatios && typeof value.manualPlanRatios === 'object'
+        ? Object.fromEntries(Object.entries(value.manualPlanRatios).filter(([, ratio]) => typeof ratio === 'string' && /^(?:[1-9]\d?:[1-9]\d?)?$/u.test(ratio)))
+        : {},
+      manualPlanPrompts: value.manualPlanPrompts && typeof value.manualPlanPrompts === 'object'
+        ? Object.fromEntries(Object.entries(value.manualPlanPrompts).filter(([, prompt]) => typeof prompt === 'string' && prompt.length <= 50_000))
+        : {},
       itemRules: value.itemRules && typeof value.itemRules === 'object' ? Object.fromEntries(Object.entries(value.itemRules).filter(([, rules]) => validRules(rules))) : {},
       referenceAssetIds: value.referenceAssetIds && typeof value.referenceAssetIds === 'object' ? Object.fromEntries(Object.entries(value.referenceAssetIds).filter(([, ids]) => Array.isArray(ids)).map(([id, ids]) => [id, (ids as unknown[]).filter((assetId): assetId is string => typeof assetId === 'string').slice(0, 7)])) : {},
       itemTemplateIds: value.itemTemplateIds && typeof value.itemTemplateIds === 'object' ? Object.fromEntries(Object.entries(value.itemTemplateIds).filter(([, id]) => typeof id === 'string')) as Record<string, string> : {},
@@ -5685,7 +5814,12 @@ function AgentDockPanel(props: React.ComponentProps<typeof AgentPanel>): React.J
   return <AgentPanel {...props} />;
 }
 
+function needsTemplatePlan(template: PromptTemplate | undefined): boolean {
+  return Boolean(template?.plan?.rules?.length || template?.compilationStatus === 'pending' || template?.compilationStatus === 'failed');
+}
+
 function AiWorkflowPage({ photos: availablePhotos, focusId, workflowAssetIds, workflowAssetMeta, tasks, globalRules, onGlobalRulesChange, selectedPromptTemplates, onSelectedPromptTemplatesChange, templateId, outputFolderId, outputFolderName, enablePromptItems, referenceAssetIds, onReferenceAssetIdsChange, promptItems, onPromptItemsChange, currentWorkflowItemId, onCurrentWorkflowItemChange, onRemoveAsset, onMoveAsset: _onMoveAsset, onClearAssets, onOpenTasks: _onOpenTasks, onFocusAsset, onOpenViewer }: { photos: Photo[]; focusId: string | null; workflowAssetIds: string[]; workflowAssetMeta: Record<string, WorkflowAssetMeta>; tasks: PersistedTask[]; globalRules: WorkflowRule[]; onGlobalRulesChange: React.Dispatch<React.SetStateAction<WorkflowRule[]>>; selectedPromptTemplates: Array<{ id: string; body: string }>; onSelectedPromptTemplatesChange: React.Dispatch<React.SetStateAction<Array<{ id: string; body: string }>>>; templateId: string; outputFolderId: string | null; outputFolderName: string; enablePromptItems: boolean; referenceAssetIds: Record<string, string[]>; onReferenceAssetIdsChange: React.Dispatch<React.SetStateAction<Record<string, string[]>>>; promptItems: PromptGenerationItem[]; onPromptItemsChange: React.Dispatch<React.SetStateAction<PromptGenerationItem[]>>; currentWorkflowItemId: string | null; onCurrentWorkflowItemChange: (id: string | null) => void; onRemoveAsset: (id: string) => void; onMoveAsset: (id: string, direction: -1 | 1) => void; onClearAssets: () => void; onOpenTasks: () => void; onFocusAsset: (id: string) => void; onOpenViewer: OpenTaskViewer }): React.JSX.Element {
+  const developerMode = useDeveloperMode();
   const initialDraft = useMemo(loadWorkflowDraft, []);
   const [stage, setStage] = useState<WorkflowStage>(initialDraft.stage);
   const [revisions, setRevisions] = useState<Record<string, AnalysisRevision | undefined>>({});
@@ -5735,7 +5869,7 @@ function AiWorkflowPage({ photos: availablePhotos, focusId, workflowAssetIds, wo
   const [notice, setNotice] = useState('');
   const [collectionReport] = useState<CollectionReport | null>(initialDraft.collectionReport);
   const [generationCount, setGenerationCount] = useState(initialDraft.generationCount);
-  const [itemTemplateIds] = useState<Record<string, string>>(initialDraft.itemTemplateIds);
+  const [itemTemplateIds, setItemTemplateIds] = useState<Record<string, string>>(initialDraft.itemTemplateIds);
   const [localFocusId, setLocalFocusId] = useState<string | null>(focusId);
   const [itemRules, setItemRules] = useState<Record<string, WorkflowRule[]>>(initialDraft.itemRules);
   const setReferenceAssetIds = onReferenceAssetIdsChange;
@@ -5745,21 +5879,31 @@ function AiWorkflowPage({ photos: availablePhotos, focusId, workflowAssetIds, wo
   const setPromptItems = onPromptItemsChange;
   const [promptItemTasks, setPromptItemTasks] = useState<Record<string, PersistedTask[]>>({});
   const ids = workflowAssetIds;
+  const photoPlanScope = useRef<{ assetId?: string | undefined; sourceResultId?: string | undefined; planId?: string }>({});
+  const [photoPlan, setPhotoPlan] = useState<PlannedWorkflowPhoto[] | null>(null);
+  const photoPlanDialog = useRef<HTMLDialogElement>(null);
+  const photoPlanOpen = photoPlan !== null;
+  useEffect(() => {
+    const dialog = photoPlanDialog.current;
+    if (photoPlanOpen && dialog && !dialog.open) dialog.showModal();
+  }, [photoPlanOpen]);
+  const closePhotoPlan = () => {
+    photoPlanDialog.current?.close();
+    setPhotoPlan(null);
+  };
+  const photoPlanStatusOrder = { ready: 0, needs_review: 1, skip: 2 };
+  const orderedPhotoPlan = photoPlan && [...photoPlan].sort((left, right) => photoPlanStatusOrder[left.status] - photoPlanStatusOrder[right.status]);
+  const [manualPlanRatios, setManualPlanRatios] = useState<Record<string, string>>(initialDraft.manualPlanRatios ?? {});
+  const [manualPlanPrompts, setManualPlanPrompts] = useState<Record<string, string>>(initialDraft.manualPlanPrompts ?? {});
   const removePromptTemplate = (item: { id: string; body: string }) => {
-    const currentText = globalRules.filter((item) => item.enabled).map((item) => item.text).join('\n');
-    const nextText = item.body && currentText.includes(item.body) ? currentText.replace(item.body, '').replace(/\n{3,}/gu, '\n\n').trim() : currentText;
-    onGlobalRulesChange([{ id: 'batch-prompt', text: nextText, enabled: true }]);
     onSelectedPromptTemplatesChange((items) => items.filter((selected) => selected.id !== item.id));
   };
   const togglePromptTemplate = (template: PromptTemplate) => {
-    const templateText = template.plan ? formatRetouchPlan(template.plan) : template.body;
     const selected = selectedPromptTemplates.find((item) => item.id === template.id);
     if (selected) removePromptTemplate(selected);
     else {
-      const currentText = globalRules.filter((item) => item.enabled).map((item) => item.text).join('\n');
-      const nextText = [currentText, templateText].filter(Boolean).join('\n\n');
-      onGlobalRulesChange([{ id: 'batch-prompt', text: nextText, enabled: true }]);
-      onSelectedPromptTemplatesChange((items) => [...items, { id: template.id, body: templateText }]);
+      const templateText = template.plan && !template.plan.useTemplateBody ? formatRetouchPlan(template.plan) : template.body;
+      onSelectedPromptTemplatesChange((items) => [...(template.plan?.rules?.length ? items.filter((item) => !templates.find((candidate) => candidate.id === item.id)?.plan?.rules?.length) : items), { id: template.id, body: templateText }]);
       const nextUsage = { ...templateUsage, [template.id]: { count: (templateUsage[template.id]?.count ?? 0) + 1, lastUsedAt: Date.now() } };
       setTemplateUsage(nextUsage);
       try { localStorage.setItem('photoallisai.template-usage', JSON.stringify(nextUsage)); } catch { /* usage ordering remains in memory */ }
@@ -5968,11 +6112,15 @@ function AiWorkflowPage({ photos: availablePhotos, focusId, workflowAssetIds, wo
   }, [promptItems]);
 
   useEffect(() => {
+    const unsubscribe = window.desktopApi.onTemplateCompilationChanged(() => {
+      void window.desktopApi.listPromptTemplates().then(setTemplates).catch(() => undefined);
+    });
     void Promise.all([window.desktopApi.listProviderProfiles(), window.desktopApi.listPromptTemplates(), window.desktopApi.getAppSettings()]).then(([items, savedTemplates, settings]) => {
       setProfiles(items);
       setTemplates(savedTemplates);
       setStorageMode(settings.generationStorageMode);
     });
+    return unsubscribe;
   }, []);
   useEffect(() => {
     let active = true;
@@ -6018,9 +6166,9 @@ function AiWorkflowPage({ photos: availablePhotos, focusId, workflowAssetIds, wo
   }, [ids, idsKey, revisions]);
   useEffect(() => { if (focusId && ids.includes(focusId)) setLocalFocusId(focusId); }, [focusId, ids, idsKey]);
   useEffect(() => {
-    const timeout = window.setTimeout(() => window.localStorage.setItem(WORKFLOW_DRAFT_KEY, JSON.stringify({ workflowAssetIds, workflowAssetMeta, stage, templateId, generationCount, globalRules, selectedPromptTemplates, itemRules, referenceAssetIds, itemTemplateIds, promptItems, collectionReport })), 300);
+    const timeout = window.setTimeout(() => window.localStorage.setItem(WORKFLOW_DRAFT_KEY, JSON.stringify({ workflowAssetIds, workflowAssetMeta, stage, templateId, generationCount, globalRules, selectedPromptTemplates, separateTemplateText: true, manualPlanPrompts, manualPlanRatios, itemRules, referenceAssetIds, itemTemplateIds, promptItems, collectionReport })), 300);
     return () => window.clearTimeout(timeout);
-  }, [collectionReport, generationCount, globalRules, selectedPromptTemplates, itemRules, referenceAssetIds, itemTemplateIds, promptItems, stage, templateId, workflowAssetIds, workflowAssetMeta]);
+  }, [collectionReport, generationCount, globalRules, selectedPromptTemplates, manualPlanPrompts, manualPlanRatios, itemRules, referenceAssetIds, itemTemplateIds, promptItems, stage, templateId, workflowAssetIds, workflowAssetMeta]);
   const openGeneratedViewer = async (candidate: GenerationResult) => {
     try {
       // Browse the same candidates shown in the queue, including earlier submissions.
@@ -6029,17 +6177,17 @@ function AiWorkflowPage({ photos: availablePhotos, focusId, workflowAssetIds, wo
     } catch { setNotice('无法读取该批生成图片，请稍后重试。'); }
   };
 
-  const analyze = async () => {
+  const analyze = async (assetIds = ids) => {
     const profile = profiles.find((item) => item.purpose === 'vision' && item.enabled && item.isDefault) ?? profiles.find((item) => item.purpose === 'vision' && item.enabled);
     if (!profile) { setNotice('请先在设置中配置并启用视觉分析模型。'); return; }
-    if (ids.length === 0) { setNotice('请先从图库或看图加入照片到处理队列。'); return; }
+    if (assetIds.length === 0) { setNotice('请先从图库或看图加入照片到处理队列。'); return; }
     setBusy(true); setNotice('正在加入视觉分析队列…');
     try {
       const batchId = crypto.randomUUID();
-      for (const assetId of ids) {
+      for (const assetId of assetIds) {
         await window.desktopApi.enqueueTask({ kind: 'analysis', assetId, payload: { providerProfileId: profile.id, mode: 'full', batchId, locale: getLocale() } });
       }
-      setNotice(`已加入 ${ids.length} 张照片的分析任务。`); setStage('optimization');
+      setNotice(`已加入 ${assetIds.length} 张照片的分析任务。`); setStage('optimization');
     } catch (error) { setNotice(`加入视觉分析队列失败：${error instanceof Error ? error.message : String(error)}`); }
     finally { setBusy(false); }
   };
@@ -6062,25 +6210,75 @@ function AiWorkflowPage({ photos: availablePhotos, focusId, workflowAssetIds, wo
   const promptForItem = (item: PromptGenerationItem): string => {
     const isDefaultEditPrompt = globalRules.length === DEFAULT_WORKFLOW_RULES.length
       && globalRules.every((rule, index) => rule.id === DEFAULT_WORKFLOW_RULES[index]?.id && rule.text === DEFAULT_WORKFLOW_RULES[index]?.text && rule.enabled === DEFAULT_WORKFLOW_RULES[index]?.enabled);
-    return [...(isDefaultEditPrompt ? [] : globalRules.filter((rule) => rule.enabled).map((rule) => rule.text)), item.prompt.trim()].filter(Boolean).join('\n');
+    return [...selectedPromptTemplates.filter((entry) => !needsTemplatePlan(templates.find((candidate) => candidate.id === entry.id))).map((entry) => composeGenerationPrompt({ templateBody: prepareTemplateRuleBody(entry.body, undefined).body, userInstruction: '' })), ...(isDefaultEditPrompt ? [] : globalRules.filter((rule) => rule.enabled).map((rule) => rule.text)), item.prompt.trim()].filter(Boolean).join('\n');
   };
+  const shotDefaults = ['抬手轻遮阳光', '侧头看向远方', '低头拨弄身旁草叶', '微微转身回望', '双手自然置于膝上', '抬头望向天空', '一手轻理发丝', '侧身望向镜头'];
+  const shotSettings = (item: PromptGenerationItem) => {
+    const intents = [
+      readGenerationIntent(item.prompt),
+      ...globalRules.filter((rule) => rule.enabled).map((rule) => readGenerationIntent(rule.text)),
+      ...selectedPromptTemplates
+        .filter((entry) => !needsTemplatePlan(templates.find((candidate) => candidate.id === entry.id)))
+        .map((entry) => readGenerationIntent(entry.body))
+    ];
+    const count = clamp(item.shotCount ?? intents.find((intent) => intent.count !== undefined)?.count ?? generationCount, 1, 8);
+    return {
+      count,
+      samePerson: item.samePerson ?? (count > 1 && intents.some((intent) => intent.samePerson)),
+      aspectRatio: item.aspectRatio ?? intents.find((intent) => intent.aspectRatio !== undefined)?.aspectRatio,
+      poses: item.shotPoses ?? (intents.some((intent) => intent.varyPose) ? shotDefaults : [])
+    };
+  };
+  const patchPromptItem = (id: string, patch: Partial<PromptGenerationItem>) => {
+    setPromptItems((current) => current.map((item) => item.id === id ? { ...item, ...patch } : item));
+  };
+  const suggestShotPoses = async (item: PromptGenerationItem) => {
+    const prompt = promptForItem(item);
+    if (!prompt.trim()) { setNotice('请先填写提示词。'); return; }
+    setBusy(true);
+    try {
+      const settings = shotSettings(item);
+      const poses = await window.desktopApi.planGenerationShots({ prompt, count: settings.count });
+      patchPromptItem(item.id, { shotPoses: poses });
+      setNotice(`已规划 ${poses.length} 张的动作，可在提交前修改。`);
+    } catch (error) { setNotice(`动作规划失败：${error instanceof Error ? error.message : String(error)}`); }
+    finally { setBusy(false); }
+  };
+  const unresolvedPromptTemplate = () => templates.find((template) =>
+    selectedPromptTemplates.some((selected) => selected.id === template.id)
+    && (template.compilationStatus === 'pending' || template.compilationStatus === 'failed'));
   const enqueuePromptItems = async (items: PromptGenerationItem[], submissionId: string, profile: ProviderProfile): Promise<number> => {
-    let count = 0;
+    const unresolved = items.length ? unresolvedPromptTemplate() : undefined;
+    if (unresolved) throw new Error(`模板「${unresolved.name}」仍需完成规则分析，请从模板页查看进度。`);
+    let submitted = 0;
     for (const item of items) {
       const prompt = promptForItem(item);
       if (!prompt) throw new Error('请填写批次提示词或这张生图的单独提示词。');
-      for (let resultIndex = 1; resultIndex <= generationCount; resultIndex += 1) {
+      const { count, aspectRatio, poses, samePerson } = shotSettings(item);
+      if (aspectRatio && !/^[1-9]\d?:[1-9]\d?$/u.test(aspectRatio)) {
+        throw new Error('请按 3:4 的格式填写宽高比。');
+      }
+      const hasExistingReference = samePerson && item.referenceAssetIds.length > 0;
+      const referenceId = samePerson && !hasExistingReference ? item.anchorResultId : undefined;
+      const requiresAnchor = samePerson && !hasExistingReference && count > 1;
+      const firstIndex = requiresAnchor && referenceId ? 2 : 1;
+      const lastIndex = requiresAnchor && !referenceId ? 1 : count;
+      for (let resultIndex = firstIndex; resultIndex <= lastIndex; resultIndex += 1) {
+        const composed = poses.length || samePerson || readGenerationIntent(prompt).count !== undefined
+          ? composeShotPrompt(prompt, poses[resultIndex - 1] ?? '', Boolean(referenceId || hasExistingReference))
+          : prompt;
+        const inputSources = item.referenceAssetIds.map((assetId) => ({ kind: 'asset' as const, assetId }));
         const task = await window.desktopApi.enqueueTask({ kind: 'generation', assetId: null, payload: {
-          providerProfileId: profile.id, batchId: item.id, submissionId: item.id, prompt, templateId: null,
+          providerProfileId: profile.id, batchId: item.id, submissionId, prompt: composed, templateId: null,
           templateVersion: null, resultIndex, storageMode: 'managed', outputFolderId: item.outputFolderId,
-          textItemId: item.id, userInstruction: item.prompt.trim(),
-          inputSources: item.referenceAssetIds.map((assetId) => ({ kind: 'asset' as const, assetId }))
+          textItemId: item.id, userInstruction: item.prompt.trim(), ...(aspectRatio ? { aspectRatio } : {}),
+          inputSources: referenceId ? [{ kind: 'result' as const, resultId: referenceId }, ...inputSources] : inputSources
         } });
-        count += 1;
+        submitted += 1;
         setSubmissionTasks((current) => [...current.filter((entry) => entry.id !== task.id), task]);
       }
     }
-    return count;
+    return submitted;
   };
   const generatePromptItem = async (item: PromptGenerationItem) => {
     if (submitting.current) return;
@@ -6094,11 +6292,35 @@ function AiWorkflowPage({ photos: availablePhotos, focusId, workflowAssetIds, wo
     const nextSubmissionId = crypto.randomUUID(); setSubmissionTasks([]); setSubmissionId(nextSubmissionId);
     try {
       const count = await enqueuePromptItems([item], nextSubmissionId, profile);
-      setNotice(`已将「${item.outputFolderName}」的生图任务加入队列，共 ${count} 个版本。`);
+      const settings = shotSettings(item);
+      setNotice(settings.samePerson && settings.count > 1 && !item.referenceAssetIds.length && !item.anchorResultId
+        ? '首张已排队。完成后选定人物参考，再生成其余动作。'
+        : `已将「${item.outputFolderName}」的生图任务加入队列，共 ${count} 个版本。`);
     } catch (error) { setNotice(`加入生图队列失败：${error instanceof Error ? error.message : String(error)}`); }
     finally { submitting.current = false; setBusy(false); }
   };
-  const generate = async (onlyAssetId?: string, _force = false, sourceResultId?: string) => {
+  const ruleTemplate = selectedPromptTemplates
+    .map((entry) => templates.find((template) => template.id === entry.id))
+    .find((template) => needsTemplatePlan(template));
+  const photoTemplate = (assetId: string) => {
+    if (itemTemplateIds[assetId] === 'none') return undefined;
+    const override = templates.find((candidate) => candidate.id === itemTemplateIds[assetId]);
+    return override ?? ruleTemplate ?? templates.find((candidate) => candidate.id === templateId);
+  };
+  const buildPhotoPrompt = (assetId: string, decision?: TemplateRuleDecision) => {
+    const revision = revisions[assetId];
+    const template = photoTemplate(assetId);
+    const enabled = (itemRules[assetId] ?? []).filter((item) => item.enabled).map((item) => item.text);
+    const selectedTargets = new Set(enabled.map((item) => item.split('：', 1)[0]));
+    const result = revision?.result;
+    const rawAnalysis = result ? { ...result, generativeActions: result.generativeActions.map((action) => ({ ...action, enabled: action.enabled && selectedTargets.has(action.target) })) } : undefined;
+    const policy = rawAnalysis ? applyRetouchPlanPolicy(rawAnalysis, template?.plan) : undefined;
+    const fragments = selectedPromptTemplates.filter((entry) => entry.id !== template?.id && !needsTemplatePlan(templates.find((candidate) => candidate.id === entry.id)))
+      .map((entry) => composeGenerationPrompt({ templateBody: prepareTemplateRuleBody(entry.body, undefined).body, userInstruction: '', analysis: policy?.analysis }));
+    const batchText = globalRules.filter((item) => item.enabled).map((item) => item.text);
+    return { ...buildPhotoTemplatePrompt(template, rawAnalysis, [...fragments, ...batchText, ...enabled], decision), template, revision };
+  };
+  const generate = async (onlyAssetId?: string, _force = false, sourceResultId?: string, approvedPlan?: PlannedWorkflowPhoto[]) => {
     if (submitting.current) return;
     if (generationResultsReadyKey !== idsKey) { setNotice('正在读取已有生成版本，请稍后再试。'); return; }
     const profile = profiles.find((item) => item.purpose === 'generation' && item.enabled && item.id === generationProfileId) ?? profiles.find((item) => item.purpose === 'generation' && item.enabled && item.isDefault) ?? profiles.find((item) => item.purpose === 'generation' && item.enabled);
@@ -6108,41 +6330,66 @@ function AiWorkflowPage({ photos: availablePhotos, focusId, workflowAssetIds, wo
       .filter((id) => !generationTasks.some((task) => task.assetId === id && isUnfinished(task)))
       .map((assetId) => ({ assetId, revision: revisions[assetId] }));
     const promptQueue = onlyAssetId ? [] : promptItems.filter((item) => !(promptItemTasks[item.id] ?? []).some((task) => isUnfinished(task)));
+    const unresolved = promptQueue.length ? unresolvedPromptTemplate() : undefined;
+    if (unresolved) { setNotice(`模板「${unresolved.name}」仍需完成规则分析，请从模板页查看进度。`); return; }
     if (usable.length === 0 && promptQueue.length === 0) {
       const activeCount = scopedIds.filter((id) => generationTasks.some((task) => task.assetId === id && isUnfinished(task))).length;
       if (activeCount > 0) setNotice('这些图片已有生成任务，请等待完成后再生成。');
       else setNotice('没有可生成的图片。');
       return;
     }
+    if (!approvedPlan && usable.some(({ assetId }) => needsTemplatePlan(photoTemplate(assetId)))) {
+      photoPlanScope.current = { assetId: onlyAssetId, sourceResultId, planId: crypto.randomUUID() };
+      setPhotoPlan(usable.map(({ assetId }) => {
+        const ruleResult = planTemplateForPhoto(photoTemplate(assetId), revisions[assetId]?.result.facts);
+        const manual = Object.hasOwn(manualPlanPrompts, assetId);
+        const automatic = buildPhotoPrompt(assetId, ruleResult);
+        return {
+          assetId, decision: ruleResult, analysis: automatic.revision,
+          template: automatic.template ? { id: automatic.template.id, version: automatic.template.version } : null, simpleRule: Boolean(automatic.template?.plan?.ruleBody), batchId: crypto.randomUUID(),
+          requestIds: Array.from({ length: generationCount }, () => crypto.randomUUID()), manual,
+          status: automatic.error ? 'needs_review' : ruleResult.status,
+          reasons: [...ruleResult.reasons, ...(automatic.error ? [automatic.error] : [])],
+          automaticPrompt: automatic.prompt, automaticError: automatic.error,
+          disabledActionIds: automatic.disabledActionIds, userInstruction: automatic.userInstruction,
+          unresolved: (Boolean(automatic.error) && !manual) || automatic.template?.compilationStatus === 'pending' || automatic.template?.compilationStatus === 'failed',
+          approved: ruleResult.status === 'ready' && (!automatic.error || manual),
+          prompt: manual ? manualPlanPrompts[assetId]! : automatic.prompt,
+          aspectRatio: manualPlanRatios[assetId] ?? ruleResult.final_params.aspect_ratio
+        };
+      }));
+      return;
+    }
+    const approvedPhotos = approvedPlan ? new Map(approvedPlan.filter((item) => item.approved && !item.unresolved && item.prompt.trim()).map((item) => [item.assetId, item])) : null;
     submitting.current = true;
     setBusy(true); setNotice('正在创建提示词并加入生图队列…');
     let submittedCount = 0;
     try {
-      const submissionId = crypto.randomUUID();
+      const submissionId = approvedPlan ? photoPlanScope.current.planId! : crypto.randomUUID();
       setSubmissionTasks([]);
       setSubmissionId(submissionId);
-      for (const { assetId, revision } of usable) {
-        const selectedTemplateId = itemTemplateIds[assetId] || templateId;
-        const template = templates.find((item) => item.id === selectedTemplateId) ?? null;
-        const enabled = (itemRules[assetId] ?? []).filter((item) => item.enabled).map((item) => item.text);
-        const rules = globalRules.filter((item) => item.enabled).map((item) => item.text);
-        const selectedTargets = new Set(enabled.map((item) => item.split('：', 1)[0]));
-        const rawAnalysis = revision ? { ...revision.result, generativeActions: revision.result.generativeActions.map((action) => ({ ...action, enabled: action.enabled && selectedTargets.has(action.target) })) } : undefined;
-        const policy = rawAnalysis ? applyRetouchPlanPolicy(rawAnalysis, template?.plan) : undefined;
-        const prompt = composeGenerationPrompt({ templateBody: template?.body ?? '{{user_instruction}}', plan: template?.plan, analysis: policy?.analysis, userInstruction: [...rules, ...enabled].join('\n') });
+      const eligible = approvedPhotos ? usable.filter(({ assetId }) => approvedPhotos.has(assetId)) : usable;
+      for (const { assetId } of eligible) {
+        const composed = buildPhotoPrompt(assetId);
+        const planned = approvedPhotos?.get(assetId);
+        const template = planned ? planned.template : composed.template;
+        const revision = planned ? planned.analysis : composed.revision;
+        const { userInstruction, disabledActionIds } = planned ?? composed;
+        const prompt = planned?.prompt ?? composed.prompt;
         if (!prompt.trim()) throw new Error('请填写批次提示词、本图提示词或选择模板。');
-        const batchId = crypto.randomUUID();
-        const count = generationCount;
+        const batchId = planned?.batchId ?? crypto.randomUUID();
+        const count = planned?.requestIds.length ?? generationCount;
         for (let resultIndex = 1; resultIndex <= count; resultIndex += 1) {
           const inputSources = sourceResultId ? undefined : [{ kind: 'asset' as const, assetId }, ...(referenceAssetIds[assetId] ?? []).map((id) => ({ kind: 'asset' as const, assetId: id }))];
-          const task = await window.desktopApi.enqueueTask({ kind: 'generation', assetId, payload: { providerProfileId: profile.id, batchId, submissionId, prompt, templateId: template?.id ?? null, templateVersion: template?.version ?? null, resultIndex, storageMode, ...(sourceResultId ? { sourceResultId } : { inputSources }), ...(revision ? { analysisRevisionId: revision.id } : {}), disabledActionIds: policy?.skippedActionIds ?? [], userInstruction: [...rules, ...enabled].join('\n') } });
+          const task = await window.desktopApi.enqueueTask({ kind: 'generation', assetId, ...(planned ? { requestId: planned.requestIds[resultIndex - 1] } : {}), payload: { providerProfileId: profile.id, batchId, submissionId, prompt, templateId: template?.id ?? null, templateVersion: template?.version ?? null, resultIndex, storageMode, ...(planned?.aspectRatio ? { aspectRatio: planned.aspectRatio } : {}), ...(sourceResultId ? { sourceResultId } : { inputSources }), ...(revision ? { analysisRevisionId: revision.id } : {}), disabledActionIds, userInstruction, ...(approvedPhotos ? { task_type: 'planned', plan_id: submissionId } : {}) } });
           submittedCount += 1;
           setSubmissionTasks((current) => [...current.filter((item) => item.id !== task.id), task]);
         }
       }
       const promptTaskCount = await enqueuePromptItems(promptQueue, submissionId, profile);
-      const taskCount = usable.length * generationCount + promptTaskCount;
-      setNotice(`已将 ${usable.length} 张照片和 ${promptQueue.length} 项文字生图加入队列，共 ${taskCount} 个版本。`); setStage('review');
+      const taskCount = eligible.length * generationCount + promptTaskCount;
+      if (approvedPlan) closePhotoPlan();
+      setNotice(`已将 ${eligible.length} 张照片和 ${promptQueue.length} 项文字生图加入队列，共 ${taskCount} 个版本。`); setStage('review');
     } catch (error) { setNotice(`已提交 ${submittedCount} 个生成任务；${error instanceof Error ? error.message : String(error)}`); }
     finally { submitting.current = false; setBusy(false); }
   };
@@ -6180,7 +6427,7 @@ function AiWorkflowPage({ photos: availablePhotos, focusId, workflowAssetIds, wo
   return <main className="ai-workflow-page batch-workspace" onDragOver={(event) => { if ((event.target as Element).closest('[data-workflow-asset-id], [data-prompt-generation-item]') && hasPhotoDrag(event)) { event.preventDefault(); event.dataTransfer.dropEffect = 'copy'; } }} onDrop={(event) => { const target = (event.target as Element).closest<HTMLElement>('[data-workflow-asset-id], [data-prompt-generation-item]'); const ids = photoDragIds(event); if (!target || !ids) return; event.preventDefault(); event.stopPropagation(); addReferences(target.dataset.promptGenerationItem ?? target.dataset.workflowAssetId!, ids, Boolean(target.dataset.promptGenerationItem)); finishPhotoDrag(); }} onFocusCapture={(event) => { const target = (event.target as HTMLElement).closest<HTMLElement>('[data-workflow-asset-id]'); const id = target?.dataset.workflowAssetId; if (id) { setLocalFocusId(id); onCurrentWorkflowItemChange(id); onFocusAsset(id); } }}>
     <div className="workflow-body" ref={queueViewportRef}>
       <section className="workflow-main">
-        <section className="batch-prompt-card"><div><span>批次整体提示词</span><label className="batch-model-choice"><select aria-label="本批生成模型" value={generationProfileId || (profiles.find((item) => item.purpose === 'generation' && item.enabled && item.isDefault) ?? profiles.find((item) => item.purpose === 'generation' && item.enabled))?.id || ''} onChange={(event) => setGenerationProfileId(event.target.value)}>{!profiles.some((item) => item.purpose === 'generation' && item.enabled) && <option value="">尚未配置生成模型</option>}{profiles.filter((item) => item.purpose === 'generation' && item.enabled).map((item) => <option key={item.id} value={item.id}>{item.name}{item.isDefault ? ' · 默认' : ''}</option>)}</select></label></div><div className="batch-prompt-editor" ref={promptEditorRef}>{enablePromptItems && <><button type="button" className="template-prompt-add" aria-label="插入提示词模板" title="组合提示词模板" aria-expanded={templatePickerOpen} onClick={() => setTemplatePickerOpen((value) => !value)}><Plus size={14} /></button>{selectedPromptTemplates.length > 0 && <div className="template-prompt-chips" aria-label="已选模板">{selectedPromptTemplates.map((item) => { const name = templates.find((template) => template.id === item.id)?.name ?? item.id; return <span className="template-prompt-chip" key={item.id} title={name}><span>{name}</span><button type="button" aria-label={`移除模板 ${name}`} title={`移除模板 ${name}`} onClick={() => removePromptTemplate(item)}><X size={11} /></button></span>; })}</div>}</>}<textarea aria-label="批次整体提示词" value={globalRules.filter((item) => item.enabled).map((item) => item.text).join('\n')} onChange={(event) => onGlobalRulesChange([{ id: 'batch-prompt', text: event.target.value, enabled: true }])} placeholder="描述所有照片共有的修图要求" />{enablePromptItems && templatePickerOpen && <div className="template-prompt-picker" role="dialog" aria-label="选择提示词模板"><header><strong>组合模板</strong><select aria-label="模板排序" value={templateOrder} onChange={(event) => { const order = event.target.value as typeof templateOrder; setTemplateOrder(order); try { localStorage.setItem('photoallisai.template-picker-order', order); } catch { /* in-memory order remains */ } }}><option value="recent">最近使用</option><option value="created">创建时间</option><option value="used">使用次数</option><option value="name">名称</option></select><button type="button" aria-label="关闭模板列表" onClick={() => setTemplatePickerOpen(false)}><X size={13} /></button></header><div className="template-prompt-options">{orderedPromptTemplates.map((template) => <label key={template.id}><input type="checkbox" checked={selectedPromptTemplates.some((item) => item.id === template.id)} onChange={() => togglePromptTemplate(template)} /><span><strong>{template.name}</strong><small>{template.category} · {template.description || '暂无描述'}</small></span></label>)}{templates.length === 0 && <p>暂无模板</p>}</div></div>}</div></section>
+        <section className="batch-prompt-card"><div><span>批次整体提示词</span><label className="batch-model-choice"><select aria-label="本批生成模型" value={generationProfileId || (profiles.find((item) => item.purpose === 'generation' && item.enabled && item.isDefault) ?? profiles.find((item) => item.purpose === 'generation' && item.enabled))?.id || ''} onChange={(event) => setGenerationProfileId(event.target.value)}>{!profiles.some((item) => item.purpose === 'generation' && item.enabled) && <option value="">尚未配置生成模型</option>}{profiles.filter((item) => item.purpose === 'generation' && item.enabled).map((item) => <option key={item.id} value={item.id}>{item.name}{item.isDefault ? ' · 默认' : ''}</option>)}</select></label></div><div className="batch-prompt-editor" ref={promptEditorRef}>{enablePromptItems && <><button type="button" className="template-prompt-add" aria-label="插入提示词模板" title="组合提示词模板" aria-expanded={templatePickerOpen} onClick={() => setTemplatePickerOpen((value) => !value)}><Plus size={14} /></button>{selectedPromptTemplates.length > 0 && <div className="template-prompt-chips" aria-label="已选模板">{selectedPromptTemplates.map((item) => { const name = templates.find((template) => template.id === item.id)?.name ?? item.id; return <span className="template-prompt-chip" key={item.id} title={name}><span>{name}</span><button type="button" aria-label={`移除模板 ${name}`} title={`移除模板 ${name}`} onClick={() => removePromptTemplate(item)}><X size={11} /></button></span>; })}</div>}</>}<textarea aria-label="批次整体提示词" value={globalRules.filter((item) => item.enabled).map((item) => item.text).join('\n')} onChange={(event) => onGlobalRulesChange([{ id: 'batch-prompt', text: event.target.value, enabled: true }])} placeholder="描述所有照片共有的修图要求" />{enablePromptItems && templatePickerOpen && <div className="template-prompt-picker" role="dialog" aria-label="选择提示词模板"><header><strong>组合模板</strong><select aria-label="模板排序" value={templateOrder} onChange={(event) => { const order = event.target.value as typeof templateOrder; setTemplateOrder(order); try { localStorage.setItem('photoallisai.template-picker-order', order); } catch { /* in-memory order remains */ } }}><option value="recent">最近使用</option><option value="created">创建时间</option><option value="used">使用次数</option><option value="name">名称</option></select><button type="button" aria-label="关闭模板列表" onClick={() => setTemplatePickerOpen(false)}><X size={13} /></button></header><div className="template-prompt-options">{orderedPromptTemplates.map((template) => <label key={template.id}><input type="checkbox" checked={selectedPromptTemplates.some((item) => item.id === template.id)} onChange={() => togglePromptTemplate(template)} /><span><strong>{template.name}</strong><small>{template.description || template.body}</small></span></label>)}{templates.length === 0 && <p>暂无模板</p>}</div></div>}</div></section>
         <div className="batch-queue-toolbar">
           <div className="batch-queue-heading" role="region" aria-label="本批生成进度" aria-live="polite">
             <strong>处理队列 <span>{workflowPhotos.length + promptItems.length} 项</span></strong>
@@ -6191,6 +6438,95 @@ function AiWorkflowPage({ photos: availablePhotos, focusId, workflowAssetIds, wo
           </div>
           <div className="batch-queue-toolbar-actions"><label><span>每项生成</span><input aria-label="默认生成数量" type="number" min="1" max="8" value={generationCount} onChange={(event) => setGenerationCount(clamp(Number(event.target.value) || 1, 1, 8))} /></label><button className="quiet-button compact" type="button" disabled={busy || workflowPhotos.length === 0} onClick={() => void analyze()}><Sparkles size={12} />视觉分析</button><button className={`primary-action compact batch-run-button${queueMode === 'running' ? ' is-running' : ''}`} type="button" aria-label={queueMode === 'running' ? '暂停运行' : queueMode === 'paused' ? '继续运行' : '全部运行'} disabled={busy || queueControlBusy || queueMode === 'idle' && (generationResultsReadyKey !== idsKey || workflowPhotos.length === 0 && promptItems.length === 0)} onClick={() => void (queueMode === 'idle' ? generate() : controlQueue(queueMode === 'running' ? 'pause' : 'resume'))}>{busy ? <><LoaderCircle size={12} className="batch-generation-spinner" />正在提交…</> : queueMode === 'running' ? <><span className="batch-run-status"><LoaderCircle size={12} className="batch-generation-spinner" />全部运行中</span><span className="batch-run-hover"><Pause size={12} />暂停运行</span></> : queueMode === 'paused' ? <><Play size={12} />继续运行</> : <><WandSparkles size={12} />{generationResultsReadyKey !== idsKey ? '读取版本…' : '全部运行'}</>}</button><button className="quiet-button compact" type="button" aria-label={queueMode === 'idle' ? '清空处理列表' : '停止全部生成'} title={queueMode === 'idle' ? '清空处理列表' : '停止当前处理队列的全部未完成生成任务'} disabled={busy || queueControlBusy || queueMode === 'idle' && workflowAssetIds.length === 0 && promptItems.length === 0} onClick={() => { if (queueMode !== 'idle') { void controlQueue('cancel'); return; } onClearAssets(); setPromptItems([]); onCurrentWorkflowItemChange(null); setNotice('已清空处理列表。'); }}>{queueMode === 'idle' ? <X size={12} /> : <Square size={12} fill="currentColor" />}</button></div>
         </div>
+        {photoPlan && <dialog ref={photoPlanDialog} className="batch-plan-dialog" aria-labelledby="batch-plan-title" onCancel={(event) => {
+          event.preventDefault();
+          closePhotoPlan();
+        }}>
+          <header className="batch-plan-header">
+            <div>
+              <h2 id="batch-plan-title">处理计划</h2>
+              <div className="batch-plan-summary">
+                <span className="is-ready">{photoPlan.filter((row) => row.approved && !row.unresolved && row.prompt.trim()).length} 张待生成</span>
+                <span className="is-review">{photoPlan.filter((row) => row.status === 'needs_review').length} 张需复核</span>
+                <span>{photoPlan.filter((row) => row.status === 'skip').length} 张规则跳过</span>
+              </div>
+            </div>
+            <IconButton label="关闭" onClick={closePhotoPlan}><X size={17} /></IconButton>
+          </header>
+          <div className="batch-plan-content">
+            {orderedPhotoPlan?.map((row) => {
+              const photo = workflowPhotos.find((item) => item.id === row.assetId);
+              const name = photo?.fileName ?? row.assetId;
+              const needsReview = row.status === 'needs_review';
+              const skipped = row.status === 'skip';
+              return <fieldset className="batch-plan-photo" key={row.assetId} aria-label={name}>
+                <div className="batch-plan-photo-head">
+                  <span className="batch-plan-thumb">{photo?.thumbnailSrc
+                    ? <CatalogImage src={photo.thumbnailSrc} alt="" />
+                    : <Image aria-hidden="true" size={19} />}</span>
+                  <div className="batch-plan-photo-copy">
+                    <strong title={name}>{name}</strong>
+                    {row.reasons.length > 0 && <p>{row.reasons.join('；')}</p>}
+                  </div>
+                  <span className={`batch-plan-status${needsReview ? ' is-review' : skipped ? '' : ' is-ready'}`}>{needsReview ? '需复核' : skipped ? '规则跳过' : '可生成'}</span>
+                </div>
+                <div className="batch-plan-photo-options">
+                  {(!skipped || row.manual || !row.simpleRule) && <label className="batch-plan-include"><input type="checkbox" checked={row.approved} disabled={row.unresolved} onChange={(event) => {
+                    setPhotoPlan(photoPlan.map((entry) => entry.assetId === row.assetId ? { ...entry, approved: event.target.checked } : entry));
+                  }} /> 加入队列</label>}
+                  {!row.simpleRule && row.decision.variant && <p>使用变体 · {row.decision.variant}</p>}
+                  {!row.simpleRule && Object.entries(row.decision.filled_slots).map(([name, slot]) => <p key={name}>{name} · {slot.value}（来自规则）</p>)}
+                  {(!row.simpleRule || row.aspectRatio) && <label>输出比例 <select aria-label="计划输出比例" value={row.aspectRatio ?? ''} onChange={(event) => {
+                    const aspectRatio = event.target.value;
+                    setManualPlanRatios((current) => ({ ...current, [row.assetId]: aspectRatio }));
+                    setPhotoPlan(photoPlan.map((entry) => entry.assetId === row.assetId ? { ...entry, aspectRatio } : entry));
+                  }}><option value="">自动</option>{['1:1', '3:2', '2:3', '16:9', '9:16', '4:3', '3:4'].map((ratio) => <option key={ratio}>{ratio}</option>)}</select></label>}
+                  {row.manual && <button className="quiet-button compact" type="button" onClick={() => {
+                    setManualPlanPrompts((current) => {
+                      const next = { ...current };
+                      delete next[row.assetId];
+                      return next;
+                    });
+                    setPhotoPlan(photoPlan.map((entry) => entry.assetId === row.assetId ? {
+                      ...entry, prompt: entry.automaticPrompt, manual: false,
+                      unresolved: Boolean(entry.automaticError), approved: entry.approved && !entry.automaticError
+                    } : entry));
+                  }}>恢复自动提示词</button>}
+                </div>
+                <details className="batch-plan-prompt"><summary>{row.manual ? '手动提示词' : '最终提示词'}</summary>
+                  <textarea rows={5} maxLength={50_000} value={row.prompt} onChange={(event) => {
+                    const prompt = event.target.value;
+                    setManualPlanPrompts((current) => ({ ...current, [row.assetId]: prompt }));
+                    setPhotoPlan(photoPlan.map((entry) => entry.assetId === row.assetId ? { ...entry, prompt, manual: true, unresolved: Boolean(prepareTemplateRuleBody(prompt, undefined).error) } : entry));
+                  }} />
+                </details>
+                {developerMode && <div className="batch-plan-debug">
+                  <TemplateDebug title="计划使用的原子事实" data={photoFactsDebug(row.analysis)} />
+                  <TemplateDebug title="编排输出" data={{
+                    planId: photoPlanScope.current.planId, assetId: row.assetId, template: row.template,
+                    decision: row.decision, reasons: row.reasons, status: row.status, approved: row.approved,
+                    manualPrompt: row.manual, automaticPrompt: row.automaticPrompt, finalPrompt: row.prompt,
+                    disabledActionIds: row.disabledActionIds, userInstruction: row.userInstruction, finalParams: { aspectRatio: row.aspectRatio ?? null }
+                  }} />
+                </div>}
+              </fieldset>;
+            })}
+          </div>
+          <footer className="batch-plan-footer">
+            {photoPlan.some((row) => row.reasons.some((reason) => reason.startsWith('缺少用于判断'))) &&
+              <button className="quiet-button" type="button" onClick={() => {
+                const missing = photoPlan.filter((row) => row.reasons.some((reason) => reason.startsWith('缺少用于判断'))).map((row) => row.assetId);
+                closePhotoPlan();
+                void analyze(missing);
+              }}>补充分析</button>}
+            <div className="batch-plan-actions">
+              <button className="quiet-button" type="button" onClick={closePhotoPlan}>返回修改</button>
+              <button className="primary-action" type="button" disabled={busy || !photoPlan.some((row) => row.approved && !row.unresolved && row.prompt.trim())} onClick={() => {
+                void generate(photoPlanScope.current.assetId, false, photoPlanScope.current.sourceResultId, photoPlan);
+              }}>确认入队</button>
+            </div>
+          </footer>
+        </dialog>}
         {notice && <p className="workflow-notice" role="status">{notice}</p>}
         {workflowPhotos.length === 0 && promptItems.length === 0 ? <div className="workflow-empty">从图库添加照片，或从已选文件夹添加生图项</div> : <div className="batch-queue-list" onClickCapture={(event) => { const button = (event.target as Element).closest<HTMLButtonElement>('.batch-queue-meta > div > button'); if (!button) return; const item = button.closest<HTMLElement>('.batch-queue-item'); if ((button.getAttribute('aria-label')?.startsWith('移除 ') && item?.dataset.workflowAssetId) || (button.getAttribute('aria-label') === '移除生图项' && item?.dataset.promptGenerationItem)) preserveQueuePosition(item.dataset.workflowAssetId ?? item.dataset.promptGenerationItem!); }}>{workflowPhotos.map((photo) => {
             const result = revisions[photo.id]?.result;
@@ -6204,7 +6540,15 @@ function AiWorkflowPage({ photos: availablePhotos, focusId, workflowAssetIds, wo
             const state = imageTasks.length && (active || pending.length || failed.length || candidates.length === 0)
               ? `${active ? taskStage(active) : pending.length ? pending.every((item) => item.status === 'paused') ? '已暂停' : '等待生成' : failed.length ? '生成失败' : imageTasks.every((item) => item.status === 'canceled') ? '已取消' : '生成完成'} · ${completed}/${imageTasks.length}`
               : candidates.length > 0 ? `已生成 · ${candidates.length} 个版本` : task && isUnfinished(task) ? '视觉分析中' : '待生成';
-            return <article className={`batch-queue-item${photo.id === effectiveCurrentId ? ' is-active' : ''}`} style={{ '--reference-strip-width': `${Math.min(8, (referenceAssetIds[photo.id]?.length ?? 0) + 2) * 77}px` } as React.CSSProperties} data-workflow-asset-id={photo.id} key={photo.id} onClick={() => { setLocalFocusId(photo.id); onCurrentWorkflowItemChange(photo.id); onFocusAsset(photo.id); }} onContextMenu={(event) => { event.preventDefault(); setLocalFocusId(photo.id); onCurrentWorkflowItemChange(photo.id); onFocusAsset(photo.id); setBatchContextMenu({ x: event.clientX, y: event.clientY, assetId: photo.id }); }}><div className="batch-queue-source">{referenceStrip(photo.id, [photo.id, ...(referenceAssetIds[photo.id] ?? [])], false)}<span className="batch-queue-file"><strong>{photo.fileName}</strong><em>{active && <LoaderCircle size={12} className="batch-generation-spinner" />}{state}</em>{pending.length > 0 && <progress aria-label={`${photo.fileName} 已结束版本`} value={imageTasks.filter((item) => !isUnfinished(item)).length} max={imageTasks.length} />}</span></div><div className="batch-item-settings"><label className="batch-item-instruction"><textarea aria-label={`${photo.fileName} 本图补充要求`} value={(itemRules[photo.id] ?? []).filter((rule) => rule.enabled).map((rule) => rule.text).join('\n')} onClick={(event) => event.stopPropagation()} onChange={(event) => setItemRules((current) => ({ ...current, [photo.id]: [{ id: `prompt-${photo.id}`, text: event.target.value, enabled: true }] }))} placeholder="补充这张图片的独立要求" /></label></div><GenerationTree results={candidates} labelColor={photo.labelColor} onOpen={(candidate) => { void openGeneratedViewer(candidate); }} onDelete={(candidate) => { void deleteGeneratedResult(candidate); }} deletingResultIds={deletingResultIds} onContextMenu={(event, candidate) => setBatchContextMenu({ x: event.clientX, y: event.clientY, assetId: photo.id, resultId: candidate.id })} /><div className="batch-queue-meta"><span>{failed.length > 0 ? <span className="batch-generation-error" role="alert">{failed.length} 个版本失败 · {generationFailureMessage(failed[0]!.errorCode)} <code>{failed[0]!.errorCode}</code> <button type="button" aria-label="复制生成错误" title="复制生成错误" onClick={(event) => { event.stopPropagation(); void navigator.clipboard.writeText(failed.map((item) => `图片：${photo.fileName}\n错误码：${item.errorCode ?? '未知错误'}\n任务 ID：${item.id}`).join('\n\n')); }}><Copy size={13} /></button></span> : result?.catalog.shortDescription ?? ''}</span><div><button type="button" aria-label={`运行 ${photo.fileName}`} title="单独运行此项" disabled={busy || pending.length > 0 || generationResultsReadyKey !== idsKey} onClick={(event) => { event.stopPropagation(); void generate(photo.id); }}><Play size={12} /></button><button type="button" aria-label={`${failed.length ? '重试失败版本' : '再次生成'} ${photo.fileName}`} title={failed.length ? '仅重试失败版本' : '再次生成'} disabled={busy || pending.length > 0} onClick={(event) => { event.stopPropagation(); setLocalFocusId(photo.id); onFocusAsset(photo.id); void (failed.length ? retryGeneration(failed) : generate(photo.id, true)); }}><RotateCcw size={12} /></button><button type="button" aria-label={`移除 ${photo.fileName}`} onClick={(event) => { event.stopPropagation(); onRemoveAsset(photo.id); }}><X size={12} /></button></div></div></article>;
+            return <article className={`batch-queue-item${photo.id === effectiveCurrentId ? ' is-active' : ''}`} style={{ '--reference-strip-width': `${Math.min(8, (referenceAssetIds[photo.id]?.length ?? 0) + 2) * 77}px` } as React.CSSProperties} data-workflow-asset-id={photo.id} key={photo.id} onClick={() => { setLocalFocusId(photo.id); onCurrentWorkflowItemChange(photo.id); onFocusAsset(photo.id); }} onContextMenu={(event) => { event.preventDefault(); setLocalFocusId(photo.id); onCurrentWorkflowItemChange(photo.id); onFocusAsset(photo.id); setBatchContextMenu({ x: event.clientX, y: event.clientY, assetId: photo.id }); }}><div className="batch-queue-source">{referenceStrip(photo.id, [photo.id, ...(referenceAssetIds[photo.id] ?? [])], false)}<span className="batch-queue-file"><strong>{photo.fileName}</strong><em>{active && <LoaderCircle size={12} className="batch-generation-spinner" />}{state}</em>{pending.length > 0 && <progress aria-label={`${photo.fileName} 已结束版本`} value={imageTasks.filter((item) => !isUnfinished(item)).length} max={imageTasks.length} />}</span></div><div className="batch-item-settings"><label className="batch-item-instruction"><textarea aria-label={`${photo.fileName} 本图补充要求`} value={(itemRules[photo.id] ?? []).filter((rule) => rule.enabled).map((rule) => rule.text).join('\n')} onClick={(event) => event.stopPropagation()} onChange={(event) => setItemRules((current) => ({ ...current, [photo.id]: [{ id: `prompt-${photo.id}`, text: event.target.value, enabled: true }] }))} placeholder="补充这张图片的独立要求" /></label>{templates.some(needsTemplatePlan) && <label>本图方案 <select aria-label={`${photo.fileName} 本图方案`} value={itemTemplateIds[photo.id] ?? ''} onChange={(event) => setItemTemplateIds((current) => ({ ...current, [photo.id]: event.target.value }))}>
+              <option value="">继承批次</option><option value="none">只用提示词</option>
+              {templates.filter(needsTemplatePlan).map((entry) => <option key={entry.id} value={entry.id}>{entry.name}</option>)}
+            </select></label>}</div>
+            {developerMode && <>
+              <TemplateDebug title="原子事实" data={photoFactsDebug(revisions[photo.id])} />
+              {imageTasks.length > 0 && <TemplateDebug title="生成任务参数" data={imageTasks.map(generationTaskDebug)} />}
+            </>}
+            <GenerationTree results={candidates} labelColor={photo.labelColor} onOpen={(candidate) => { void openGeneratedViewer(candidate); }} onDelete={(candidate) => { void deleteGeneratedResult(candidate); }} deletingResultIds={deletingResultIds} onContextMenu={(event, candidate) => setBatchContextMenu({ x: event.clientX, y: event.clientY, assetId: photo.id, resultId: candidate.id })} /><div className="batch-queue-meta"><span>{failed.length > 0 ? <span className="batch-generation-error" role="alert">{failed.length} 个版本失败 · {generationFailureMessage(failed[0]!.errorCode)} <code>{failed[0]!.errorCode}</code> <button type="button" aria-label="复制生成错误" title="复制生成错误" onClick={(event) => { event.stopPropagation(); void navigator.clipboard.writeText(failed.map((item) => `图片：${photo.fileName}\n错误码：${item.errorCode ?? '未知错误'}\n任务 ID：${item.id}`).join('\n\n')); }}><Copy size={13} /></button></span> : result?.catalog.shortDescription ?? ''}</span><div><button type="button" aria-label={`运行 ${photo.fileName}`} title="单独运行此项" disabled={busy || pending.length > 0 || generationResultsReadyKey !== idsKey} onClick={(event) => { event.stopPropagation(); void generate(photo.id); }}><Play size={12} /></button><button type="button" aria-label={`${failed.length ? '重试失败版本' : '再次生成'} ${photo.fileName}`} title={failed.length ? '仅重试失败版本' : '再次生成'} disabled={busy || pending.length > 0} onClick={(event) => { event.stopPropagation(); setLocalFocusId(photo.id); onFocusAsset(photo.id); void (failed.length ? retryGeneration(failed) : generate(photo.id, true)); }}><RotateCcw size={12} /></button><button type="button" aria-label={`移除 ${photo.fileName}`} onClick={(event) => { event.stopPropagation(); onRemoveAsset(photo.id); }}><X size={12} /></button></div></div></article>;
 
           })}{promptItems.map((item) => {
             const itemTasks = promptItemTasks[item.id] ?? [];
@@ -6219,6 +6563,34 @@ function AiWorkflowPage({ photos: availablePhotos, focusId, workflowAssetIds, wo
             const state = active ? taskStage(active) : pending.length ? pending.every((task) => task.status === 'paused') ? '已暂停' : '等待生成' : failed.length ? '生成失败' : candidates.length ? `已生成 ${candidates.length} 张` : '待生成';
             return <article className={`batch-queue-item batch-prompt-item${currentWorkflowItemId === item.id ? ' is-active' : ''}`} key={item.id} data-prompt-generation-item={item.id} onClick={() => onCurrentWorkflowItemChange(item.id)}>
               <div className="batch-prompt-input-row" style={{ '--reference-strip-width': `${Math.min(8, item.referenceAssetIds.length + 1) * 77}px` } as React.CSSProperties}>{referenceStrip(item.id, item.referenceAssetIds, true)}<div className="batch-item-settings"><label className="batch-item-instruction"><textarea aria-label="生图提示词" value={item.prompt} onChange={(event) => setPromptItems((current) => current.map((entry) => entry.id === item.id ? { ...entry, prompt: event.target.value } : entry))} placeholder="描述要生成的图片，以及各参考图的用途" /></label></div></div>
+              <div className="batch-shot-settings">
+                <label>张数 <input type="number" min={1} max={8} value={shotSettings(item).count} onChange={(event) => patchPromptItem(item.id, { shotCount: clamp(Number(event.target.value) || 1, 1, 8) })} /></label>
+                <label>比例 <select value={shotSettings(item).aspectRatio ?? ''} onChange={(event) => patchPromptItem(item.id, { aspectRatio: event.target.value })}>
+                  <option value="">自动</option>
+                  {[...new Set(['1:1', '3:2', '2:3', '16:9', '9:16', '4:3', '3:4', ...(shotSettings(item).aspectRatio ? [shotSettings(item).aspectRatio!] : [])])].map((ratio) => <option key={ratio}>{ratio}</option>)}
+                </select></label>
+                <label><input type="checkbox" checked={shotSettings(item).samePerson} onChange={(event) => patchPromptItem(item.id, { samePerson: event.target.checked })} /> 同一人物</label>
+                {shotSettings(item).samePerson && !item.referenceAssetIds.length && shotSettings(item).count > 1 && (
+                  <label>人物参考 <select value={item.anchorResultId ?? ''} onChange={(event) => patchPromptItem(item.id, { anchorResultId: event.target.value || undefined })}>
+                    <option value="">先生成第一张，再选定人物</option>
+                    {candidates.map((candidate, index) => <option key={candidate.id} value={candidate.id}>结果 {index + 1}</option>)}
+                  </select></label>
+                )}
+                {shotSettings(item).count > 1 && <details><summary>逐张动作</summary><button className="quiet-button" type="button" disabled={busy} onClick={() => void suggestShotPoses(item)}>按提示词规划动作</button><ol>
+                  {Array.from({ length: shotSettings(item).count }, (_, index) => (
+                    <li key={index}><input aria-label={`第 ${index + 1} 张动作`} value={shotSettings(item).poses[index] ?? ''} onChange={(event) => {
+                      const poses = Array.from({ length: shotSettings(item).count }, (_, offset) => shotSettings(item).poses[offset] ?? '');
+                      poses[index] = event.target.value;
+                      patchPromptItem(item.id, { shotPoses: poses });
+                    }} /></li>
+                  ))}
+                </ol></details>}
+              </div>
+              {developerMode && <TemplateDebug title="文生图编排输出" data={{
+                settings: shotSettings(item), prompt: promptForItem(item),
+                referenceAssetIds: item.referenceAssetIds, anchorResultId: item.anchorResultId ?? null,
+                tasks: itemTasks.map(generationTaskDebug)
+              }} />}
               <GenerationTree results={candidates} onOpen={(candidate) => onOpenViewer(candidate.assetId, [candidate.assetId], { resultId: candidate.id, results: candidates })} onDelete={(candidate) => { void deleteGeneratedResult(candidate); }} deletingResultIds={deletingResultIds} onContextMenu={(event) => event.preventDefault()} />
               <div className="batch-queue-meta"><span>{failed.length ? <span className="batch-generation-error" role="alert">{failed.length} 个版本失败 · {generationFailureMessage(failed[0]!.errorCode)} <code>{failed[0]!.errorCode}</code></span> : `${state}${itemTasks.length ? ` · ${done}/${itemTasks.length}` : ''}`}</span><div><button type="button" aria-label="运行生图项" title="单独运行此项" disabled={busy || pending.length > 0} onClick={(event) => { event.stopPropagation(); void generatePromptItem(item); }}><Play size={12} /></button><button type="button" aria-label="再次生成生图" title="重新生成此项" disabled={busy || pending.length > 0} onClick={() => void generatePromptItem(item)}><RotateCcw size={12} /></button><button type="button" aria-label="移除生图项" title="移除队列项" onClick={() => setPromptItems((current) => current.filter((entry) => entry.id !== item.id))}><X size={12} /></button></div></div>
             </article>;
@@ -6323,6 +6695,9 @@ function SettingsPage({ onExportPresetsChange, settingsSection, onSettingsSectio
   onSettingsSectionChange: (section: SettingsSection) => void;
 }): React.JSX.Element {
   const setSettingsSection = onSettingsSectionChange;
+  const developerMode = useDeveloperMode();
+  const [developerModeSaving, setDeveloperModeSaving] = useState(false);
+  const [developerModeError, setDeveloperModeError] = useState('');
   const [lightroomSource, setLightroomSource] = useState<{ token: string; catalogName: string; sourceRoots: string[] } | null>(null);
   const [lightroomMappings, setLightroomMappings] = useState<LightroomMapping[]>([]);
   const [lightroomPolicy, setLightroomPolicy] = useState<'fill-empty' | 'overwrite'>('fill-empty');
@@ -6686,7 +7061,7 @@ function SettingsPage({ onExportPresetsChange, settingsSection, onSettingsSectio
                 isDefault: profile.isDefault
               }); setCustomHeadersText(JSON.stringify(profile.customHeaders, null, 2)); setProviderDeleteCandidate(null); }}>
                 <span className="provider-icon">{profile.purpose === 'vision' ? <Bot size={16} /> : <WandSparkles size={16} />}</span>
-                <span><strong>{profile.name}{profile.isDefault ? ' · 默认' : ''}</strong><small>{profile.purpose === 'vision' ? '视觉分析' : '图片生成'} · {profile.modelId}</small></span>
+                <span><strong>{profile.name}{profile.isDefault ? ' · 默认' : ''}</strong><small>{profile.purpose === 'vision' ? '聊天/视觉分析' : '图片生成'} · {profile.modelId}</small></span>
                 <i className={profile.enabled ? 'is-online' : ''} />
               </button>
             ))}
@@ -6695,7 +7070,7 @@ function SettingsPage({ onExportPresetsChange, settingsSection, onSettingsSectio
           <form className="provider-form" onSubmit={(event) => { event.preventDefault(); void save(); }}>
             <div className="form-title"><span className="provider-icon"><Plus size={16} /></span><div><strong>{form.id ? '编辑模型配置' : '添加模型配置'}</strong></div></div>
             <div className="form-grid two-columns">
-              <label><span>用途</span><select value={form.purpose} onChange={(event) => patchForm('purpose', event.target.value as SaveProviderProfileInput['purpose'])}><option value="vision" disabled={form.kind === 'acedata-nano-banana'}>视觉分析模型</option><option value="generation">图片生成模型</option></select></label>
+              <label><span>用途</span><select value={form.purpose} onChange={(event) => patchForm('purpose', event.target.value as SaveProviderProfileInput['purpose'])}><option value="vision" disabled={form.kind === 'acedata-nano-banana'}>聊天/视觉分析</option><option value="generation">图片生成模型</option></select></label>
               <label><span>接口类型</span><select value={form.kind} onChange={(event) => { const kind = event.target.value as SaveProviderProfileInput['kind']; patchForm('kind', kind); if (kind === 'acedata-nano-banana') { setForm((current) => ({ ...current, kind, purpose: 'generation', baseUrl: current.baseUrl || 'https://api.acedata.cloud', modelId: current.modelId || 'nano-banana-pro' })); } }}><option value="openai-compatible">OpenAI Compatible</option><option value="nanobanana-compatible">NanoBanana Compatible</option><option value="acedata-nano-banana">ACE Data · Nano Banana</option></select></label>
             </div>
             <label><span>配置名称</span><input ref={providerNameRef} required maxLength={80} placeholder="例如：视觉分析 · 主服务" value={form.name} onChange={(event) => patchForm('name', event.target.value)} /></label>
@@ -6708,7 +7083,7 @@ function SettingsPage({ onExportPresetsChange, settingsSection, onSettingsSectio
             <label><span>自定义请求头</span><textarea aria-label="模型自定义请求头" rows={4} spellCheck={false} value={customHeadersText} onChange={(event) => { setCustomHeadersText(event.target.value); setMessage(''); }} /><small>使用 JSON 对象；认证、Cookie、Host、来源及传输层请求头不可覆盖。敏感凭据请只填写 API Key。</small></label>
             <label><span>API Key</span><div className="secret-input"><KeyRound size={14} /><input type="password" autoComplete="off" placeholder={form.id ? '留空以保留已保存凭据' : '输入服务密钥'} value={form.apiKey ?? ''} onChange={(event) => patchForm('apiKey', event.target.value)} /></div><small>密钥保存在应用配置中，不写入图库数据库、日志或导出清单；可随配置迁移到其他设备。</small></label>
             <label className="enabled-row"><input type="checkbox" checked={form.enabled} onChange={(event) => patchForm('enabled', event.target.checked)} /><span>启用此配置</span></label>
-            <label className="enabled-row"><input type="checkbox" disabled={!form.enabled} checked={form.enabled && Boolean(form.isDefault)} onChange={(event) => patchForm('isDefault', event.target.checked)} /><span>设为{form.purpose === 'vision' ? '视觉分析' : '图片生成'}默认配置</span></label>
+            <label className="enabled-row"><input type="checkbox" disabled={!form.enabled} checked={form.enabled && Boolean(form.isDefault)} onChange={(event) => patchForm('isDefault', event.target.checked)} /><span>设为{form.purpose === 'vision' ? '聊天/视觉分析' : '图片生成'}默认配置</span></label>
             <div className="form-feedback" role="status">{message}</div>
             <div className="form-actions">{form.id && <button className="danger-action compact" type="button" disabled={busy !== null} onClick={() => void deleteProvider()}>{providerDeleteCandidate === form.id ? '确认删除' : '删除配置'}</button>}<button className="secondary-action" type="button" disabled={busy !== null} onClick={() => void testConnection()}>{busy === 'test' ? '测试中…' : '测试连接'}</button><button className="primary-action compact" type="submit" disabled={busy !== null}>{busy === 'save' ? '保存中…' : '保存配置'}</button></div>
           </form>
@@ -6760,6 +7135,21 @@ function SettingsPage({ onExportPresetsChange, settingsSection, onSettingsSectio
         </section>
         </>}
         {settingsSection === 'shortcuts' && <ShortcutSettingsPanel />}
+        {settingsSection === 'advanced' && <section className="settings-section settings-info-section">
+          <div className="settings-heading"><h2>开发者模式</h2></div>
+          <label className="enabled-row">
+            <input type="checkbox" aria-label="开发者模式" checked={developerMode} disabled={developerModeSaving} onChange={(event) => {
+              const enabled = event.target.checked;
+              setDeveloperModeSaving(true);
+              setDeveloperModeError('');
+              void window.desktopApi.saveAppSettings({ developerMode: enabled })
+                .catch(() => setDeveloperModeError('开发者模式设置保存失败。'))
+                .finally(() => setDeveloperModeSaving(false));
+            }} />
+            <span><strong>显示生成调试信息</strong><small>查看规则编译结果、照片原子事实和逐图编排输出。</small></span>
+          </label>
+          {developerModeError && <p role="status">{developerModeError}</p>}
+        </section>}
         {settingsSection === 'advanced' && <section className="settings-section settings-info-section">
           <div className="settings-heading"><h2>MCP</h2></div>
           <label className="enabled-row"><input type="checkbox" aria-label="开启 MCP 服务" checked={mcp?.enabled ?? false} disabled={mcpBusy || !mcp} onChange={(event) => {
@@ -7281,46 +7671,37 @@ function formatTaskDuration(startedAt: number, endedAt: number): string {
 const emptyTemplateForm: SavePromptTemplateInput = {
   name: '',
   description: '',
-  category: '',
   exampleImage: '',
-  body: '',
-  plan: { goal: '', allowedChanges: '', preserve: '', review: '' }
+  body: ''
 };
 
-const retouchPlanExamples = [
-  { label: '人像清理', plan: { goal: '清理背景路人和杂物，让人物更突出。', allowedChanges: '只调整背景与需要修复的小区域，保持原构图。', preserve: '人物身份、五官、发型、服装、肤色和自然皮肤纹理。', review: '检查人物边缘、发丝和背景纹理，不能出现残影或重复图案。', actionTypes: ['remove_object'] as const, minimumConfidence: 0.5, skipHighRisk: true } },
-  { label: '产品照片', plan: { goal: '让产品照片更干净、明亮，突出商品本身。', allowedChanges: '清理灰尘和背景干扰，微调曝光与白平衡。', preserve: '产品形状、标签文字、商标、颜色和材质。', review: '检查文字和商标清晰准确，边缘完整，颜色接近实物。', actionTypes: ['remove_object', 'relight', 'repair'] as const, minimumConfidence: 0.7, skipHighRisk: true } },
-  { label: '老照片修复', plan: { goal: '修复划痕、折痕和褪色，让旧照片更清晰自然。', allowedChanges: '修复破损和污点，适度恢复对比度与细节。', preserve: '人物原本的长相、年龄特征、姿势、衣着和照片年代感。', review: '不虚构缺失细节，不改变人物身份，避免过度磨皮和锐化。', actionTypes: ['repair', 'relight'] as const, minimumConfidence: 0.5, skipHighRisk: true } }
-] as const;
-const retouchActionTypeLabels = [
-  ['remove_object', '移除干扰物'], ['replace_background', '替换背景'], ['relight', '调整光线'],
-  ['outpaint', '扩展画面'], ['repair', '修复破损'], ['recompose', '调整构图'], ['other', '其他建议']
-] as const;
-
 function TemplatePage(): React.JSX.Element {
+  const developerMode = useDeveloperMode();
   const [templateItems, setTemplateItems] = useState<PromptTemplate[]>([]);
   const [form, setForm] = useState<SavePromptTemplateInput>(emptyTemplateForm);
   const [previewTemplate, setPreviewTemplate] = useState<PromptTemplate | null>(null);
   const [templateSearch, setTemplateSearch] = useState('');
-  const [templateCategory, setTemplateCategory] = useState('全部分类');
   const [templateSort, setTemplateSort] = useState<'newest' | 'oldest' | 'name'>('newest');
   const [editorOpen, setEditorOpen] = useState(true);
   const [browserWidth, setBrowserWidth] = useState(52);
   const workspaceRef = useRef<HTMLDivElement>(null);
-  const [editingCategory, setEditingCategory] = useState(false);
-  const [categoryName, setCategoryName] = useState('');
-  const [categoryDeleteCandidate, setCategoryDeleteCandidate] = useState(false);
-  const [savingCategory, setSavingCategory] = useState(false);
+  const savingTemplate = useRef(false);
+  const [templateSavePending, setTemplateSavePending] = useState(false);
+  const [activeCompilation, setActiveCompilation] = useState<Pick<PromptTemplate, 'id' | 'version'> | null>(null);
   const [message, setMessage] = useState('');
   const [archiveCandidate, setArchiveCandidate] = useState<string | null>(null);
-  const [exampleDropActive, setExampleDropActive] = useState(false);
 
   useEffect(() => {
     let active = true;
-    const refresh = () => { void window.desktopApi.listPromptTemplates().then((items) => { if (active) setTemplateItems(items); }); };
+    const refresh = () => { void window.desktopApi.listPromptTemplates().then((items) => { if (active) setTemplateItems(items); }).catch(() => undefined); };
     refresh();
     const unsubscribe = window.desktopApi.onCatalogChanged(refresh);
-    return () => { active = false; unsubscribe(); };
+    const unsubscribeCompilation = window.desktopApi.onTemplateCompilationChanged((target) => {
+      if (active) setActiveCompilation(target);
+      refresh();
+    });
+    void window.desktopApi.resumeTemplateCompilation().catch(() => undefined);
+    return () => { active = false; unsubscribe(); unsubscribeCompilation(); };
   }, []);
 
   useEffect(() => {
@@ -7342,7 +7723,7 @@ function TemplatePage(): React.JSX.Element {
     if (!form.id) return;
     if (archiveCandidate !== form.id) {
       setArchiveCandidate(form.id);
-      setMessage('再次点击确认归档。历史任务仍保留模板 ID 和版本。');
+      setMessage('再次点击「确认删除」即可从模板列表移除。历史任务保留使用过的版本。');
       return;
     }
     try {
@@ -7351,42 +7732,38 @@ function TemplatePage(): React.JSX.Element {
       setForm(emptyTemplateForm);
       setEditorOpen(false);
       setArchiveCandidate(null);
-      setMessage('模板已归档，不再用于新任务。');
+      setMessage('模板已删除。');
     } catch {
-      setMessage('模板归档失败，请刷新后重试。');
+      setMessage('删除模板失败，请重试。');
     }
   };
 
   const save = async () => {
-    if (!form.category.trim()) { setMessage('请填写模板分类'); return; }
+    if (savingTemplate.current) return;
+    if (!form.name.trim()) { setMessage('请填写标题'); return; }
+    if (!form.body.trim()) { setMessage('请填写规则'); return; }
+    savingTemplate.current = true;
+    setTemplateSavePending(true);
     try {
-      const saved = await window.desktopApi.savePromptTemplate(form.plan ? { ...form, body: formatRetouchPlan(form.plan) } : form);
-      setTemplateItems((current) => [saved, ...current.filter((template) => template.id !== saved.id)]);
+      const body = form.body.trim();
+      const saved = await window.desktopApi.savePromptTemplate({
+        ...form, body, compileBody: true,
+        name: form.name.trim(),
+        description: form.description.trim()
+      });
+      setTemplateItems((current) => {
+        const latest = current.find((item) => item.id === saved.id);
+        if (latest && latest.version >= saved.version) return current;
+        return [saved, ...current.filter((template) => template.id !== saved.id)];
+      });
       setForm({ ...saved });
-      setMessage(`已保存版本 ${saved.version}`);
+      setMessage('');
     } catch {
-      setMessage('保存失败，请检查模板名称和正文');
+      setMessage('保存失败，请检查标题和规则');
+    } finally {
+      savingTemplate.current = false;
+      setTemplateSavePending(false);
     }
-  };
-
-  const moveCategory = async (target: string) => {
-    if (savingCategory || templateCategory === '全部分类') return;
-    const name = target.trim();
-    if (!name || name === templateCategory) { setEditingCategory(false); setCategoryDeleteCandidate(false); return; }
-    setSavingCategory(true);
-    try {
-      const count = await window.desktopApi.movePromptTemplateCategory({ from: templateCategory, to: name });
-      const updated = await window.desktopApi.listPromptTemplates();
-      setTemplateItems(updated);
-      setForm((current) => current.id && updated.some((item) => item.id === current.id) ? {
-        ...current, category: current.category === templateCategory ? name : current.category
-      } : current);
-      setTemplateCategory(name);
-      setEditingCategory(false);
-      setCategoryDeleteCandidate(false);
-      setMessage(`${count} 个模板已移至${name}`);
-    } catch { setMessage('分类更新失败，请重试'); }
-    finally { setSavingCategory(false); }
   };
 
   const resizeBrowser = (event: React.PointerEvent<HTMLDivElement>) => {
@@ -7397,93 +7774,44 @@ function TemplatePage(): React.JSX.Element {
     setBrowserWidth(Math.round(width / rect.width * 100));
   };
   const selectTemplate = (template: PromptTemplate) => {
-    setForm({ id: template.id, name: template.name, description: template.description, category: template.category, body: template.body, exampleImage: template.exampleImage, ...(template.plan ? { plan: template.plan } : {}) });
+    const base = template.plan && !template.plan.useTemplateBody ? formatRetouchPlan(template.plan) : template.body;
+    const body = [base, ...(template.plan?.rules ?? []).map((rule) => rule.natural_language).filter((rule) => !base.includes(rule))].join('\n');
+    setForm({ ...template, body });
     setArchiveCandidate(null);
     setMessage('');
     setEditorOpen(true);
   };
 
+  const editingSaved = templateItems.find((item) => item.id === form.id && item.body === form.body.trim());
+  const compilationInProgress = (template: PromptTemplate) => activeCompilation?.id === template.id && activeCompilation.version === template.version;
+  const retryCompilation = async (id: string) => {
+    try { await window.desktopApi.retryTemplateCompilation(id); }
+    catch { setMessage('无法重试规则分析。'); }
+  };
+
   const visibleTemplates = useMemo(() => {
     const query = templateSearch.trim().toLocaleLowerCase();
     return templateItems.filter((template) => {
-      const matchesCategory = templateCategory === '全部分类' || template.category === templateCategory;
       const matchesQuery = !query || [template.name, template.description, template.body].some((value) => value.toLocaleLowerCase().includes(query));
-      return matchesCategory && matchesQuery;
+      return matchesQuery;
     }).sort((a, b) => templateSort === 'name' ? a.name.localeCompare(b.name, 'zh-CN') : templateSort === 'oldest' ? a.createdAt - b.createdAt : b.updatedAt - a.updatedAt);
-  }, [templateCategory, templateItems, templateSearch, templateSort]);
-  const categories = useMemo(() => [...new Set(templateItems.map((template) => template.category).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'zh-CN')), [templateItems]);
-  const setExampleImage = (file?: File) => {
-    if (!file) return;
-    if (!file.type.startsWith('image/')) { setMessage('请选择图片文件'); return; }
-    if (file.size > 5_500_000) { setMessage('示例图不能超过 5 MB'); return; }
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') patchTemplate('exampleImage', reader.result);
-      else setMessage('无法读取示例图片');
-    };
-    reader.onerror = () => setMessage('无法读取示例图片');
-    reader.readAsDataURL(file);
-  };
-  const setExampleFromAsset = async (assetId: string, droppedCount = 1) => {
-    setMessage('正在读取示例图…');
-    try {
-      const page = await window.desktopApi.listCatalogAssetPage({ assetIds: [assetId], workflow: false, limit: 1 });
-      const asset = page.items[0];
-      if (!asset) throw new Error('图片已不在图库中');
-      const image = new window.Image();
-      image.src = `${asset.previewUrl}?v=${asset.modifiedAt}-${asset.sizeBytes}`;
-      await new Promise<void>((resolve, reject) => {
-        image.onload = () => resolve();
-        image.onerror = () => reject(new Error('无法读取图片预览'));
-      });
-      const scale = Math.min(1, 1600 / Math.max(image.naturalWidth, image.naturalHeight));
-      const canvas = document.createElement('canvas');
-      canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
-      canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
-      const context = canvas.getContext('2d');
-      if (!context) throw new Error('无法处理图片');
-      context.drawImage(image, 0, 0, canvas.width, canvas.height);
-      const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
-      if (dataUrl.length > 7_500_000) throw new Error('示例图处理后仍过大');
-      patchTemplate('exampleImage', dataUrl);
-      setMessage(droppedCount > 1 ? `已使用拖拽中的第一张图片，共 ${droppedCount} 张` : '已将图库图片设为示例图');
-    } catch (error) {
-      setMessage(error instanceof Error ? error.message : '设置示例图失败');
-    }
-  };
-  const onExampleDragOver = (event: React.DragEvent<HTMLButtonElement>) => {
-    if (!hasPhotoDrag(event)) return;
-    event.preventDefault();
-    event.dataTransfer.dropEffect = 'copy';
-    setExampleDropActive(true);
-  };
-  const onExampleDrop = (event: React.DragEvent<HTMLButtonElement>) => {
-    if (!hasPhotoDrag(event)) return;
-    event.preventDefault();
-    setExampleDropActive(false);
-    const ids = photoDragIds(event);
-    if (!ids?.length) return;
-    void setExampleFromAsset(ids[0]!, ids.length);
-  };
-
+  }, [templateItems, templateSearch, templateSort]);
   return (
     <div className="template-page">
       <div ref={workspaceRef} className={`template-workspace${editorOpen ? '' : ' is-browser-only'}`} style={{ gridTemplateColumns: editorOpen ? `${browserWidth}% 6px minmax(0, 1fr)` : 'minmax(0, 1fr)' }}>
         <section className="template-browser">
-          <div className="template-browser-tools"><div className="inline-search"><Search size={14} /><input aria-label="搜索模板" value={templateSearch} placeholder="搜索模板" onChange={(event) => setTemplateSearch(event.target.value)} /></div><label className="template-category-filter"><ListFilter size={14} /><select aria-label="模板分类" value={templateCategory} onChange={(event) => { setTemplateCategory(event.target.value); setEditingCategory(false); setCategoryDeleteCandidate(false); }}><option>全部分类</option>{categories.map((category) => <option key={category}>{category}</option>)}</select></label><select className="template-sort" aria-label="模板排序" value={templateSort} onChange={(event) => setTemplateSort(event.target.value as typeof templateSort)}><option value="newest">最近更新</option><option value="oldest">最早创建</option><option value="name">名称</option></select>{templateCategory !== '全部分类' && <><button className="quiet-button compact" type="button" title="修改分类名称" aria-label="修改分类名称" onClick={() => { setEditingCategory(true); setCategoryName(templateCategory); setCategoryDeleteCandidate(false); }}><FilePenLine size={14} /></button>{templateCategory !== '未分类' && <button className="quiet-button compact" type="button" title="删除分类" aria-label="删除分类" onClick={() => { setCategoryDeleteCandidate(true); setEditingCategory(false); }}><Trash2 size={14} /></button>}</>}<button className="primary-action compact" type="button" onClick={() => { setForm(emptyTemplateForm); setMessage(''); setEditorOpen(true); }}><Plus size={15} />新建模板</button></div>
-          {editingCategory && <form className="template-category-action" onSubmit={(event) => { event.preventDefault(); void moveCategory(categoryName); }}><input aria-label="新分类名称" autoFocus maxLength={100} value={categoryName} onChange={(event) => setCategoryName(event.target.value)} /><button type="submit" disabled={savingCategory || !categoryName.trim()} title="保存分类名称" aria-label="保存分类名称"><Check size={15} /></button><button type="button" title="取消" aria-label="取消" onClick={() => setEditingCategory(false)}><X size={15} /></button></form>}
-          {categoryDeleteCandidate && <div className="template-category-action"><span>将此分类的模板移至“未分类”？</span><button type="button" disabled={savingCategory} onClick={() => void moveCategory('未分类')}>确认</button><button type="button" onClick={() => setCategoryDeleteCandidate(false)}>取消</button></div>}
-          {!editorOpen && !editingCategory && !categoryDeleteCandidate && message && <div className="template-category-action" role="status">{message}</div>}
+          <div className="template-browser-tools"><div className="inline-search"><Search size={14} /><input aria-label="搜索模板" value={templateSearch} placeholder="搜索模板" onChange={(event) => setTemplateSearch(event.target.value)} /></div><select className="template-sort" aria-label="模板排序" value={templateSort} onChange={(event) => setTemplateSort(event.target.value as typeof templateSort)}><option value="newest">最近更新</option><option value="oldest">最早创建</option><option value="name">名称</option></select><button className="primary-action compact" type="button" onClick={() => { setForm(emptyTemplateForm); setMessage(''); setEditorOpen(true); }}><Plus size={15} />新建模板</button></div>
+          {!editorOpen && message && <div className="template-browser-status" role="status">{message}</div>}
           {templateItems.length === 0 ? (
             <div className="template-empty"><WandSparkles size={30} /><h2>尚未创建模板</h2><p>创建第一个模板，把常用修图要求和保护规则保存下来。</p></div>
           ) : visibleTemplates.length === 0 ? (
-            <div className="template-empty"><Search size={30} /><h2>没有匹配模板</h2><p>尝试更换搜索词或分类筛选。</p></div>
+            <div className="template-empty"><Search size={30} /><h2>没有匹配模板</h2><p>尝试更换搜索词。</p></div>
           ) : (
             <div className="template-grid">
               {visibleTemplates.map((template) => (
                 <button className={`template-card${form.id === template.id ? ' is-selected' : ''}`} aria-pressed={form.id === template.id} key={template.id} type="button" onClick={() => selectTemplate(template)}>
                   {template.exampleImage && <span className="template-card-image"><img src={template.exampleImage} alt={`${template.name} 示例`} /></span>}
-                  <span className="template-card-copy"><strong>{template.name}</strong><small>{template.plan?.goal || template.description || template.body}</small><em>{template.category} · {template.plan ? '修图方案' : '提示词'} · 版本 {template.version}</em></span>
+                  <span className="template-card-copy"><strong>{template.name}</strong><small>{template.description || template.body}</small><em>{template.compilationStatus === 'pending' ? (compilationInProgress(template) ? '正在分析规则' : '等待分析规则') : template.compilationStatus === 'failed' ? '分析失败' : template.plan?.rules?.length ? '按照片判断' : '直接使用'} · 版本 {template.version}</em></span>
                 </button>
               ))}
             </div>
@@ -7491,15 +7819,41 @@ function TemplatePage(): React.JSX.Element {
         </section>
         {editorOpen && <><div className="template-splitter" role="separator" aria-label="调整模板列表宽度" aria-orientation="vertical" tabIndex={0} onPointerDown={(event) => event.currentTarget.setPointerCapture(event.pointerId)} onPointerMove={resizeBrowser} onKeyDown={(event) => { if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') { event.preventDefault(); setBrowserWidth((width) => Math.max(20, Math.min(80, width + (event.key === 'ArrowLeft' ? -3 : 3)))); } }} /><form className="template-editor" onSubmit={(event) => { event.preventDefault(); void save(); }}>
           <div className="template-editor-head"><div><strong>{form.id ? '编辑模板' : '创建模板'}</strong></div><div className="template-editor-head-actions">{form.id && <button className="secondary-action compact" type="button" onClick={() => setPreviewTemplate(templateItems.find((template) => template.id === form.id) ?? null)}><Maximize2 size={13} />预览模板</button>}<button className="quiet-button compact" type="button" title="收起编辑区" aria-label="收起编辑区" onClick={() => setEditorOpen(false)}><X size={15} /></button></div></div>
-          <div className="template-mode" role="group" aria-label="模板类型"><button type="button" className={form.plan ? 'is-active' : ''} aria-pressed={!!form.plan} onClick={() => setForm((current) => ({ ...current, plan: current.plan ?? { goal: current.body, allowedChanges: '', preserve: '', review: '' } }))}>修图方案</button><button type="button" className={!form.plan ? 'is-active' : ''} aria-pressed={!form.plan} onClick={() => setForm((current) => ({ ...current, body: current.plan ? formatRetouchPlan(current.plan) : current.body, plan: undefined }))}>自由提示词</button></div>
-          <label><span>模板名称</span><input required maxLength={120} value={form.name} placeholder="例如：自然人像 · 清洁背景" onChange={(event) => patchTemplate('name', event.target.value)} /></label>
-          <div className="form-grid two-columns"><label><span>分类</span><input required maxLength={100} list="prompt-template-categories" value={form.category} placeholder="输入或创建分类" onChange={(event) => patchTemplate('category', event.target.value)} /><datalist id="prompt-template-categories">{categories.map((category) => <option key={category} value={category} />)}</datalist></label><div className="template-example-picker"><span>示例图</span><div className="template-example-control"><input type="file" accept="image/*" aria-label="选择模板示例图" onChange={(event) => { setExampleImage(event.target.files?.[0]); event.currentTarget.value = ''; }} /><button type="button" className={`template-example-trigger${exampleDropActive ? ' is-drop-target' : ''}`} aria-label={form.exampleImage ? '更换示例图' : '选择模板示例图'} title="选择图片，或从图库拖入" onClick={() => document.querySelector<HTMLInputElement>('.template-example-picker input[type=file]')?.click()} onDragOver={onExampleDragOver} onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setExampleDropActive(false); }} onDrop={onExampleDrop}>{form.exampleImage ? <img src={form.exampleImage} alt="当前示例图" /> : <span className="template-example-empty"><Image size={18} /><span>选择或拖入</span></span>}</button>{form.exampleImage && <button type="button" className="quiet-button compact" aria-label="移除示例图" onClick={() => patchTemplate('exampleImage', '')}><X size={13} /></button>}</div></div></div>
-          <label><span>简短描述</span><input required maxLength={2_000} value={form.description} placeholder="说明这段提示词适合解决什么问题" onChange={(event) => patchTemplate('description', event.target.value)} /></label>
-          {form.plan ? <div className="template-plan-fields"><div className="template-plan-example-picker"><span>不知道怎么写？套用示例：</span>{retouchPlanExamples.map((example) => <button type="button" key={example.label} onClick={() => { setForm((current) => ({ ...current, plan: { ...example.plan, actionTypes: [...example.plan.actionTypes] } })); setMessage(`已套用“${example.label}”示例，可以继续修改。`); }}>{example.label}</button>)}</div><label><span>想把照片修成什么样？</span><textarea required aria-label="修图目标" value={form.plan.goal} maxLength={4_000} placeholder="用一句话描述希望改变什么。例如：清理背景路人，让人物更突出。" onChange={(event) => patchTemplate('plan', { ...form.plan!, goal: event.target.value })} /></label><details className="template-plan-options"><summary>可选：补充修改边界与检查要求</summary><label><span>哪些地方可以改？</span><textarea aria-label="允许调整" value={form.plan.allowedChanges} maxLength={4_000} placeholder="例如：只调整背景和局部光线，保持原构图。" onChange={(event) => patchTemplate('plan', { ...form.plan!, allowedChanges: event.target.value })} /></label><label><span>哪些内容必须保留？</span><textarea aria-label="必须保留" value={form.plan.preserve} maxLength={4_000} placeholder="例如：人物身份、五官、服装和自然皮肤纹理。" onChange={(event) => patchTemplate('plan', { ...form.plan!, preserve: event.target.value })} /></label><label><span>完成后重点检查什么？</span><textarea aria-label="验收要求" value={form.plan.review} maxLength={4_000} placeholder="例如：检查边缘和纹理，不要出现残影或重复图案。" onChange={(event) => patchTemplate('plan', { ...form.plan!, review: event.target.value })} /></label><div className="template-plan-automation"><strong>自动筛选本图分析建议</strong><small>这些设置会在生成前实际过滤每张照片的建议动作。</small><div className="template-plan-action-types">{retouchActionTypeLabels.map(([type, label]) => <label key={type}><input type="checkbox" checked={form.plan!.actionTypes?.includes(type) ?? false} onChange={(event) => { const current = form.plan!.actionTypes ?? []; const actionTypes = event.target.checked ? [...current, type] : current.filter((item) => item !== type); patchTemplate('plan', { ...form.plan!, actionTypes }); }} /><span>{label}</span></label>)}</div><div className="template-plan-policy-row"><label><span>最低分析把握</span><select aria-label="最低分析把握" value={form.plan.minimumConfidence ?? 0} onChange={(event) => patchTemplate('plan', { ...form.plan!, minimumConfidence: Number(event.target.value) })}><option value={0}>不按把握度过滤</option><option value={0.5}>50% 以上</option><option value={0.7}>70% 以上</option><option value={0.85}>85% 以上</option></select></label><label className="template-plan-risk"><input type="checkbox" checked={form.plan.skipHighRisk ?? false} onChange={(event) => patchTemplate('plan', { ...form.plan!, skipHighRisk: event.target.checked })} /><span>跳过高风险建议</span></label></div></div></details></div> : <div className="template-body-field"><div className="template-body-heading"><label htmlFor="template-body">模板正文</label><div className="template-variable-help"><button type="button" aria-label="查看可用变量说明" aria-describedby="template-variable-popover"><Info size={13} />旧版变量</button><div className="template-variable-popover" id="template-variable-popover" role="tooltip"><p>旧模板中的变量会在基于照片的修图流程中替换。新建修图方案无需填写变量。</p><dl><div><dt>{'{{analysis.summary}}'}</dt><dd>照片分析摘要</dd></div><div><dt>{'{{analysis.generative_actions}}'}</dt><dd>已启用的编辑动作</dd></div><div><dt>{'{{catalog.subjects}}'}</dt><dd>分析识别的画面主体</dd></div><div><dt>{'{{user_instruction}}'}</dt><dd>本次输入的修图要求</dd></div><div><dt>{'{{preservation_rules}}'}</dt><dd>需要保留的内容和特征</dd></div></dl></div></div></div><textarea id="template-body" required value={form.body} onChange={(event) => patchTemplate('body', event.target.value)} /></div>}
-          <div className="template-editor-footer"><span role="status">{message}</span>{form.id && <button className="danger-action compact" type="button" onClick={() => void archiveTemplate()}>{archiveCandidate === form.id ? '确认归档' : '归档模板'}</button>}<button className="primary-action compact" type="submit">{form.id ? '保存新版本' : '创建模板'}</button></div>
+          <label>
+            <span>标题</span>
+            <input required maxLength={120} value={form.name} onChange={(event) => patchTemplate('name', event.target.value)} />
+          </label>
+          <label>
+            <span>简单说明（选填）</span>
+            <input maxLength={2000} value={form.description} onChange={(event) => patchTemplate('description', event.target.value)} />
+          </label>
+          <label className="template-body-field">
+            <span>规则</span>
+            <textarea id="template-body" required rows={7} maxLength={20_000} value={form.body}
+              placeholder="写下你希望怎么处理照片，例如：天空过曝就压高光。" onChange={(event) => patchTemplate('body', event.target.value)} />
+          </label>
+          {(editingSaved?.plan?.rules ?? []).filter((rule) => rule.compile_status === 'invalid').map((rule, index) => <p key={index}>{rule.natural_language}：{rule.compile_error}</p>)}
+          {developerMode && form.id && (() => {
+            const saved = templateItems.find((template) => template.id === form.id);
+            return <TemplateDebug title="已保存的规则编译结果" data={saved ? {
+              templateId: saved.id, version: saved.version, body: saved.body,
+              status: saved.compilationStatus, error: saved.compilationError,
+              rules: saved.plan?.rules ?? [], variants: saved.plan?.variants ?? []
+            } : null} />;
+          })()}
+          <div className="template-editor-footer">
+            <span role="status">{message || (editingSaved?.compilationStatus === 'pending' ? (compilationInProgress(editingSaved) ? '已保存，正在分析规则…' : '已保存，等待分析规则…')
+              : editingSaved?.compilationStatus === 'failed' ? `已保存版本 ${editingSaved.version} · 规则分析失败${editingSaved.compilationError ? `，${editingSaved.compilationError}` : '。'}`
+              : editingSaved?.compilationStatus === 'compiled' ? `已保存版本 ${editingSaved.version} · 规则分析完成` : '')}</span>
+            {editingSaved?.compilationStatus === 'failed' && <button className="quiet-button compact" type="button" onClick={() => void retryCompilation(editingSaved.id)}>重试规则分析</button>}
+            <div className="template-editor-actions">
+              {form.id && <button className="danger-action compact" type="button" disabled={templateSavePending} onClick={() => void archiveTemplate()}>{archiveCandidate === form.id ? '确认删除' : '删除模板'}</button>}
+              <button className="primary-action compact" type="submit" disabled={templateSavePending}>{templateSavePending ? '正在保存…' : form.id ? '保存新版本' : '创建模板'}</button>
+            </div>
+          </div>
         </form></>}
       </div>
-      {previewTemplate && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setPreviewTemplate(null); }}><section className="template-preview-dialog" role="dialog" aria-modal="true" aria-labelledby="template-preview-title"><header><div><span className="dialog-icon"><WandSparkles size={16} /></span><div><h2 id="template-preview-title">{previewTemplate.name}</h2><p>{previewTemplate.category} · 版本 {previewTemplate.version}</p></div></div><IconButton label="关闭模板预览" onClick={() => setPreviewTemplate(null)}><X size={15} /></IconButton></header><div className="template-preview-content">{previewTemplate.exampleImage && <img className="template-preview-hero" src={previewTemplate.exampleImage} alt={`${previewTemplate.name} 示例图片`} />}<div className="template-preview-meta"><span className="template-preview-category">{previewTemplate.category}</span><span>版本 {previewTemplate.version}</span></div><p className="template-preview-description">{previewTemplate.description || '暂无描述'}</p><div className="template-preview-body"><strong>{previewTemplate.plan ? '方案指令' : '模板正文'}</strong><pre>{composeGenerationPrompt({ templateBody: previewTemplate.body, plan: previewTemplate.plan, userInstruction: '' })}</pre></div></div><footer><button className="quiet-button" type="button" onClick={() => setPreviewTemplate(null)}>关闭</button><button className="primary-action compact" type="button" onClick={() => { selectTemplate(previewTemplate); setPreviewTemplate(null); }}>编辑模板</button></footer></section></div>}
+      {previewTemplate && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setPreviewTemplate(null); }}><section className="template-preview-dialog" role="dialog" aria-modal="true" aria-labelledby="template-preview-title"><header><div><span className="dialog-icon"><WandSparkles size={16} /></span><div><h2 id="template-preview-title">{previewTemplate.name}</h2><p>版本 {previewTemplate.version}</p></div></div><IconButton label="关闭模板预览" onClick={() => setPreviewTemplate(null)}><X size={15} /></IconButton></header><div className="template-preview-content">{previewTemplate.exampleImage && <img className="template-preview-hero" src={previewTemplate.exampleImage} alt={`${previewTemplate.name} 示例图片`} />}{previewTemplate.description && <p className="template-preview-description">{previewTemplate.description}</p>}<div className="template-preview-body"><strong>规则</strong><pre>{previewTemplate.plan && !previewTemplate.plan.useTemplateBody ? formatRetouchPlan(previewTemplate.plan) : previewTemplate.body}</pre></div></div><footer><button className="quiet-button" type="button" onClick={() => setPreviewTemplate(null)}>关闭</button><button className="primary-action compact" type="button" onClick={() => { selectTemplate(previewTemplate); setPreviewTemplate(null); }}>编辑模板</button></footer></section></div>}
     </div>
   );
 }
@@ -8144,7 +8498,8 @@ export function App(): React.JSX.Element {
   const loadedCatalogCount = useRef(0);
   const loadedCatalogIds = useRef(new Set<string>());
   const catalogRefreshInFlight = useRef(false);
-  const groupedBrowse = photoFilters.groupBy.length > 0;
+  const groupedBrowse = useRef(false);
+  useLayoutEffect(() => { groupedBrowse.current = photoFilters.groupBy.length > 0; }, [photoFilters.groupBy]);
 
   useEffect(() => {
     applyCatalogFileNameAlignment(catalogFileNameCentered());
@@ -8301,7 +8656,7 @@ export function App(): React.JSX.Element {
           setViewerPhoto((current) => current ? nextPhotos[0]! : null);
           setViewerResultId(undefined);
           setViewerOptions({});
-          if (!groupedBrowse) viewerPaging.current = {
+          if (!groupedBrowse.current) viewerPaging.current = {
             input: { ...catalogFilterInput, folderId: folderIds.length ? null : folderId, folderIds,
               tagId: selectedTagId, albumId: selectedAlbumId, smartCollection: selectedSmartCollection,
               favoriteOnly, sortBy, ...(sortDirection ? { sortDirection } : {}), query: searchQuery, workflow: true },
@@ -8357,7 +8712,7 @@ export function App(): React.JSX.Element {
       if (request === catalogRequest.current) catalogRefreshInFlight.current = false;
       if (request === catalogRequest.current && !catalogPagePending.current) setLoadingMore(false);
     }
-  }, [favoriteOnly, catalogFilterInput, searchQuery, selectedAlbumId, selectedFolderId, selectedFolderIds, selectedSmartCollection, selectedTagId, sortBy, sortDirection, selectionScope, groupedBrowse, setNavigationNotice]);
+  }, [favoriteOnly, catalogFilterInput, searchQuery, selectedAlbumId, selectedFolderId, selectedFolderIds, selectedSmartCollection, selectedTagId, sortBy, sortDirection, selectionScope, setNavigationNotice]);
 
   useEffect(() => {
     if (!sessionReady) return;
@@ -9025,14 +9380,25 @@ export function App(): React.JSX.Element {
       if (report.status !== 'completed') setNavigationNotice(report.rolledBack ? '拖放操作失败，文件已恢复到原位置。' : `拖放操作未能完整恢复，请记录操作号 ${report.operationId}。`);
       else if ('copied' in report) setNavigationNotice(`已复制 ${report.copied} 张照片${companions.files.length ? `；另有 ${companions.files.length} 个 RAW/JPEG/XMP 关联文件未复制` : ''}。`);
       else setNavigationNotice(`已移动 ${report.moved} 张照片${report.skipped ? `，${report.skipped} 张原本就在目标文件夹` : ''}${companions.files.length ? `；另有 ${companions.files.length} 个 RAW/JPEG/XMP 关联文件未移动` : ''}。`);
-      await refreshCatalog();
+      void refreshCatalog(selectedFolderId, true, false);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       setNavigationNotice(message.includes('TARGET_FOLDER_NOT_FOUND') ? '目标文件夹已变化，请刷新图库后重试。' : message.includes('ASSET_HAS_ACTIVE_TASKS') ? '所选照片有正在运行的任务，完成后再移动。' : message.includes('EACCES') || message.includes('EPERM') ? '无法写入目标文件夹，请检查磁盘权限。' : `拖放操作失败：${message.replace(/^Error invoking remote method [^:]+: /u, '').slice(0, 120)}`);
     }
   };
 
-  const navigationPanel = <Sidebar folders={catalogFolders} albums={catalogAlbums} smartCollections={catalogSmartCollections} totalCount={catalogTotal} selectedFolderId={selectedFolderId} selectedFolderIds={selectedFolderIds} selectedAlbumId={selectedAlbumId} selectedSmartCollection={selectedSmartCollection} allPhotosSelected={!selectedFolderId && !selectedAlbumId && !selectedSmartCollection && !selectedTagId && !favoriteOnly && !searchDraft.trim() && photoFilters.mediaType === 'all' && !photoFilters.minimumRating && photoFilters.flags.length === 0 && photoFilters.colors.length === 0} tags={catalogTags} selectedTagId={selectedTagId} navigationLoading={navigationLoading} onSelectFolder={workspaceProps.onSelectFolder} onSelectFolders={workspaceProps.onSelectFolders} onSelectAlbum={workspaceProps.onSelectAlbum} onSelectSmartCollection={workspaceProps.onSelectSmartCollection} onSelectAllPhotos={() => { workspaceProps.onSelectFolder(null); setSelectedTagId(null); setFavoriteOnly(false); setSearchDraft(''); setSearchQuery(''); setPhotoFilters((current) => ({ ...current, mediaType: 'all', minimumRating: null, flags: [], colors: [] })); }} onRefreshAlbums={refreshCatalog} onImportFolders={importFolders} onRelinkFolder={relinkFolder} onSynchronizeFolder={synchronizeFolder} onSyncXmp={syncFolderXmp} onStartSmartAnalysis={(text) => workspaceProps.onStartSmartAnalysis?.(text)} onRevealFolder={revealFolder} onUnregisterFolder={unregisterFromNavigation} onTrashFolders={trashFoldersFromNavigation} onMoveFolder={moveFolder} onDropAssets={dropAssetsFromNavigation} onImportExternalMedia={async (paths, folderId) => importExternalMedia(paths, folderId)} onSelectTag={setSelectedTagId} isDemo={isDemo} />;
+  const updateSmartCollection = (id: string, collection: CatalogSmartCollection | null) => {
+    smartCollectionsRequest.current += 1;
+    setCatalogSmartCollections((current) => {
+      if (!collection) return current.filter((item) => item.id !== id);
+      return current.some((item) => item.id === id)
+        ? current.map((item) => item.id === id ? collection : item)
+        : [...current, collection];
+    });
+    if (collection && id === selectedSmartCollection) void refreshCatalog(undefined, true, false);
+  };
+
+  const navigationPanel = <Sidebar folders={catalogFolders} albums={catalogAlbums} smartCollections={catalogSmartCollections} totalCount={catalogTotal} selectedFolderId={selectedFolderId} selectedFolderIds={selectedFolderIds} selectedAlbumId={selectedAlbumId} selectedSmartCollection={selectedSmartCollection} allPhotosSelected={!selectedFolderId && !selectedAlbumId && !selectedSmartCollection && !selectedTagId && !favoriteOnly && !searchDraft.trim() && photoFilters.mediaType === 'all' && !photoFilters.minimumRating && photoFilters.flags.length === 0 && photoFilters.colors.length === 0} tags={catalogTags} selectedTagId={selectedTagId} navigationLoading={navigationLoading} onSelectFolder={workspaceProps.onSelectFolder} onSelectFolders={workspaceProps.onSelectFolders} onSelectAlbum={workspaceProps.onSelectAlbum} onSelectSmartCollection={workspaceProps.onSelectSmartCollection} onSmartCollectionChanged={updateSmartCollection} onSelectAllPhotos={() => { workspaceProps.onSelectFolder(null); setSelectedTagId(null); setFavoriteOnly(false); setSearchDraft(''); setSearchQuery(''); setPhotoFilters((current) => ({ ...current, mediaType: 'all', minimumRating: null, flags: [], colors: [] })); }} onRefreshAlbums={refreshCatalog} onFolderChanged={(folder, previousId) => setCatalogFolders((current) => [...current.filter((item) => item.id !== folder.id && item.id !== previousId), folder])} onImportFolders={importFolders} onRelinkFolder={relinkFolder} onSynchronizeFolder={synchronizeFolder} onSyncXmp={syncFolderXmp} onStartSmartAnalysis={(text) => workspaceProps.onStartSmartAnalysis?.(text)} onRevealFolder={revealFolder} onUnregisterFolder={unregisterFromNavigation} onTrashFolders={trashFoldersFromNavigation} onMoveFolder={moveFolder} onDropAssets={dropAssetsFromNavigation} onImportExternalMedia={async (paths, folderId) => importExternalMedia(paths, folderId)} onSelectTag={setSelectedTagId} isDemo={isDemo} />;
   const renderDockPanel = (panel: DockPanelId) => {
     if (panel === 'navigation') return navigationPanel;
     if (panel === 'agent') return <AgentDockPanel selectedIds={contextSelectedIds} photos={contextPhotos} launchRequest={agentLaunchRequest} onOpenResult={(result, results, assetIds) => { void openViewer(result.assetId, assetIds, { resultId: result.id, results }); }} onOpenAsset={(assetId, assetIds) => { void openViewer(assetId, assetIds); }} onClose={() => hideDockPanel('agent')} onCollapse={() => setPanelVisibility((current) => ({ ...current, [dockGroups.left.includes('agent') ? 'left' : 'right']: false }))} onMove={() => moveDockPanel('agent', 'right', 'details')} />;

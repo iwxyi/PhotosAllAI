@@ -112,6 +112,29 @@ describe('folder workflow matching', () => {
     } finally { catalog.close(); }
   });
 
+  it('keeps indexed pagination when the configured workflow matches no photos', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'photo-workflow-unmatched-')); roots.push(root);
+    const source = path.join(root, 'photos');
+    await mkdir(source);
+    await Promise.all(['one.jpg', 'two.jpg'].map((name) => writeFile(path.join(source, name), 'fixture')));
+    const catalog = new CatalogService(path.join(root, 'catalog.sqlite'));
+    const service = new FileWorkflowService(path.join(root, 'config.json'), catalog);
+    try {
+      await catalog.importFolders([source]);
+      const projected = vi.spyOn(catalog, 'listWorkflowSourcePage');
+      const first = await service.page({ sortBy: 'fileName', limit: 1 }, config());
+      expect(first.workflowStatus).toEqual({ enabled: true, matched: 0, unmatched: 2, conflicts: 0 });
+      expect(first.items.map(({ fileName }) => fileName)).toEqual(['one.jpg']);
+      const next = await service.page({ sortBy: 'fileName', limit: 1, cursor: first.nextCursor }, config());
+      expect(next.items.map(({ fileName }) => fileName)).toEqual(['two.jpg']);
+      expect(next.totalCount).toBe(2);
+      expect(projected).not.toHaveBeenCalled();
+    } finally {
+      await service.stop();
+      catalog.close();
+    }
+  });
+
   it('shares one expensive workflow projection between concurrent directional page requests', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'photo-workflow-concurrent-')); roots.push(root);
     const source = path.join(root, 'photos');
@@ -123,7 +146,8 @@ describe('folder workflow matching', () => {
       const service = new FileWorkflowService(path.join(root, 'config.json'), catalog);
       await service.save(config());
       const anchor = catalog.listAssetPage({ sortBy: 'fileName', offset: 70, limit: 1 }).items[0]!;
-      const listPage = vi.spyOn(catalog, 'listAssetPage');
+      const members = vi.spyOn(catalog, 'listWorkflowMemberPage');
+      const projected = vi.spyOn(catalog, 'listWorkflowSourcePage');
       const cursor = { id: anchor.id, modifiedAt: anchor.modifiedAt, sortValue: anchor.fileName };
       const [before, after] = await Promise.all([
         service.page({ sortBy: 'fileName', limit: 20, cursor, cursorDirection: 'before' }),
@@ -133,18 +157,18 @@ describe('folder workflow matching', () => {
       expect(after.items).toHaveLength(20);
       expect(before.totalCount).toBe(80);
       expect(after.totalCount).toBe(80);
-      // One projection reads the two 160-asset passes in bounded DB pages.
-      expect(listPage).toHaveBeenCalledTimes(2);
+      expect(members).toHaveBeenCalledTimes(1);
+      expect(projected).toHaveBeenCalledTimes(1);
       const additional = await service.page({ sortBy: 'fileName', limit: 20, cursor: after.nextCursor });
       expect(additional.items).toHaveLength(20);
-      expect(listPage).toHaveBeenCalledTimes(2);
+      expect(projected).toHaveBeenCalledTimes(1);
       catalog.updateMetadata({ assetIds: [after.items[0]!.id], rating: 5 });
       const changedRating = await service.page({ sortBy: 'fileName', limit: 20 });
       expect(changedRating.totalCount).toBe(80);
-      expect(listPage).toHaveBeenCalledTimes(3);
+      expect(projected).toHaveBeenCalledTimes(2);
       const reordered = await service.page({ sortBy: 'fileName', sortDirection: 'desc', limit: 20 });
       expect(reordered.totalCount).toBe(80);
-      expect(listPage).toHaveBeenCalledTimes(4);
+      expect(projected).toHaveBeenCalledTimes(3);
       const first = await service.page({ sortBy: 'fileName', limit: 5 });
       const nearStart = first.items[1]!;
       const beforeNearStart = { sortBy: 'fileName', limit: 20, cursor: { id: nearStart.id, modifiedAt: nearStart.modifiedAt }, cursorDirection: 'before' } as const;

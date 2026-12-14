@@ -52,6 +52,11 @@ const api: DesktopApi = {
   getAppInfo: () => ipcRenderer.invoke('app.info.v1') as ReturnType<DesktopApi['getAppInfo']>,
   getAppSettings: () => ipcRenderer.invoke('app.settings.get.v1') as ReturnType<DesktopApi['getAppSettings']>,
   saveAppSettings: (input) => ipcRenderer.invoke('app.settings.save.v1', input) as ReturnType<DesktopApi['saveAppSettings']>,
+  onDeveloperModeChanged: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, enabled: boolean) => listener(enabled);
+    ipcRenderer.on('app.developer-mode.changed.v1', handler);
+    return () => ipcRenderer.removeListener('app.developer-mode.changed.v1', handler);
+  },
   getDiagnosticSnapshot: () => ipcRenderer.invoke('app.diagnostics.v1') as ReturnType<DesktopApi['getDiagnosticSnapshot']>,
   exportDiagnosticSnapshot: () => ipcRenderer.invoke('app.diagnostics.export.v1') as ReturnType<DesktopApi['exportDiagnosticSnapshot']>,
   runLibraryIntegrityCheck: () => ipcRenderer.invoke('app.integrity.scan.v1') as ReturnType<DesktopApi['runLibraryIntegrityCheck']>,
@@ -72,6 +77,11 @@ const api: DesktopApi = {
     ipcRenderer.invoke('catalog.assets.page.v1', input, diagnosticId) as ReturnType<DesktopApi['listCatalogAssetPage']>,
   listCatalogFolders: (input) =>
     ipcRenderer.invoke('catalog.folders.list.v1', input) as ReturnType<DesktopApi['listCatalogFolders']>,
+  onCatalogFolderNavigationChanged: (listener) => {
+    const handler = () => listener();
+    ipcRenderer.on('catalog.folders.navigation.changed.v1', handler);
+    return () => ipcRenderer.removeListener('catalog.folders.navigation.changed.v1', handler);
+  },
   listCatalogFolderNavigation: (input) =>
     ipcRenderer.invoke('catalog.folders.navigation.v1', input) as ReturnType<DesktopApi['listCatalogFolderNavigation']>,
   listCatalogTags: () =>
@@ -200,12 +210,19 @@ const api: DesktopApi = {
     ipcRenderer.invoke('templates.list.v1') as ReturnType<DesktopApi['listPromptTemplates']>,
   getPromptTemplate: (templateId) =>
     ipcRenderer.invoke('templates.get.v1', templateId) as ReturnType<DesktopApi['getPromptTemplate']>,
+  planGenerationShots: (input) =>
+    ipcRenderer.invoke('generation.shots.plan.v1', input) as ReturnType<DesktopApi['planGenerationShots']>,
   savePromptTemplate: (input) =>
     ipcRenderer.invoke('templates.save.v1', input) as ReturnType<DesktopApi['savePromptTemplate']>,
   archivePromptTemplate: (templateId) =>
     ipcRenderer.invoke('templates.archive.v1', templateId) as ReturnType<DesktopApi['archivePromptTemplate']>,
-  movePromptTemplateCategory: (input) =>
-    ipcRenderer.invoke('templates.category.move.v1', input) as ReturnType<DesktopApi['movePromptTemplateCategory']>,
+  resumeTemplateCompilation: () => ipcRenderer.invoke('templates.compile.resume.v1') as Promise<void>,
+  retryTemplateCompilation: (templateId) => ipcRenderer.invoke('templates.compile.retry.v1', templateId) as Promise<void>,
+  onTemplateCompilationChanged: (listener) => {
+    const handler = (_event: unknown, active: Parameters<typeof listener>[0]) => listener(active);
+    ipcRenderer.on('templates.compilation.changed.v1', handler);
+    return () => ipcRenderer.removeListener('templates.compilation.changed.v1', handler);
+  },
   listAnalysisRevisions: (assetId) =>
     ipcRenderer.invoke('analysis.list.v1', { assetId }) as ReturnType<DesktopApi['listAnalysisRevisions']>,
   listGenerationResults: (assetId) =>
@@ -214,6 +231,8 @@ const api: DesktopApi = {
     ipcRenderer.invoke('generation.family.list.v1', { assetId }) as ReturnType<DesktopApi['listGenerationFamily']>,
   listGenerationFamilyPage: (assetIds) =>
     ipcRenderer.invoke('generation.family.page.v1', assetIds) as ReturnType<DesktopApi['listGenerationFamilyPage']>,
+  listGenerationCardSummaries: (assetIds) =>
+    ipcRenderer.invoke('generation.cards.page.v1', assetIds) as ReturnType<DesktopApi['listGenerationCardSummaries']>,
   countGenerationFamilies: (assetIds) =>
     ipcRenderer.invoke('generation.family.counts.v1', assetIds) as ReturnType<DesktopApi['countGenerationFamilies']>,
   listGenerationResultsPage: (assetIds) =>

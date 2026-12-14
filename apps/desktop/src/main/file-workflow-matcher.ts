@@ -6,13 +6,12 @@ export type WorkflowMatch = { id: string; group: string | null; key: string; sta
 
 // This function is self-contained because its source also runs in a disposable worker.
 export function matchWorkflowFiles(files: WorkflowMatchFile[]): WorkflowMatch[] {
-  const compiled = new Map<string, { step: FileWorkflowPreset['steps'][number]; regex: RegExp; index: number }[]>();
+  const compiled = new Map<FileWorkflowPreset, { step: FileWorkflowPreset['steps'][number]; regex: RegExp; index: number }[]>();
   return files.map((file) => {
-    const cacheKey = JSON.stringify(file.preset);
-    let steps = compiled.get(cacheKey);
+    let steps = compiled.get(file.preset);
     if (!steps) {
       steps = file.preset.steps.map((step, index) => ({ step, index, regex: new RegExp(step.pattern, step.ignoreCase ? 'iu' : 'u') }));
-      compiled.set(cacheKey, steps);
+      compiled.set(file.preset, steps);
     }
     const hits = steps.flatMap(({ step, regex, index }) => {
       const result = regex.exec(file[step.field]);

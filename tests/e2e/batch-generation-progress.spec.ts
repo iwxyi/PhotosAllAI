@@ -10,6 +10,7 @@ let page: Page;
 let server: Server;
 let root: string;
 let fail = true;
+let assetAId: string;
 const requests: Array<Record<string, unknown>> = [];
 
 test.beforeAll(async () => {
@@ -28,6 +29,30 @@ test.beforeAll(async () => {
       const body = JSON.parse(Buffer.concat(chunks).toString() || '{}') as Record<string, unknown>;
       requests.push(body);
       setTimeout(() => {
+        if (req.url === '/chat/completions') {
+          const messages = body.messages as Array<{ role: string; content: unknown }>;
+          const content = Array.isArray(messages.at(-1)?.content) ? {
+            schemaVersion: '1.0', summary: '人像有明亮天空', report: '天空高光偏亮',
+            facts: {
+              schema_version: 1, subjects: [{ type: 'person', bbox: null, area_ratio: 0.5, attrs: {} }],
+              regions: { sky: { present: true, bbox: null, overexposed_ratio: 0.5, cloud_ratio: null }, background: null, face: null },
+              global: { underexposed: false, ev_estimate: null, color_cast: null }, labels: ['天空过曝'], description: '有天空的人像'
+            },
+            quality: { overallScore: 80, issues: [] }, adjustments: { global: [], local: [] }, generativeActions: [],
+            catalog: { shortDescription: '人像', longDescription: '', scenes: [], subjects: [], objects: [], mood: [], colors: [], keywords: [] },
+            generationRecommendation: { recommended: true, templateId: null, reason: '压低高光' }
+          } : {
+            condition: { op: 'cmp', field: 'regions.sky.overexposed_ratio', cmp: '>', value: 0.3 },
+            actions: [
+              { type: 'select_variant', variant: '高光修复' },
+              { type: 'set_slot', slot: '天空处理', value: '压低偏亮天空的高光' },
+              { type: 'set_param', target: 'aspect_ratio', value: '3:4' }
+            ]
+          };
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(content) } }] }));
+          return;
+        }
         if (req.url !== '/nano-banana/images') { res.writeHead(404); res.end('{}'); return; }
         if (fail && String(body.prompt).includes('FAIL_TEST')) {
           res.writeHead(400, { 'content-type': 'application/json' });
@@ -42,6 +67,7 @@ test.beforeAll(async () => {
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const catalog = new CatalogService(path.join(library, 'catalog.sqlite'));
   await catalog.importFolders([source]);
+  assetAId = catalog.listAssets().find((asset) => asset.fileName === 'A.jpg')!.id;
   catalog.close();
   app = await electron.launch({ args: [path.resolve('apps/desktop/out/main/index.js')], env: { ...process.env, PHOTOALLISAI_USER_DATA: userData } });
   page = await app.firstWindow();
@@ -444,11 +470,16 @@ test('adds a text-to-image item to the batch queue and lists its results in the 
   const compactLayout = await item.evaluate((element) => {
     const strip = element.querySelector('.batch-reference-strip')!.getBoundingClientRect();
     const prompt = element.querySelector('.batch-item-settings')!.getBoundingClientRect();
-    return { stripWidth: strip.width, gap: prompt.left - strip.right };
+    const workspaceWidth = element.closest('.workflow-main')!.clientWidth;
+    return { stripWidth: strip.width, gap: prompt.left - strip.right, below: prompt.top >= strip.bottom, workspaceWidth };
   });
-  expect(compactLayout.stripWidth).toBeLessThan(100);
-  expect(compactLayout.gap).toBeGreaterThanOrEqual(0);
-  expect(compactLayout.gap).toBeLessThan(20);
+  if (compactLayout.workspaceWidth <= 520) {
+    expect(compactLayout.below).toBe(true);
+  } else {
+    expect(compactLayout.stripWidth).toBeLessThan(100);
+    expect(compactLayout.gap).toBeGreaterThanOrEqual(0);
+    expect(compactLayout.gap).toBeLessThan(20);
+  }
   await item.getByRole('textbox').fill('雨夜街头，霓虹倒映在湿润路面，电影感构图');
   await page.getByLabel('批次整体提示词').fill('高品质电影概念图');
   await page.getByLabel('默认生成数量').fill('2');
@@ -484,11 +515,16 @@ test('adds ordered reference images to a folder generation item', async () => {
   const referenceLayout = await item.evaluate((element) => {
     const strip = element.querySelector('.batch-reference-strip')!.getBoundingClientRect();
     const prompt = element.querySelector('.batch-item-settings')!.getBoundingClientRect();
-    return { stripWidth: strip.width, itemWidth: element.getBoundingClientRect().width, gap: prompt.left - strip.right };
+    const workspaceWidth = element.closest('.workflow-main')!.clientWidth;
+    return { stripWidth: strip.width, itemWidth: element.getBoundingClientRect().width, gap: prompt.left - strip.right, below: prompt.top >= strip.bottom, workspaceWidth };
   });
   expect(referenceLayout.stripWidth).toBeGreaterThan(200);
-  expect(referenceLayout.stripWidth).toBeLessThan(referenceLayout.itemWidth / 2);
-  expect(referenceLayout.gap).toBeLessThan(20);
+  if (referenceLayout.workspaceWidth <= 520) {
+    expect(referenceLayout.below).toBe(true);
+  } else {
+    expect(referenceLayout.stripWidth).toBeLessThan(referenceLayout.itemWidth / 2);
+    expect(referenceLayout.gap).toBeLessThan(20);
+  }
   await item.locator('.batch-reference').nth(1).dragTo(item.locator('.batch-reference').first());
   await expect(item.locator('.batch-reference').first().getByRole('button', { name: '查看B.jpg' })).toBeVisible();
   await item.getByRole('textbox', { name: '生图提示词' }).fill('把两张参考照片融合为一张');
@@ -501,4 +537,111 @@ test('adds ordered reference images to a folder generation item', async () => {
   expect((task?.payload.inputSources as Array<{ assetId: string }>).map((source) => names.find(([id]) => id === source.assetId)?.[1])).toEqual(['B.jpg', 'A.jpg']);
   expect(requests.at(-1)?.action).toBe('edit');
   expect((requests.at(-1)?.image_urls as unknown[]).length).toBe(2);
+});
+
+
+test('generates the first portrait then references it for distinct remaining poses', async () => {
+  test.setTimeout(60_000);
+  fail = false;
+  const batchTab = page.getByRole('tab', { name: '图片生成', exact: true });
+  if (!await batchTab.count()) {
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('No fixture server');
+    await page.evaluate(async (baseUrl) => {
+      await window.desktopApi.saveProviderProfile({ name: 'ACE Fixture', kind: 'acedata-nano-banana', purpose: 'generation', baseUrl, modelId: 'nano-banana-pro', apiKey: 'fixture-key', enabled: true, isDefault: true, requestTimeoutMs: 30_000, retryCount: 0, customHeaders: {} });
+    }, `http://127.0.0.1:${address.port}`);
+    await page.reload();
+    const folderId = await page.evaluate(async () => (await window.desktopApi.listCatalogFolders())[0]!.id);
+    await page.locator(`[data-folder-id="${folderId}"]`).click();
+    await page.getByRole('button', { name: 'AI', exact: true }).click();
+    await page.getByRole('button', { name: '打开批量修图' }).click();
+  } else await batchTab.click();
+  await page.getByRole('button', { name: '添加生图队列项', exact: true }).click();
+  const item = page.locator('[data-prompt-generation-item]').last();
+  const previousRequests = requests.length;
+  await page.getByLabel('批次整体提示词').fill('自然光摄影，生成2张，4:3。');
+  await item.getByRole('textbox', { name: '生图提示词' }).fill('同一位模特坐在青草地上，生成3张不同动作，3:4。');
+  await expect(item.getByRole('spinbutton', { name: '张数' })).toHaveValue('3');
+  await expect(item.getByRole('combobox', { name: '比例' })).toHaveValue('3:4');
+  await expect(item.getByRole('checkbox', { name: '同一人物' })).toBeChecked();
+  const run = item.getByRole('button', { name: '运行生图项' });
+  await run.click();
+  await expect(item.locator('.batch-candidate')).toHaveCount(1, { timeout: 25_000 });
+  await item.getByRole('combobox', { name: '人物参考' }).selectOption({ label: '结果 1' });
+  await run.click();
+  await expect(item.locator('.batch-candidate')).toHaveCount(3, { timeout: 25_000 });
+  const calls = requests.slice(previousRequests).filter((request) => String(request.prompt).includes('坐在青草地上'));
+  expect(calls.map((request) => request.action)).toEqual(['generate', 'edit', 'edit']);
+  expect(calls.every((request) => request.count === 1 && request.aspect_ratio === '3:4')).toBe(true);
+  expect(calls[1]?.image_urls).toEqual(calls[2]?.image_urls);
+  expect(calls[1]?.prompt).not.toEqual(calls[2]?.prompt);
+});
+
+
+test('compiles a template rule, reuses photo facts and queues the confirmed snapshot', async () => {
+  test.setTimeout(60_000);
+  fail = false;
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('No fixture server');
+  const template = await page.evaluate(async ({ baseUrl, assetId }) => {
+    const generationProfiles = await window.desktopApi.listProviderProfiles();
+    if (!generationProfiles.some((profile) => profile.purpose === 'generation')) {
+      await window.desktopApi.saveProviderProfile({
+        name: 'ACE Fixture', kind: 'acedata-nano-banana', purpose: 'generation', baseUrl,
+        modelId: 'nano-banana-pro', apiKey: 'fixture-key', enabled: true, isDefault: true, requestTimeoutMs: 30_000, retryCount: 0, customHeaders: {}
+      });
+    }
+    const vision = await window.desktopApi.saveProviderProfile({
+      name: 'Template compiler fixture', kind: 'openai-compatible', purpose: 'vision', baseUrl,
+      modelId: 'vision-fixture', apiKey: 'fixture-key', enabled: true, isDefault: true, requestTimeoutMs: 30_000, retryCount: 0, customHeaders: {}
+    });
+    await window.desktopApi.enqueueTask({ kind: 'analysis', assetId, payload: { providerProfileId: vision.id, mode: 'full' } });
+    const saved = await window.desktopApi.savePromptTemplate({
+      name: '天空高光规则测试', description: '验证现有分析可驱动处理计划', body: '保留人像。',
+      plan: {
+        goal: '改善户外人像', allowedChanges: '', preserve: '', review: '', useTemplateBody: true,
+        variants: [{ name: '高光修复', body: '使用户外高光修复方案，{{天空处理}}。' }],
+        rules: [{ natural_language: '天空过曝超过三成时，使用高光修复变体，把天空处理设为压低天空高光，输出比例为3:4', compile_status: 'draft' }]
+      }
+    });
+    return { id: saved.id, assetId };
+  }, { baseUrl: `http://127.0.0.1:${address.port}`, assetId: assetAId });
+  await expect.poll(() => page.evaluate(async (id) => (await window.desktopApi.listPromptTemplates()).find((item) => item.id === id)?.compilationStatus, template.id)).toBe('compiled');
+  await expect.poll(() => page.evaluate(async (assetId) => (await window.desktopApi.listAnalysisRevisions(assetId))[0]?.result.facts?.regions.sky?.overexposed_ratio, template.assetId)).toBe(0.5);
+  const compilerRequests = requests.filter((request) => Array.isArray(request.messages)).length;
+  await page.reload();
+  const batchTab = page.getByRole('tab', { name: '图片生成', exact: true });
+  if (await batchTab.count()) await batchTab.click();
+  if (!await page.locator(`[data-workflow-asset-id="${assetAId}"]`).count()) {
+    await page.getByRole('tab', { name: '图库', exact: true }).click();
+    const folderId = await page.evaluate(async () => (await window.desktopApi.listCatalogFolders())[0]!.id);
+    await page.locator(`[data-folder-id="${folderId}"]`).click();
+    await page.locator(`.catalog-card[data-asset-id="${assetAId}"]`).dblclick();
+    await page.getByRole('button', { name: '添加到 AI 修图', exact: true }).click();
+    await page.keyboard.press('Escape');
+    await page.getByRole('button', { name: '打开批量修图' }).click();
+  }
+  await page.getByRole('button', { name: '插入提示词模板' }).click();
+  await page.getByRole('checkbox', { name: /天空高光规则测试/ }).check();
+  await page.keyboard.press('Escape');
+  await page.getByLabel('批次整体提示词').fill('保留批次暖色调');
+  await page.getByRole('textbox', { name: 'A.jpg 本图补充要求' }).fill('本图保留发丝');
+  await page.getByRole('button', { name: '运行 A.jpg' }).click();
+  const plan = page.getByRole('dialog', { name: '处理计划' });
+  await expect(plan).toContainText('天空过曝超过三成时');
+  await expect(plan).toContainText('使用变体 · 高光修复');
+  await expect(plan).toContainText('天空处理 · 压低偏亮天空的高光（来自规则）');
+  await expect(plan.getByRole('combobox', { name: '计划输出比例' })).toHaveValue('3:4');
+  await plan.getByRole('combobox', { name: '计划输出比例' }).selectOption('4:3');
+  await plan.getByText('最终提示词', { exact: true }).click();
+  const finalPrompt = await plan.getByRole('textbox').inputValue();
+  expect(finalPrompt).toContain('使用户外高光修复方案，压低偏亮天空的高光');
+  expect(finalPrompt).toContain('保留批次暖色调');
+  expect(finalPrompt).toContain('本图保留发丝');
+  await plan.getByRole('textbox').fill(`${finalPrompt}\n手动确认保留天空细节`);
+  const beforeSubmit = requests.length;
+  await plan.getByRole('button', { name: '确认入队' }).click();
+  await expect(plan).toBeHidden();
+  await expect.poll(() => requests.slice(beforeSubmit).some((request) => String(request.prompt).includes('手动确认保留天空细节') && request.aspect_ratio === '4:3')).toBe(true);
+  expect(requests.filter((request) => Array.isArray(request.messages))).toHaveLength(compilerRequests);
 });

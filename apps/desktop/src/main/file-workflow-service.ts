@@ -69,19 +69,6 @@ export class FileWorkflowService {
     return operation;
   }
 
-  async #all(input: ListCatalogAssetsInput): Promise<CatalogAsset[]> {
-    const result: CatalogAsset[] = [];
-    let cursor = null;
-    do {
-      this.#shutdown.signal.throwIfAborted();
-      const page: CatalogAssetPage = this.#catalog.listAssetPage({ ...input, cursor, cursorDirection: 'after', limit: 500, workflow: false, deferTotalCount: false });
-      result.push(...page.items);
-      cursor = page.nextCursor;
-      if (cursor) await setImmediate();
-    } while (cursor);
-    return result;
-  }
-
   async stop(): Promise<void> {
     this.#shutdown.abort();
     await Promise.allSettled(this.#activePages);
@@ -108,7 +95,7 @@ export class FileWorkflowService {
     if (input.assetIds || !input.workflow || (!config.defaultPresetId && !Object.keys(config.folders).length && !Object.keys(config.albums).length)) return this.#catalog.listAssetPage(input);
     const folders = input.folderId
       ? this.#catalog.listFolderAncestors(input.folderId, input.mergeRawPairs)
-      : this.#catalog.listFolders(input.mergeRawPairs);
+      : await this.#catalog.listFoldersInBackground(input.mergeRawPairs);
     // A disabled folder needs ordinary indexed paging unless a descendant
     // explicitly enables its own workflow. Avoid reading the entire catalog
     // and running the workflow matcher for these common small-folder views.
@@ -122,9 +109,15 @@ export class FileWorkflowService {
     const cacheKey = createHash('sha256').update(JSON.stringify([this.#catalog.catalogVersion(), config, cacheInput])).digest('hex');
     const cached = this.#catalog.readWorkflowProjectionPage(cacheKey, input);
     if (cached) return cached;
+    const membership = await this.#getMembership(config, folders, scope);
+    this.#shutdown.signal.throwIfAborted();
+    if (membership.entries.size === 0) {
+      return { ...this.#catalog.listAssetPage(input),
+        workflowStatus: { enabled: membership.enabled, matched: 0, unmatched: membership.count, conflicts: 0 } };
+    }
     let projection = this.#projectionInFlight.get(cacheKey);
     if (!projection) {
-      projection = this.#buildProjection(input, config, folders, scope).then(async (built) => {
+      projection = this.#buildProjection(input, membership).then(async (built) => {
         this.#shutdown.signal.throwIfAborted();
         const currentKey = createHash('sha256').update(JSON.stringify([this.#catalog.catalogVersion(), config, cacheInput])).digest('hex');
         if (currentKey === cacheKey) await this.#catalog.saveWorkflowProjection(cacheKey, built.items, built.status, this.#shutdown.signal);
@@ -155,50 +148,59 @@ export class FileWorkflowService {
   }
 
   async #collectMembership(config: FileWorkflowConfig, folders: CatalogFolder[], scope: FileWorkflowScope): Promise<WorkflowMembership> {
-    const assets = await this.#all(scope);
-    this.#shutdown.signal.throwIfAborted();
     const matches: WorkflowMatchFile[] = [];
     const folderIndex = new Map(folders.map((folder) => [folder.id, folder]));
-    const workflowByDirectory = new Map<string, ReturnType<typeof resolveFileWorkflow>>();
-    for (const asset of assets) {
-      const location = this.#catalog.workflowFileLocation(asset);
-      if (!location) continue;
-      // Find the nearest physical directory even when browsing all folders or an album.
-      const directory = location.ancestors.find((ancestor) => ancestor.relativePath === location.relativePath.slice(0, location.relativePath.lastIndexOf('/')));
-      const directoryId = directory?.id ?? asset.folderId;
-      let effective = workflowByDirectory.get(directoryId);
-      if (!effective) {
-        effective = resolveFileWorkflow(config, folders, directoryId, scope.albumId ?? null, folderIndex);
-        workflowByDirectory.set(directoryId, effective);
+    const workflowByDirectory = new Map<string, { preset: FileWorkflowPreset | null; prefix: string | undefined; owner: string | null }>();
+    let count = 0;
+    let cursor: CatalogAssetPage['nextCursor'] = null;
+    do {
+      this.#shutdown.signal.throwIfAborted();
+      const page = this.#catalog.listWorkflowMemberPage({ ...scope, cursor, limit: 500 });
+      count += page.items.length;
+      for (const asset of page.items) {
+        if (!asset.relativePath) continue;
+        const directoryKey = `${asset.folderId}\0${path.posix.dirname(asset.relativePath)}`;
+        let effective = workflowByDirectory.get(directoryKey);
+        if (!effective) {
+          const location = this.#catalog.workflowFileLocation(asset)!;
+          const directoryId = location.ancestors[1]?.id ?? asset.folderId;
+          const binding = resolveFileWorkflow(config, folders, directoryId, scope.albumId ?? null, folderIndex);
+          effective = { ...binding, prefix: location.ancestors.find((ancestor) => ancestor.id === binding.owner)?.relativePath };
+          workflowByDirectory.set(directoryKey, effective);
+        }
+        if (!effective.preset) continue;
+        const relativePath = effective.prefix ? asset.relativePath.slice(effective.prefix.length + 1) : asset.relativePath;
+        matches.push({ id: asset.id, relativePath, fileName: asset.fileName, namespace: `${asset.folderId}:${effective.owner ?? 'root'}`, preset: effective.preset });
       }
-      if (!effective.preset) continue;
-      const prefix = location.ancestors.find((ancestor) => ancestor.id === effective.owner)?.relativePath;
-      const relativePath = prefix ? location.relativePath.slice(prefix.length + 1) : location.relativePath;
-      matches.push({ id: asset.id, relativePath, fileName: asset.fileName, namespace: `${location.rootId}:${effective.owner ?? 'root'}`, preset: effective.preset });
-    }
+      cursor = page.nextCursor;
+      if (cursor) await setImmediate();
+    } while (cursor);
     const results = await matchWorkflowFilesIsolated(matches);
     this.#shutdown.signal.throwIfAborted();
-    const presetById = new Map(matches.map((file) => [file.id, file.preset]));
     const presets = new Map<string, FileWorkflowPreset>();
     const groups = new Map<string, WorkflowMatch[]>();
     const entries = new Map<string, WorkflowMatch>();
-    for (const result of results) {
+    for (const [index, result] of results.entries()) {
       if (result.group || result.conflict) entries.set(result.id, result);
       if (!result.group) continue;
       const group = groups.get(result.group) ?? [];
-      if (!group.length) presets.set(result.group, presetById.get(result.id)!);
+      if (!group.length) presets.set(result.group, matches[index]!.preset);
       group.push(result);
       groups.set(result.group, group);
     }
-    return { enabled: matches.length > 0, count: assets.length, entries, groups, presets };
+    return { enabled: matches.length > 0, count, entries, groups, presets };
   }
 
-  async #buildProjection(input: ListCatalogAssetsInput, config: FileWorkflowConfig, folders: CatalogFolder[], scope: FileWorkflowScope): Promise<{ items: CatalogAsset[]; status: NonNullable<CatalogAssetPage['workflowStatus']> }> {
-    const membership = await this.#getMembership(config, folders, scope);
-    const filtered = await this.#all({ ...input, cursor: null, offset: undefined });
-    if (!membership.enabled) {
-      return { items: filtered, status: { enabled: false, matched: 0, unmatched: membership.count, conflicts: 0 } };
-    }
+  async #buildProjection(input: ListCatalogAssetsInput, membership: WorkflowMembership): Promise<{ items: CatalogAsset[]; status: NonNullable<CatalogAssetPage['workflowStatus']> }> {
+    const filtered: CatalogAsset[] = [];
+    let cursor: CatalogAssetPage['nextCursor'] = null;
+    do {
+      this.#shutdown.signal.throwIfAborted();
+      const page = this.#catalog.listWorkflowSourcePage({ ...input, cursor, cursorDirection: 'after', offset: undefined, limit: 500 });
+      filtered.push(...page.items);
+      cursor = page.nextCursor;
+      if (cursor) await setImmediate();
+    } while (cursor);
     const byId = new Map(filtered.map((asset) => [asset.id, asset]));
     const neededGroups = new Set(filtered.flatMap((asset) => {
       const group = membership.entries.get(asset.id)?.group;

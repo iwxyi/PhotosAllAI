@@ -107,7 +107,7 @@ export class FileOperationService {
   readonly #fileSystem: FileSystemPort;
   readonly #systemTrash: SystemTrashPort | null;
   readonly #platform: NodeJS.Platform;
-  readonly #catalog: Pick<CatalogService, 'listFolders' | 'resolveFolderPath'> | null;
+  readonly #catalog: Pick<CatalogService, 'resolveFolderLocation' | 'prepareFolderAssetChanges'> | null;
   #pending: Promise<void> = Promise.resolve();
   #companionDirectoryCache: { directory: string; mtimeMs: number; ctimeMs: number; entries: Map<string, string[]> } | null = null;
 
@@ -116,7 +116,7 @@ export class FileOperationService {
     fileSystem: FileSystemPort = nodeFileSystem,
     systemTrash: SystemTrashPort | null = null,
     platform: NodeJS.Platform = process.platform,
-    catalog: Pick<CatalogService, 'listFolders' | 'resolveFolderPath'> | null = null
+    catalog: Pick<CatalogService, 'resolveFolderLocation' | 'prepareFolderAssetChanges'> | null = null
   ) {
     this.#database = new DatabaseSync(databasePath);
     this.#database.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
@@ -417,9 +417,20 @@ export class FileOperationService {
     else await this.#transfer(item.sourcePath, item.destinationPath, item.temporaryPath);
   }
 
+  #prepareFolderAssetChanges(items: PlannedItem[]): () => void {
+    if (!this.#catalog) return () => {};
+    return this.#catalog.prepareFolderAssetChanges(this.#database, items
+      .filter((item) => item.catalogManaged !== false)
+      .flatMap((item) => [
+        { folderId: item.sourceFolderId, filePath: item.sourcePath },
+        { folderId: item.destinationFolderId, filePath: item.destinationPath }
+      ]));
+  }
+
   #commitUndo(operationId: string, items: PlannedItem[]): void {
     this.#database.exec('BEGIN IMMEDIATE');
     try {
+      const updateFolderCounts = this.#prepareFolderAssetChanges(items);
       const updateAsset = this.#database.prepare(`
         UPDATE assets SET folder_id = ?, path = ?, file_name = ?, name_sort_key = NULL
         WHERE id = ? AND path = ? AND removed_at IS NULL
@@ -439,6 +450,7 @@ export class FileOperationService {
       this.#database.prepare(`
         UPDATE file_operations SET status = 'undone', completed_at = ?, error_code = NULL WHERE id = ?
       `).run(Date.now(), operationId);
+      updateFolderCounts();
       this.#database.exec('COMMIT');
     } catch (error) {
       this.#database.exec('ROLLBACK');
@@ -739,6 +751,7 @@ export class FileOperationService {
     if (kind === 'remove') {
       this.#database.exec('BEGIN IMMEDIATE');
       try {
+        const updateFolderCounts = this.#prepareFolderAssetChanges(items);
         const now = Date.now();
         const markRemoved = this.#database.prepare(`
           UPDATE assets SET removed_at = ?, trashed_at = NULL WHERE id = ? AND removed_at IS NULL
@@ -753,6 +766,7 @@ export class FileOperationService {
         this.#database.prepare(`
           UPDATE file_operations SET status = 'completed', completed_at = ?, error_code = NULL WHERE id = ?
         `).run(now, operationId);
+        updateFolderCounts();
         this.#database.exec('COMMIT');
       } catch (error) {
         this.#database.exec('ROLLBACK');
@@ -843,23 +857,29 @@ export class FileOperationService {
 
   #markAssetRemoved(assetId: string, trashed: boolean): void {
     const now = Date.now();
-    const result = this.#database.prepare(`
-      UPDATE assets SET removed_at = ?, trashed_at = ? WHERE id = ? AND removed_at IS NULL
-    `).run(now, trashed ? now : null, assetId);
-    if (result.changes !== 1) throw new Error('CATALOG_CONCURRENT_CHANGE');
+    this.#database.exec('BEGIN IMMEDIATE');
+    try {
+      const asset = this.#database.prepare('SELECT folder_id, path FROM assets WHERE id = ? AND removed_at IS NULL')
+        .get(assetId) as { folder_id: string; path: string } | undefined;
+      if (!asset) throw new Error('CATALOG_CONCURRENT_CHANGE');
+      const updateFolderCounts = this.#catalog?.prepareFolderAssetChanges(this.#database, [{ folderId: asset.folder_id, filePath: asset.path }]);
+      this.#database.prepare('UPDATE assets SET removed_at = ?, trashed_at = ? WHERE id = ?')
+        .run(now, trashed ? now : null, assetId);
+      updateFolderCounts?.();
+      this.#database.exec('COMMIT');
+    } catch (error) {
+      this.#database.exec('ROLLBACK');
+      throw error;
+    }
   }
 
   #resolveTargetFolder(folderId: string): { id: string; path: string } {
     const root = this.#database.prepare('SELECT id, path FROM folders WHERE id = ? AND removed_at IS NULL')
       .get(folderId) as { id: string; path: string } | undefined;
     if (root) return root;
-    const folder = this.#catalog?.listFolders().find((item) => item.id === folderId);
-    const folderPath = folder && this.#catalog?.resolveFolderPath(folderId);
-    if (!folder || !folderPath) throw new Error('TARGET_FOLDER_NOT_FOUND');
-    const activeRoot = this.#database.prepare('SELECT id FROM folders WHERE id = ? AND removed_at IS NULL')
-      .get(folder.rootId) as { id: string } | undefined;
-    if (!activeRoot) throw new Error('TARGET_FOLDER_NOT_FOUND');
-    return { id: activeRoot.id, path: folderPath };
+    const folder = this.#catalog?.resolveFolderLocation(folderId);
+    if (!folder) throw new Error('TARGET_FOLDER_NOT_FOUND');
+    return folder;
   }
 
   async #planCopy(operationId: string, input: CopyCatalogAssetsInput): Promise<PlannedItem[]> {
@@ -1230,6 +1250,7 @@ export class FileOperationService {
   #commitCatalog(operationId: string, items: PlannedItem[]): void {
     this.#database.exec('BEGIN IMMEDIATE');
     try {
+      const updateFolderCounts = this.#prepareFolderAssetChanges(items);
       const update = this.#database.prepare(`
         UPDATE assets SET folder_id = ?, path = ?, file_name = ?, name_sort_key = NULL
         WHERE id = ? AND path = ? AND removed_at IS NULL
@@ -1244,6 +1265,7 @@ export class FileOperationService {
       this.#database.prepare(`
         UPDATE file_operations SET status = 'completed', completed_at = ?, error_code = NULL WHERE id = ?
       `).run(Date.now(), operationId);
+      updateFolderCounts();
       this.#database.exec('COMMIT');
     } catch (error) {
       this.#database.exec('ROLLBACK');
@@ -1254,6 +1276,7 @@ export class FileOperationService {
   #commitCopies(operationId: string, items: PlannedItem[]): void {
     this.#database.exec('BEGIN IMMEDIATE');
     try {
+      const updateFolderCounts = this.#prepareFolderAssetChanges(items);
       const insertAsset = this.#database.prepare(`
         INSERT INTO assets (
           id, folder_id, path, file_name, extension, size_bytes, modified_at,
@@ -1266,6 +1289,18 @@ export class FileOperationService {
         INSERT INTO asset_tags (asset_id, tag_id, created_at)
         SELECT ?, tag_id, ? FROM asset_tags WHERE asset_id = ?
       `);
+      // A verified byte-for-byte copy can reuse valid source metadata.
+      const copyExif = this.#database.prepare(`
+        INSERT INTO asset_exif (
+          asset_id, source_size, source_modified_at, width, height, dimension_version, camera_make, camera_model,
+          lens_make, lens_model, city, country, taken_at, exposure_seconds, aperture, focal_length, iso
+        )
+        SELECT ?, ?, ?, exif.width, exif.height, exif.dimension_version, exif.camera_make, exif.camera_model,
+          exif.lens_make, exif.lens_model, exif.city, exif.country, exif.taken_at, exif.exposure_seconds, exif.aperture, exif.focal_length, exif.iso
+        FROM asset_exif exif JOIN assets source ON source.id = exif.asset_id
+        WHERE exif.asset_id = ? AND exif.source_size = source.size_bytes AND exif.source_modified_at = source.modified_at
+          AND exif.source_size = ?
+      `);
       for (const item of items) {
         if (item.catalogManaged === false) continue;
         if (!item.resultAssetId || item.modifiedAt === undefined) throw new Error('COPY_RESULT_INCOMPLETE');
@@ -1276,10 +1311,12 @@ export class FileOperationService {
         );
         if (result.changes !== 1) throw new Error('CATALOG_CONCURRENT_CHANGE');
         copyTags.run(item.resultAssetId, now, item.assetId);
+        copyExif.run(item.resultAssetId, item.sizeBytes, item.modifiedAt, item.assetId, item.sizeBytes);
       }
       this.#database.prepare(`
         UPDATE file_operations SET status = 'completed', completed_at = ?, error_code = NULL WHERE id = ?
       `).run(Date.now(), operationId);
+      updateFolderCounts();
       this.#database.exec('COMMIT');
     } catch (error) {
       this.#database.exec('ROLLBACK');

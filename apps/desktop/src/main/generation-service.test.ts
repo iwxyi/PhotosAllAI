@@ -146,6 +146,20 @@ describe('managed generation results', () => {
       expect(families['unrelated-image']).toEqual([]);
       expect(families[childAsset]?.map((result) => result.id)).toEqual([third]);
       expect(families[referenceAsset]?.map((result) => result.id)).toEqual([reference]);
+
+      const summaries = service.listCardSummaries([root, 'original-copy', 'unrelated-image', childAsset, referenceAsset]);
+      expect(summaries[root]).toEqual({ count: 3, latest: { id: second, resultUrl: `photoresult://result/${second}` }, preferred: null });
+      expect(summaries['original-copy']).toEqual(summaries[root]);
+      expect(summaries['unrelated-image']).toEqual({ count: 0, latest: null, preferred: null });
+      expect(summaries[childAsset]?.latest?.id).toBe(third);
+      expect(summaries[referenceAsset]?.latest?.id).toBe(reference);
+
+      service.updateReview({ resultId: first, reviewState: 'preferred' });
+      expect(service.listCardSummaries(['original-copy'])['original-copy']?.preferred?.id).toBe(first);
+      database.prepare('UPDATE generation_results SET batch_id = ? WHERE id = ?').run('a8b2c3d4-e5f6-4789-a1b2-c3d4e5f67890', third);
+      expect(service.listCardSummaries([root])[root]?.latest?.id).toBe(third);
+      database.prepare('UPDATE assets SET content_hash = ? WHERE id = ?').run('new-content', 'original-copy');
+      expect(service.listCardSummaries(['original-copy'])['original-copy']).toEqual({ count: 0, latest: null, preferred: null });
     } finally {
       database.close();
       service.close();
@@ -299,7 +313,8 @@ describe('managed generation results', () => {
     const requests: string[] = [];
     const { service } = await fixture(() => ({ data: [{ b64_json: png.toString('base64') }] }), undefined, undefined, undefined, 'acedata-nano-banana', (_url, body) => requests.push(body));
     try {
-      await service.generate('asset-1', { ...payload(), inputSources: [{ kind: 'asset', assetId: 'asset-1' }, { kind: 'asset', assetId: 'asset-other' }] });
+      await service.generate('asset-1', { ...payload(), aspectRatio: '3:4', inputSources: [{ kind: 'asset', assetId: 'asset-1' }, { kind: 'asset', assetId: 'asset-other' }] });
+      expect(JSON.parse(requests[0]!).aspect_ratio).toBe('3:4');
       expect(JSON.parse(requests[0]!).image_urls).toEqual(Array(2).fill(`data:image/jpeg;base64,${Buffer.from('bounded-preview').toString('base64')}`));
     } finally { service.close(); }
   });

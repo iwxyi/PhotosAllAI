@@ -5,10 +5,10 @@ import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
-import type { AgentAction, AgentSession } from '@photoallisai/contracts';
+import { analysisResultSchema, promptTemplateSchema, type AgentAction, type AgentSession } from '@photoallisai/contracts';
 import { AgentStore } from './agent-store';
 import { AgentRuntime, agentTurnLimit } from './agent-runtime';
-import { createAgentTools, type AgentTool } from './agent-tools';
+import { createAgentTools, type AgentTool, type AgentToolDependencies } from './agent-tools';
 import { TaskService } from './task-service';
 
 const fixtures: { runtime: AgentRuntime; root: string; tasks?: TaskService }[] = [];
@@ -16,7 +16,7 @@ afterEach(async () => { for (const f of fixtures.splice(0)) { await f.runtime.st
 const action = (name: string, args: Record<string, unknown>): AgentAction => ({ type: 'tool', name, arguments: args, text: `执行 ${name}` });
 const finish: AgentAction = { type: 'finish', text: '已完成，以下是实际结果。' };
 
-async function fixture(actions: AgentAction[], tools?: AgentTool[]) {
+async function fixture(actions: AgentAction[], tools?: AgentTool[], overrides?: Partial<AgentToolDependencies>) {
   const root = await mkdtemp(path.join(tmpdir(), 'agent-runtime-'));
   const db = path.join(root, 'catalog.sqlite');
   const updateMetadata = vi.fn((a: unknown) => a);
@@ -28,9 +28,10 @@ async function fixture(actions: AgentAction[], tools?: AgentTool[]) {
       { id: providerId, purpose: 'generation', enabled: true },
       { id: visionProviderId, purpose: 'vision', enabled: true }
     ] } as never,
-    analysis: { list: () => [] }, generation: { list: () => [] }, files: { removeFromCatalog: remove, move: vi.fn() } as never,
+    analysis: { list: () => [] }, templates: { get: () => { throw new Error('TEMPLATE_NOT_FOUND'); } }, generation: { list: () => [] }, files: { removeFromCatalog: remove, move: vi.fn() } as never,
     tasks, wake: vi.fn(), changed: vi.fn(), inspect: vi.fn(async () => ({ summary: '真实检查', images: [] })),
-    localImages: { inspect: vi.fn(async () => ({ items: [], unavailable: [] })), scanSimilar: vi.fn(), scanPage: vi.fn(), scanMembers: vi.fn(), scanUnavailable: vi.fn(), rankCandidates: vi.fn() }
+    localImages: { inspect: vi.fn(async () => ({ items: [], unavailable: [] })), scanSimilar: vi.fn(), scanPage: vi.fn(), scanMembers: vi.fn(), scanUnavailable: vi.fn(), rankCandidates: vi.fn() },
+    ...overrides
   });
   const next = vi.fn(async () => actions.shift() ?? finish);
   const cancel = vi.fn((id: string) => tasks.cancel(id));
@@ -309,7 +310,7 @@ describe('AgentRuntime', () => {
     const visionProvider = createAgentTools({
       catalog: { listAssetPage: ({ assetIds }: { assetIds: string[] }) => ({ items: assetIds.map((id) => ({ id })) }) } as never,
       providers: { list: async () => [{ id: providerId, enabled: true, purpose: 'vision' }] } as never,
-      analysis: { list: () => [] }, generation: { list: () => [] }, files: {} as never,
+      analysis: { list: () => [] }, templates: { get: () => { throw new Error('TEMPLATE_NOT_FOUND'); } }, generation: { list: () => [] }, files: {} as never,
       tasks: f.tasks, wake: vi.fn(), changed: vi.fn(), inspect: vi.fn(),
       localImages: { inspect: vi.fn(async () => ({ items: [], unavailable: [] })), scanSimilar: vi.fn(), scanPage: vi.fn(), scanMembers: vi.fn(), scanUnavailable: vi.fn(), rankCandidates: vi.fn() }
     });
@@ -327,6 +328,67 @@ describe('AgentRuntime', () => {
     expect(result.map((item: { status: string }) => item.status)).toEqual(['completed', 'failed']);
     expect(result[1].error).toBe('PROVIDER_REQUEST_FAILED');
     expect(f.tasks.list()).toHaveLength(2);
+  });
+  it('evaluates a compiled template per photo and submits only the saved matched prompt and parameters', async () => {
+    const template = promptTemplateSchema.parse({
+      id: randomUUID(), name: '天空高光', description: '', category: '未分类', body: '天空过曝就压高光。',
+      plan: {
+        goal: '修天空', useTemplateBody: true, ruleBody: true,
+        rules: [{ natural_language: '天空过曝就压高光。', compile_status: 'compiled', compiled_json: {
+          condition: { op: 'cmp', field: 'regions.sky.overexposed_ratio', cmp: '>', value: 0 },
+          actions: [
+            { type: 'append_instruction', instruction: '仅压低天空高光。' },
+            { type: 'set_param', target: 'aspect_ratio', value: '3:4' }
+          ]
+        } }]
+      },
+      exampleImage: '', version: 1, createdAt: 0, updatedAt: 0
+    });
+    const byAsset = new Map(['a', 'b'].map((assetId) => [assetId, {
+      id: randomUUID(), assetId, providerProfileId: visionProviderId, createdAt: 1,
+      result: analysisResultSchema.parse({
+        schemaVersion: '1.0', summary: '天空分析', report: '天气和曝光分析', quality: { overallScore: 80, issues: [] },
+        adjustments: { global: [], local: [] }, generativeActions: [],
+        catalog: { shortDescription: '天空', longDescription: '', scenes: [], subjects: [], objects: [], mood: [], colors: [], keywords: [] },
+        generationRecommendation: { recommended: true, templateId: null, reason: '' },
+        facts: { schema_version: 1, subjects: [], regions: {
+          sky: { present: true, bbox: null, overexposed_ratio: assetId === 'a' ? 0.5 : 0, cloud_ratio: null }, background: null, face: null
+        }, global: { underexposed: null, ev_estimate: null, color_cast: null }, labels: [], description: '' }
+      })
+    }]));
+    const f = await fixture([], undefined, {
+      templates: { get: () => template },
+      analysis: { list: (id) => byAsset.has(id) ? [byAsset.get(id)!] : [] }
+    });
+    f.next.mockImplementation(async (session?: AgentSession) => {
+      const calls = session!.calls;
+      if (!calls.length) return action('templates.plan', { templateId: template.id, assetIds: ['a', 'b'], instruction: '保持构图。' });
+      if (calls.length === 1) return action('runtime.plan', { goal: '只处理命中照片', steps: ['检查原图'], acceptance: ['仅修改天空'] });
+      if (calls.length === 2) return action('vision.inspect', { assetIds: ['a'], goal: '检查天空' });
+      if (calls.length === 3) return action('jobs.submit', { kind: 'generation', providerProfileId: providerId, assetIds: ['b'], templatePlanId: calls[0]!.id });
+      if (calls.length === 4) return action('jobs.submit', { kind: 'generation', providerProfileId: providerId, assetIds: ['a'], templatePlanId: calls[0]!.id });
+      return finish;
+    });
+    f.runtime.send(f.session.id, '按天空高光模板处理选中照片');
+    await vi.waitFor(() => {
+      const current = f.runtime.get(f.session.id);
+      expect(current.status, JSON.stringify(current.calls.map(({ name, status, result }) => ({ name, status, result })))).toBe('waiting');
+    }, { timeout: 2500 });
+    const waiting = f.runtime.get(f.session.id);
+    const [plan, , , rejected, execution] = waiting.calls;
+    expect(plan?.templatePlan?.items.map(({ assetId, status }) => ({ assetId, status }))).toEqual([{ assetId: 'a', status: 'ready' }, { assetId: 'b', status: 'skip' }]);
+    expect(rejected).toMatchObject({ status: 'error', taskIds: [] });
+    const [task] = f.tasks.list();
+    expect(task).toMatchObject({ id: execution?.taskIds[0], assetId: 'a', payload: {
+      prompt: plan?.templatePlan?.items[0]?.prompt, templateId: template.id, templateVersion: 1,
+      task_type: 'planned', plan_id: plan?.id, aspectRatio: '3:4', analysisRevisionId: byAsset.get('a')!.id
+    } });
+    expect(task!.payload.prompt).toContain('仅压低天空高光');
+    expect(task!.payload.prompt).not.toContain('天空过曝就压高光');
+    expect(f.tasks.list()).toHaveLength(1);
+    for (const status of ['preparing', 'processing', 'downloading', 'saving'] as const) f.tasks.advance(task!.id, status, 0);
+    f.tasks.finish(task!.id, 'completed', {}, null);
+    await f.wait('completed');
   });
   it('enforces the cumulative generation budget before reserving or enqueueing another output', async () => {
     const f = await fixture([finish]);

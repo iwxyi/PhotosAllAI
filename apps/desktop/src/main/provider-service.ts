@@ -187,7 +187,7 @@ export class ProviderService {
       }
       const message = input.kind === 'acedata-nano-banana'
         ? '连接成功（ACE Data 模型列表可访问；生图能力需通过实际任务验证）'
-        : '连接成功（模型列表可访问，图片分析能力需实际任务验证）';
+        : '连接成功（模型列表可访问，聊天与图片分析能力需实际任务验证）';
       return connectionTestSchema.parse({ ok: true, message, latencyMs });
     } catch (error) {
       const message = error instanceof Error && error.name === 'AbortError'

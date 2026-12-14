@@ -111,3 +111,7 @@ export function computeHorizontalWindow(
 export { applyRetouchPlanPolicy, composeGenerationPrompt, formatRetouchPlan, type ComposePromptInput } from './prompt-composer';
 export { pickExportResult, pickExportResults, type ExportSelectionMode } from './export-selection';
 export { naturalSortKey, compareNaturalNames } from './natural-sort';
+export { composeShotPrompt, readGenerationIntent } from './generation-intent';
+export { assembleTemplateSlots, evaluateTemplateCondition, listTemplateSlots, planTemplateForPhoto, planTemplateRules, prepareTemplateRuleBody, type TemplateRuleDecision } from './template-rule-evaluator';
+export { compileKnownTemplateRule, splitTemplateBody, templateBodySentences } from './template-body';
+export { buildPhotoTemplatePrompt } from './photo-template-prompt';

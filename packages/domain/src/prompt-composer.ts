@@ -1,4 +1,5 @@
 import type { AnalysisResult, RetouchPlan } from '@photoallisai/contracts';
+import { splitTemplateBody } from './template-body';
 
 export type ComposePromptInput = {
   templateBody: string;
@@ -49,15 +50,6 @@ export function composeGenerationPrompt(input: ComposePromptInput): string {
     ...enabledActions.flatMap((action) => action.preserve),
     ...(input.additionalPreservationRules ?? [])
   ]);
-  if (input.plan) {
-    return [
-      formatRetouchPlan(input.plan),
-      input.analysis?.catalog.subjects.length ? `当前照片主体（供判断修改范围）：${input.analysis.catalog.subjects.join('、')}` : '',
-      enabledActions.length ? `本图已选择的分析建议（仅在符合上述修改范围和保留要求时执行）：\n${enabledActions.map((action, index) => `${index + 1}. ${action.instruction}（目标：${action.target}）`).join('\n')}` : '',
-      preservationRules.size ? `本图额外保护要求：\n${[...preservationRules].map((rule) => `- ${rule}`).join('\n')}` : '',
-      input.userInstruction.trim() ? `本次补充要求：${input.userInstruction.trim()}` : ''
-    ].filter(Boolean).join('\n\n').trim();
-  }
   const values: Record<string, string> = {
     'analysis.summary': input.analysis?.summary ?? '',
     'analysis.generative_actions': enabledActions
@@ -68,11 +60,23 @@ export function composeGenerationPrompt(input: ComposePromptInput): string {
     preservation_rules: [...preservationRules].map((rule) => `- ${rule}`).join('\n')
   };
 
-  const rendered = input.templateBody.replace(/\{\{\s*([a-z_.]+)\s*\}\}/g, (match, name: string) => {
+  const filled = new Set<string>();
+  const body = input.plan?.ruleBody ? splitTemplateBody(input.templateBody, input.plan.rules?.map((rule) => rule.natural_language)).base : input.templateBody;
+  const rendered = body.replace(/\{\{\s*([a-z_.]+)\s*\}\}/g, (match, name: string) => {
     if (!variables.has(name)) return match;
+    if (!input.plan || input.plan.useTemplateBody) filled.add(name);
     return values[name] ?? '';
   });
 
+  if (input.plan) {
+    return [
+      input.plan.useTemplateBody ? rendered : formatRetouchPlan(input.plan),
+      input.analysis?.catalog.subjects.length && !filled.has('catalog.subjects') ? `当前照片主体（供判断修改范围）：${input.analysis.catalog.subjects.join('、')}` : '',
+      enabledActions.length && !filled.has('analysis.generative_actions') ? `本图已选择的分析建议（仅在符合上述修改范围和保留要求时执行）：\n${enabledActions.map((action, index) => `${index + 1}. ${action.instruction}（目标：${action.target}）`).join('\n')}` : '',
+      preservationRules.size && !filled.has('preservation_rules') ? `本图额外保护要求：\n${[...preservationRules].map((rule) => `- ${rule}`).join('\n')}` : '',
+      input.userInstruction.trim() && !filled.has('user_instruction') ? `本次补充要求：${input.userInstruction.trim()}` : ''
+    ].filter(Boolean).join('\n\n').trim();
+  }
   return rendered
     .split('\n')
     .map((line) => line.trimEnd())

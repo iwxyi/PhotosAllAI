@@ -60,6 +60,10 @@ test('grouped gallery loads visible pages without collecting the entire folder',
     expect(Number(await gallery.getAttribute('data-loaded-count'))).toBe(1_200);
     await gallery.evaluate((element) => { element.scrollTop = element.scrollHeight; });
     await expect.poll(async () => Number(await gallery.getAttribute('data-loaded-count'))).toBeGreaterThan(1_200);
+    const loaded = Number(await gallery.getAttribute('data-loaded-count'));
+    await page.getByRole('button', { name: '按月份分组', exact: true }).click();
+    await expect(gallery).not.toHaveClass(/is-grouped/);
+    expect(Number(await gallery.getAttribute('data-loaded-count'))).toBeGreaterThanOrEqual(loaded);
   } finally {
     await app.close();
     await rm(root, { recursive: true, force: true });

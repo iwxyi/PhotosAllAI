@@ -185,8 +185,9 @@ describe('large catalog pagination', () => {
     expect(catalog.listFolderNavigation([parent.id], []).stale).toBe(true);
     expect(catalog.listFolderNavigation([parent.id], []).folders.find((folder) => folder.id === child.id)?.assetCount).toBe(1);
     expect(catalog.listAssetPage({ folderId: child.id, limit: 10 }).items.map((item) => item.id).sort()).toEqual(['one', 'three']);
-    catalog.listFolders();
+    await catalog.listFoldersInBackground(true);
     expect(catalog.listFolderNavigation([parent.id], []).folders.find((folder) => folder.id === child.id)?.assetCount).toBe(2);
+    expect(catalog.listFolderNavigation([parent.id], [], true).stale).toBe(false);
     writer.close();
     catalog.close();
   });
@@ -430,7 +431,7 @@ describe('large catalog pagination', () => {
       .toEqual(['existing']);
     migrated.close();
     const verified = new DatabaseSync(databasePath);
-    expect(verified.prepare('PRAGMA user_version').get()).toEqual({ user_version: 17 });
+    expect(verified.prepare('PRAGMA user_version').get()).toEqual({ user_version: 18 });
     expect((verified.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'index' AND name LIKE 'assets_browse_%'").get() as { count: number }).count).toBe(16);
     verified.close();
   });

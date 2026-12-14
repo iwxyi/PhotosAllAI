@@ -1,6 +1,7 @@
 import { addPerformanceSample, recentPerformance, recordPerformanceElapsed } from './performance-samples';
 import { createHash, randomUUID } from 'node:crypto';
 import type { EventEmitter } from 'node:events';
+import { isDeepStrictEqual } from 'node:util';
 import { appendFileSync, constants as fsConstants, createReadStream, existsSync, mkdirSync, statSync } from 'node:fs';
 import { copyFile, mkdir, realpath, stat, writeFile } from 'node:fs/promises';
 import { Readable } from 'node:stream';
@@ -121,6 +122,7 @@ import { TaskService } from './task-service';
 import { AgentRuntime } from './agent-runtime';
 import { AgentStore } from './agent-store';
 import { ProviderAgentModel } from './agent-model';
+import { planTextShots, TemplateCompilationQueue } from './template-rule-compiler';
 import { AgentVision } from './agent-vision';
 import { LocalImageAnalysis } from './local-image-analysis';
 import { createAgentTools } from './agent-tools';
@@ -169,6 +171,7 @@ let openingImages = Promise.resolve();
 let providers: ProviderService;
 let tasks: TaskService;
 let templates: TemplateService;
+let templateCompilation: TemplateCompilationQueue;
 let analysis: AnalysisService;
 let generation: GenerationService;
 let exportService: ExportService;
@@ -589,9 +592,9 @@ function registerIpc(): void {
     if (targetFolderId !== null && targetFolderId !== undefined && (typeof targetFolderId !== 'string' || !/^[a-f0-9]{32}$/u.test(targetFolderId))) throw new Error('INVALID_FOLDER_ID');
     if (paths !== undefined && (!Array.isArray(paths) || paths.length > 1000 || !paths.every((item) => typeof item === 'string' && isAbsolute(item) && !item.includes('\0')))) throw new Error('INVALID_MEDIA_PATHS');
     const sourcePaths = fromClipboard ? readFilesFromClipboard() : paths as string[];
-    const folder = targetFolderId ? catalog.listFolders().find((item) => item.id === targetFolderId) : null;
+    const folder = targetFolderId ? catalog.resolveFolderLocation(targetFolderId) : null;
     if (targetFolderId && !folder) throw new Error('CATALOG_FOLDER_NOT_FOUND');
-    const directory = folder ? catalog.resolveFolderPath(folder.id)! : join(app.getPath('userData'), 'Imported Media');
+    const directory = folder?.path ?? join(app.getPath('userData'), 'Imported Media');
     await mkdir(directory, { recursive: true });
     const destination = await realpath(directory);
     const copied: string[] = [];
@@ -632,7 +635,7 @@ function registerIpc(): void {
     if (copied.length === 0) return 0;
     if (!folder) await catalog.importFolders([destination]);
     else {
-      const root = catalog.resolveFolderPath(folder.rootId)!;
+      const root = catalog.resolveFolderPath(folder.id)!;
       for (const filePath of copied) await catalog.synchronizeImportedFile(root, relative(root, filePath));
     }
     catalogWatcher.watchFolders(catalog.listFolderPaths());
@@ -716,6 +719,9 @@ function registerIpc(): void {
     buildApplicationMenu();
     if (saved.cacheMaxBytes !== previous.cacheMaxBytes) await imageCache.setMaxBytes(saved.cacheMaxBytes);
     if (saved.mergeRawPairs !== previous.mergeRawPairs) for (const window of BrowserWindow.getAllWindows()) window.webContents.send('catalog.changed.v1');
+    if (saved.developerMode !== previous.developerMode) {
+      for (const window of BrowserWindow.getAllWindows()) window.webContents.send('app.developer-mode.changed.v1', saved.developerMode);
+    }
     return saved;
   });
   ipcMain.handle('app.diagnostics.v1', createDiagnosticSnapshot);
@@ -892,14 +898,14 @@ function registerIpc(): void {
     }
     return page;
   });
-  let backgroundFolderList: Promise<ReturnType<CatalogService['listFolders']>> | null = null;
+  let backgroundFolderList: ReturnType<CatalogService['listFoldersInBackground']> | null = null;
   const refreshFolderTreeWhenIdle = () => {
     if (!backgroundFolderList) backgroundFolderList = (async () => {
       while (!shuttingDown && (Date.now() - lastUserActivityAt < 3_000 || tasks.hasActiveTasks() || catalogWatcher.getStats().reconciling || imageCache.getActivityStats().thumbnailPending > 0)) {
         await new Promise<void>((resolve) => setTimeout(resolve, 1_000));
       }
       if (shuttingDown) return [];
-      return catalog.listFolders((await appSettings.get()).mergeRawPairs);
+      return catalog.listFoldersInBackground((await appSettings.get()).mergeRawPairs);
     })().finally(() => { backgroundFolderList = null; });
     return backgroundFolderList;
   };
@@ -909,19 +915,30 @@ function registerIpc(): void {
     if (input && typeof input === 'object' && (input as { background?: unknown }).background === true) {
       return refreshFolderTreeWhenIdle();
     }
-    return catalog.listFolders((await appSettings.get()).mergeRawPairs);
+    const includeUnindexed = Boolean(input && typeof input === 'object' && (input as { includeUnindexed?: unknown }).includeUnindexed === true);
+    return catalog.listFoldersInBackground((await appSettings.get()).mergeRawPairs, includeUnindexed);
   });
   ipcMain.handle('catalog.folders.navigation.v1', async (_event, input: unknown) => {
     const request = input && typeof input === 'object' ? input as { expandedIds?: unknown; selectedFolderIds?: unknown } : {};
     const ids = (values: unknown) => Array.isArray(values) ? values.filter((id): id is string => typeof id === 'string' && id.length > 0 && id.length <= 128 && !id.includes('\0')).slice(0, 256) : [];
     const settings = await appSettings.get();
-    const navigation = catalog.listFolderNavigation(ids(request.expandedIds), ids(request.selectedFolderIds), settings.mergeRawPairs);
+    const expanded = ids(request.expandedIds);
+    const selected = ids(request.selectedFolderIds);
+    let navigation = catalog.listFolderNavigation(expanded, selected, settings.mergeRawPairs, false);
+    if (navigation.stale && navigation.folders.length === 0) {
+      await catalog.listFoldersInBackground(settings.mergeRawPairs);
+      if (shuttingDown) return { folders: [], stale: false };
+      navigation = catalog.listFolderNavigation(expanded, selected, settings.mergeRawPairs, false);
+    }
     if (navigation.stale && !notifyAfterFolderTreeRefresh) {
       notifyAfterFolderTreeRefresh = true;
-      void refreshFolderTreeWhenIdle().then(() => {
-        if (!shuttingDown) for (const window of BrowserWindow.getAllWindows()) window.webContents.send('catalog.changed.v1');
-      }).catch((error) => console.error('Failed to refresh folder navigation', error))
-        .finally(() => { notifyAfterFolderTreeRefresh = false; });
+      void catalog.listFoldersInBackground(settings.mergeRawPairs).then(() => {
+        notifyAfterFolderTreeRefresh = false;
+        if (!shuttingDown) for (const window of BrowserWindow.getAllWindows()) window.webContents.send('catalog.folders.navigation.changed.v1');
+      }).catch((error) => {
+        notifyAfterFolderTreeRefresh = false;
+        console.error('Failed to refresh folder navigation', error);
+      });
     }
     return navigation;
   });
@@ -930,9 +947,9 @@ function registerIpc(): void {
     catalog.deleteTag(deleteCatalogTagInputSchema.parse(input));
   });
   ipcMain.handle('catalog.albums.list.v1', () => catalog.listAlbums());
-  ipcMain.handle('catalog.smart-collections.list.v1', () => { scheduleSmartCollectionExifIndex(); return catalog.listSmartCollections(); });
-  ipcMain.handle('catalog.smart-collection.save.v1', (_event, input: unknown) => {
-    const saved = catalogSmartCollectionSchema.parse(catalog.saveSmartCollection(saveSmartCollectionInputSchema.parse(input)));
+  ipcMain.handle('catalog.smart-collections.list.v1', () => { scheduleSmartCollectionExifIndex(); return catalog.listSmartCollectionsInBackground(); });
+  ipcMain.handle('catalog.smart-collection.save.v1', async (_event, input: unknown) => {
+    const saved = catalogSmartCollectionSchema.parse(await catalog.saveSmartCollectionInBackground(saveSmartCollectionInputSchema.parse(input)));
     scheduleSmartCollectionExifIndex();
     return saved;
   });
@@ -1059,9 +1076,14 @@ function registerIpc(): void {
   );
   const resolveDisplayedPaths = (input: unknown): string[] => {
     const { items } = copyDisplayedFilesInputSchema.parse(input);
-    const paths = items.map((item) => item.kind === 'asset'
-      ? catalog.resolveAssetFile(item.assetId)?.path
-      : generation.resolveResultFile(item.resultId));
+    const missing = items.flatMap((item) => item.kind === 'generation-target' ? [item.assetId] : []);
+    const summaries = missing.length ? generation.listCardSummaries(missing) : {};
+    const paths = items.map((item) => {
+      if (item.kind === 'asset') return catalog.resolveAssetFile(item.assetId)?.path;
+      if (item.kind === 'result') return generation.resolveResultFile(item.resultId);
+      const result = summaries[item.assetId]?.[item.target];
+      return result ? generation.resolveResultFile(result.id) : catalog.resolveAssetFile(item.fallbackAssetId)?.path;
+    });
     if (paths.some((filePath) => {
       try { return !filePath || !statSync(filePath).isFile(); } catch { return true; }
     })) {
@@ -1321,7 +1343,17 @@ function registerIpc(): void {
     if (parsed.kind === 'analysis' || parsed.kind === 'collection-analysis') {
       parsed.payload.locale ??= (await appSettings.get()).locale;
     }
-    const task = tasks.enqueue(parsed);
+    if (parsed.requestId) {
+      if (parsed.kind !== 'generation' || parsed.payload.task_type !== 'planned' || !parsed.payload.plan_id) throw new Error('INVALID_PLAN_TASK');
+      const previous = tasks.find(parsed.requestId);
+      if (previous) {
+        if (previous.kind !== parsed.kind || previous.assetId !== parsed.assetId || !isDeepStrictEqual(previous.payload, parsed.payload)) {
+          throw new Error('GENERATION_PLAN_TASK_CONFLICT');
+        }
+        return toRendererTask(previous);
+      }
+    }
+    const task = tasks.enqueue(parsed, parsed.requestId);
     taskRunner.wake();
     return toRendererTask(task);
   });
@@ -1437,16 +1469,18 @@ function registerIpc(): void {
     return templates.get(templateId);
   });
   ipcMain.handle('templates.save.v1', (_event, input: unknown) =>
-    templates.save(savePromptTemplateInputSchema.parse(input))
-  );
+    templateCompilation.save(savePromptTemplateInputSchema.parse(input)));
+  ipcMain.handle('templates.compile.resume.v1', () => templateCompilation.resume());
+  ipcMain.handle('templates.compile.retry.v1', (_event, templateId: unknown) =>
+    templateCompilation.retry(z.string().uuid().parse(templateId)));
+  ipcMain.handle('generation.shots.plan.v1', (_event, input: unknown) => {
+    const { prompt, count } = z.object({ prompt: z.string().trim().min(1).max(50_000), count: z.number().int().min(2).max(8) }).strict().parse(input);
+    return planTextShots(prompt, count, providers);
+  });
   ipcMain.handle('templates.archive.v1', (_event, input: unknown) => {
     const templateId = String(input);
     if (!/^[0-9a-f-]{36}$/iu.test(templateId)) throw new Error('INVALID_TEMPLATE_ID');
     templates.archive(templateId);
-  });
-  ipcMain.handle('templates.category.move.v1', (_event, input: unknown) => {
-    const value = z.object({ from: z.string().trim().min(1).max(100), to: z.string().trim().min(1).max(100) }).strict().parse(input);
-    return templates.recategorize(value.from, value.to);
   });
   ipcMain.handle('analysis.list.v1', (_event, input: unknown) => {
     const { assetId } = listAnalysisInputSchema.parse(input);
@@ -1457,9 +1491,9 @@ function registerIpc(): void {
     if (shuttingDown) return [];
     return generation.list(assetId);
   });
-  const fillMissingGenerationDimensions = async (results: Record<string, GenerationResult[]>): Promise<Record<string, GenerationResult[]>> => {
-    const missing = new Map<string, GenerationResult[]>();
-    for (const result of Object.values(results).flat()) {
+  const fillMissingGenerationDimensions = async (results: readonly Pick<GenerationResult, 'id' | 'width' | 'height'>[]): Promise<void> => {
+    const missing = new Map<string, Pick<GenerationResult, 'id' | 'width' | 'height'>[]>();
+    for (const result of results) {
       if (result.width && result.height) continue;
       const copies = missing.get(result.id);
       if (copies) copies.push(result);
@@ -1480,27 +1514,38 @@ function registerIpc(): void {
         generation.saveResultDimensions(id, width, height, false);
       }));
     }
-    return results;
   };
   ipcMain.handle('generation.family.list.v1', (_event, input: unknown) => {
     const { assetId } = listGenerationResultsInputSchema.parse(input);
     if (shuttingDown) return [];
     return generation.listFamilyPage([assetId])[assetId] ?? [];
   });
-  ipcMain.handle('generation.family.page.v1', (_event, input: unknown) => {
+  ipcMain.handle('generation.family.page.v1', async (_event, input: unknown) => {
     const assetIds = listGenerationResultsPageInputSchema.parse(input);
     if (shuttingDown) return {};
-    return fillMissingGenerationDimensions(generation.listFamilyPage(assetIds));
+    const page = generation.listFamilyPage(assetIds);
+    await fillMissingGenerationDimensions(Object.values(page).flat());
+    return page;
+  });
+  ipcMain.handle('generation.cards.page.v1', async (_event, input: unknown) => {
+    const assetIds = listGenerationResultsPageInputSchema.parse(input);
+    if (shuttingDown) return {};
+    const summaries = generation.listCardSummaries(assetIds);
+    const previews = Object.values(summaries).flatMap(({ latest, preferred }) => latest === preferred ? [latest] : [latest, preferred]);
+    await fillMissingGenerationDimensions(previews.filter((item) => item !== null));
+    return summaries;
   });
   ipcMain.handle('generation.family.counts.v1', (_event, input: unknown) => {
     const assetIds = listGenerationResultsPageInputSchema.parse(input);
     if (shuttingDown) return {};
     return countGenerationFamilies(join(app.getPath('userData'), 'library', 'catalog.sqlite'), assetIds);
   });
-  ipcMain.handle('generation.results.page.v1', (_event, input: unknown) => {
+  ipcMain.handle('generation.results.page.v1', async (_event, input: unknown) => {
     const assetIds = listGenerationResultsPageInputSchema.parse(input);
     if (shuttingDown) return {};
-    return fillMissingGenerationDimensions(generation.listPage(assetIds));
+    const page = generation.listPage(assetIds);
+    await fillMissingGenerationDimensions(Object.values(page).flat());
+    return page;
   });
   ipcMain.handle('generation.results.trash.list.v1', (_event, input: unknown) => {
     const { assetId } = listGenerationResultsInputSchema.parse(input);
@@ -1795,7 +1840,13 @@ app.whenReady().then(async () => {
     encrypt: (value) => safeStorage.encryptString(value).toString('base64'),
     decrypt: (value) => safeStorage.decryptString(Buffer.from(value, 'base64'))
   });
-  analysis = new AnalysisService(databasePath, providers, imageCache, async () => (await appSettings.get()).locale);
+  templateCompilation = new TemplateCompilationQueue(templates, providers, (active) => {
+    for (const window of BrowserWindow.getAllWindows()) window.webContents.send('templates.compilation.changed.v1', active);
+  });
+  analysis = new AnalysisService(databasePath, providers, imageCache, async () => (await appSettings.get()).locale, (assetId) => {
+    const asset = catalog.resolveAssetFile(assetId);
+    return asset ? `${asset.modifiedAt}:${asset.sizeBytes}` : undefined;
+  });
   let countRefresh = Promise.resolve();
   generation = new GenerationService(
     databasePath,
@@ -1862,16 +1913,22 @@ app.whenReady().then(async () => {
   const localImages = new LocalImageAnalysis(imageCache);
   const agentChanged = () => { for (const window of BrowserWindow.getAllWindows()) window.webContents.send('catalog.changed.v1'); };
   const agentTools = [...createAgentTools({
-    catalog, providers, analysis, generation, files: fileOperations, tasks, localImages,
+    catalog, providers, analysis, generation, files: fileOperations, tasks, localImages, templates,
     inspect: (input, signal) => agentVision.inspect(input, signal),
     wake: () => taskRunner.wake(),
     changed: agentChanged
   }), ...createAgentAppTools({ catalog, generation, files: fileOperations, workflows: fileWorkflows, tasks, wake: () => taskRunner.wake(), changed: agentChanged }),
-  ...createAgentProgramTools({ catalog, generation, files: fileOperations, tasks, templates, imageCache, exportPresets, settings: appSettings,
+  ...createAgentProgramTools({ catalog, generation, files: fileOperations, tasks, templates, providers, imageCache, exportPresets, settings: appSettings,
     wake: () => taskRunner.wake(), cancelTask: (id) => taskRunner.cancel(id), changed: agentChanged,
     watchFolders: () => catalogWatcher.watchFolders(catalog.listFolderPaths()), diagnostics: createDiagnosticSnapshot,
     relocate: relocatePortableAfterFileOperation,
-    settingsChanged: async () => { const settings = await appSettings.get(); appLocale = settings.locale; buildApplicationMenu(); await imageCache.setMaxBytes(settings.cacheMaxBytes); }
+    settingsChanged: async () => {
+      const settings = await appSettings.get();
+      appLocale = settings.locale;
+      buildApplicationMenu();
+      for (const window of BrowserWindow.getAllWindows()) window.webContents.send('app.developer-mode.changed.v1', settings.developerMode);
+      await imageCache.setMaxBytes(settings.cacheMaxBytes);
+    }
   })].map((tool) => {
     if (!['files.move', 'files.rename', 'files.rename-many', 'files.undo'].includes(tool.name)) return tool;
     const execute = tool.execute;
@@ -2110,6 +2167,7 @@ app.on('before-quit', (event) => {
         ...(imageFiles ? [imageFiles.close()] : []),
         ...(xmpMetadata ? [xmpMetadata.close()] : []),
         ...(fileWorkflows ? [fileWorkflows.stop()] : []),
+        ...(templateCompilation ? [templateCompilation.stop()] : []),
         ...(taskRunner ? [taskRunner.stop()] : []),
         ...(agentRuntime ? [agentRuntime.stop()] : []),
         ...(agentMcp ? [agentMcp.stop()] : []),

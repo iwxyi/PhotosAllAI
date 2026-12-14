@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { ArrowUp, Bot, ChevronDown, Pause, Play, Send, Square, Trash2, X } from 'lucide-react';
-import type { AgentAskInteraction, AgentSession, AgentSessionSummary, GenerationResult } from '@photoallisai/contracts';
+import type { AgentAskInteraction, AgentSession, AgentSessionSummary, AgentTemplatePlan, GenerationResult } from '@photoallisai/contracts';
+import { TemplateDebug, useDeveloperMode } from './template-debug';
 
 const labels: Record<AgentSession['status'], string> = { idle: '就绪', running: '处理中', awaiting_input: '等待补充', awaiting_approval: '等待确认', waiting: '等待结果', paused: '已暂停', completed: '已完成', failed: '执行中断', canceled: '已取消' };
 const toolLabels: Record<string, string> = { 'catalog.read': '读取图片', 'catalog.folders': '读取文件夹', 'providers.list': '选择模型', 'runtime.plan': '安排执行方案', 'vision.inspect': '视觉检查', 'analysis.read': '读取分析', 'generation.read': '读取生成版本', 'metadata.update': '修改图片信息', 'tags.update': '修改标签', 'jobs.submit': '处理图片', 'tasks.read': '检查作业', 'files.move': '移动文件', 'files.remove': '移出图库', 'runtime.wait': '等待' };
@@ -16,6 +17,7 @@ Object.assign(toolLabels, {
   'program.run': '运行文件处理程序',
   'generation.review': '审阅生成版本', 'generation.trash-list': '读取版本回收站', 'generation.trash': '回收生成版本', 'generation.restore': '恢复生成版本',
   'tasks.search': '查询作业', 'tasks.control': '管理关联作业', 'tasks.control-global': '管理其他作业', 'tasks.control-many': '批量管理作业', 'tasks.reorder': '调整作业顺序', 'tasks.update-generation': '调整排队提示词',
+  'templates.plan': '检查模板命中', 'templates.plan-read': '读取单图编排', 'generation.plan-shots': '规划逐张动作',
   'templates.list': '读取提示词模板', 'templates.get': '读取模板正文', 'templates.save': '保存提示词模板', 'templates.save-batch': '批量保存提示词模板', 'templates.archive': '归档提示词模板', 'templates.archive-batch': '批量归档提示词模板',
   'export.results': '导出生成版本', 'export.presets': '读取导出预设', 'export.preset-save': '保存导出预设', 'export.preset-delete': '删除导出预设',
   'workflow.read': '读取流程', 'workflow.configure': '修改流程', 'settings.read': '读取设置', 'settings.update': '修改设置', 'settings.storage-mode': '修改生成文件位置', 'app.diagnostics': '检查程序状态'
@@ -237,9 +239,16 @@ export function AgentPanel({ selectedIds, photos, launchRequest, onClose, onColl
       }
       userScroll.current = false;
     }}>
-      {session?.messages.map((m) => <div key={m.id} className={`agent-chat-message ${m.role}`}>
-        {m.role === 'tool' ? session.calls.find((c) => c.id === m.callId)?.name === 'runtime.plan' ? <Plan detail={m.detail} /> : <details><summary>{toolLabels[session.calls.find((c) => c.id === m.callId)?.name ?? ''] ?? m.text}{session.calls.find((c) => c.id === m.callId)?.status === 'error' ? ' · 未完成' : ''}</summary><AnalysisToolResult name={session.calls.find((c) => c.id === m.callId)?.name ?? ''} detail={m.detail} assetNames={assetNames} photos={{ ...analysisPhotos, ...Object.fromEntries(photos.map((photo) => [photo.id, photo])) }} onOpenAsset={onOpenAsset} /></details> : <><p>{m.text}</p>{m.role === 'user' && m.assetIds?.length ? <MessageAssets assetIds={m.assetIds} photos={photos} onOpenAsset={onOpenAsset} /> : null}{m.role === 'assistant' && m.id === interactionMessageId && m.interaction ? <AskInteraction interaction={m.interaction} disabled={busy} onAnswer={answerInteraction} /> : null}</>}
-      </div>)}
+      {session?.messages.map((message) => {
+        const call = message.role === 'tool' ? session.calls.find((entry) => entry.id === message.callId) : undefined;
+        return <div key={message.id} className={`agent-chat-message ${message.role}`}>
+          {message.role === 'tool'
+            ? call?.name === 'runtime.plan' ? <Plan detail={message.detail} />
+              : call?.name === 'templates.plan' && call.status === 'done' && call.templatePlan ? <AgentTemplatePlanPreview plan={call.templatePlan} planId={call.id} />
+              : <details><summary>{toolLabels[call?.name ?? ''] ?? message.text}{call?.status === 'error' ? ' · 未完成' : ''}</summary><AnalysisToolResult name={call?.name ?? ''} detail={message.detail} assetNames={assetNames} photos={{ ...analysisPhotos, ...Object.fromEntries(photos.map((photo) => [photo.id, photo])) }} onOpenAsset={onOpenAsset} /></details>
+            : <><p>{message.text}</p>{message.role === 'user' && message.assetIds?.length ? <MessageAssets assetIds={message.assetIds} photos={photos} onOpenAsset={onOpenAsset} /> : null}{message.role === 'assistant' && message.id === interactionMessageId && message.interaction ? <AskInteraction interaction={message.interaction} disabled={busy} onAnswer={answerInteraction} /> : null}</>}
+        </div>;
+      })}
       {currentCall && <div className="agent-live-status" role="status">{toolLabels[currentCall.name] ?? currentCall.name}{currentCall.taskIds.length ? ` · ${currentCall.taskIds.length} 项作业` : ''}…</div>}
       {!currentCall && session?.status === 'running' && <div className="agent-live-status" role="status">正在分析下一步…</div>}
     </div>
@@ -249,6 +258,22 @@ export function AgentPanel({ selectedIds, photos, launchRequest, onClose, onColl
     {session?.source !== 'external' && <form className="agent-dock-input" onSubmit={submit}><textarea aria-label="Agent 输入" value={text} onChange={(e) => setText(e.target.value)} placeholder="把这些照片修好" disabled={initializing || busy || active(session) || session?.status === 'canceled'} /><div className="agent-input-toolbar"><span className="agent-input-context">已选 {selected.length} 张</span><div className="agent-input-actions">{canPause && <button className="agent-input-control" type="button" title="暂停" aria-label="暂停 Agent" disabled={busy} onClick={() => control('pause')}><Pause size={14} /></button>}{canResume && <button className="agent-input-control" type="button" title="继续" aria-label="继续 Agent" disabled={busy} onClick={() => control('resume')}><Play size={14} /></button>}{canCancel && <button className="agent-input-control" type="button" title="取消" aria-label="取消 Agent" disabled={busy} onClick={() => control('cancel')}><Square size={13} /></button>}<button type="submit" aria-label="发送 Agent 指令" disabled={initializing || !text.trim() || busy || active(session) || session?.status === 'canceled'}><Send size={14} /></button></div></div></form>}
     {session?.source === 'external' && (canPause || canResume || canCancel) && <footer className="agent-dock-footer"><div>{canPause && <button type="button" title="暂停" aria-label="暂停 Agent" disabled={busy} onClick={() => control('pause')}><Pause size={14} /></button>}{canResume && <button type="button" title="继续" aria-label="继续 Agent" disabled={busy} onClick={() => control('resume')}><Play size={14} /></button>}{canCancel && <button type="button" title="取消" aria-label="取消 Agent" disabled={busy} onClick={() => control('cancel')}><Square size={13} /></button>}</div></footer>}
   </aside>;
+}
+
+function AgentTemplatePlanPreview({ plan, planId }: { plan: AgentTemplatePlan; planId: string }): React.JSX.Element {
+  const developerMode = useDeveloperMode();
+  const statusLabels = { ready: '可生成', skip: '跳过', needs_review: '需复核' } as const;
+  const counts = { ready: 0, skip: 0, needs_review: 0 };
+  for (const item of plan.items) counts[item.status] += 1;
+  return <div className="agent-plan">
+    <strong>{plan.templateName}</strong>
+    <p>{counts.ready} 张可生成 · {counts.skip} 张跳过 · {counts.needs_review} 张需复核</p>
+    <details>
+      <summary>逐图处理结果</summary>
+      <ul>{plan.items.map((item) => <li key={item.assetId}><strong>{item.fileName} · {statusLabels[item.status]}</strong>{item.reasons.length > 0 && <p>{item.reasons.join('；')}</p>}</li>)}</ul>
+    </details>
+    {developerMode && <TemplateDebug title="Agent 模板编排输出" data={{ planId, ...plan }} />}
+  </div>;
 }
 
 function Plan({ detail }: { detail: string | undefined }): React.JSX.Element {

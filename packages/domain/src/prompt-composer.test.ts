@@ -83,6 +83,19 @@ describe('generation prompt composer', () => {
     expect(prompt).not.toContain(analysis.summary);
   });
 
+  it('uses the unified template body while still including per-photo context and rule instructions', () => {
+    const prompt = composeGenerationPrompt({
+      templateBody: '清理背景。\n本图要求：{{user_instruction}}',
+      plan: { goal: '旧标题', allowedChanges: '', preserve: '', review: '', useTemplateBody: true },
+      analysis,
+      userInstruction: '降低天空高光'
+    });
+    expect(prompt).toContain('清理背景。\n本图要求：降低天空高光');
+    expect(prompt).toContain('移除背景路人');
+    expect(prompt).not.toContain('旧标题');
+    expect(prompt.match(/降低天空高光/g)).toHaveLength(1);
+  });
+
   it('filters per-photo analysis actions by plan type, confidence and risk before prompt composition', () => {
     const policy = applyRetouchPlanPolicy(analysis, {
       goal: '清理背景', allowedChanges: '', preserve: '', review: '',

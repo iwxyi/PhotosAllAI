@@ -1,3 +1,5 @@
+import { factRecordSchema, templateRuleSchema } from './template-facts';
+export * from './template-facts';
 import { z } from 'zod';
 import type { AgentSession, AgentSessionSummary, McpStatus } from './agent';
 import type { FileWorkflowConfig, FileWorkflowScope } from './file-workflow';
@@ -161,6 +163,7 @@ export type LibraryRestoreResult = z.infer<typeof libraryRestoreResultSchema>;
 
 export const appSettingsSchema = z.object({
   generationStorageMode: z.enum(['managed', 'portable']).default('managed'),
+  developerMode: z.boolean().default(false),
   mergeRawPairs: z.boolean().default(true),
   theme: z.enum([
     'system', 'dark', 'light',
@@ -539,7 +542,8 @@ export type CopyCatalogAssetsInput = z.infer<typeof copyCatalogAssetsInputSchema
 export const copyDisplayedFilesInputSchema = z.object({
   items: z.array(z.discriminatedUnion('kind', [
     z.object({ kind: z.literal('asset'), assetId: z.string().min(1) }),
-    z.object({ kind: z.literal('result'), resultId: z.string().uuid() })
+    z.object({ kind: z.literal('result'), resultId: z.string().uuid() }),
+    z.object({ kind: z.literal('generation-target'), assetId: z.string().min(1), fallbackAssetId: z.string().min(1), target: z.enum(['latest', 'preferred']) })
   ])).min(1).max(1000)
 });
 export type CopyDisplayedFilesInput = z.infer<typeof copyDisplayedFilesInputSchema>;
@@ -901,6 +905,7 @@ export type RetryFailedGenerationTasksReport = z.infer<typeof retryFailedGenerat
 
 export const enqueueTaskInputSchema = z.object({
   kind: taskKindSchema,
+  requestId: z.string().uuid().optional(),
   assetId: z.string().nullable().default(null),
   payload: z.record(z.string(), z.unknown()).default({})
 });
@@ -1089,6 +1094,7 @@ export const catalogAnnotationSchema = z.object({
 
 export const analysisResultSchema = z.object({
   schemaVersion: z.literal('1.0'),
+  facts: factRecordSchema.optional(),
   summary: z.string().min(1).max(1_000),
   report: z.string().min(1).max(20_000),
   quality: z.object({
@@ -1120,7 +1126,12 @@ export const retouchPlanSchema = z.object({
   review: z.string().trim().max(4_000).default(''),
   actionTypes: z.array(generativeActionSchema.shape.type).max(7).optional(),
   minimumConfidence: z.number().min(0).max(1).optional(),
-  skipHighRisk: z.boolean().optional()
+  skipHighRisk: z.boolean().optional(),
+  useTemplateBody: z.boolean().optional(),
+  ruleBody: z.boolean().optional(),
+  variants: z.array(z.object({ name: z.string().trim().min(1).max(80), body: z.string().trim().min(1).max(20_000) })).max(8)
+    .refine((variants) => new Set(variants.map(({ name }) => name)).size === variants.length, '变体名称须唯一').optional(),
+  rules: z.array(templateRuleSchema).max(12).optional()
 }).strict();
 export type RetouchPlan = z.infer<typeof retouchPlanSchema>;
 
@@ -1128,9 +1139,10 @@ export const promptTemplateSchema = z.object({
   id: z.string().uuid(),
   name: z.string().min(1).max(120),
   description: z.string().max(2_000),
-  category: z.string().min(1).max(100),
   body: z.string().min(1).max(20_000),
   plan: retouchPlanSchema.optional(),
+  compilationStatus: z.enum(['pending', 'compiled', 'failed']).optional(),
+  compilationError: z.string().optional(),
   exampleImage: z.string().max(8_000_000).refine((value) => value === '' || /^data:image\/[a-z0-9.+-]+;base64,/iu.test(value)),
   version: z.number().int().positive(),
   createdAt: z.number().nonnegative(),
@@ -1138,12 +1150,13 @@ export const promptTemplateSchema = z.object({
 });
 
 export type PromptTemplate = z.infer<typeof promptTemplateSchema>;
+export type ActiveTemplateCompilation = Pick<PromptTemplate, 'id' | 'version'> | null;
 
 export const savePromptTemplateInputSchema = promptTemplateSchema.omit({
-  id: true, version: true, createdAt: true, updatedAt: true
-}).extend({ id: z.string().uuid().optional(), description: z.string().trim().min(1).max(2_000), exampleImage: z.string().max(8_000_000).refine((value) => value === '' || /^data:image\/[a-z0-9.+-]+;base64,/iu.test(value)).optional() });
+  id: true, version: true, createdAt: true, updatedAt: true, compilationStatus: true, compilationError: true
+}).extend({ compileBody: z.boolean().optional(), id: z.string().uuid().optional(), description: z.string().trim().max(2_000).default(''), exampleImage: z.string().max(8_000_000).refine((value) => value === '' || /^data:image\/[a-z0-9.+-]+;base64,/iu.test(value)).optional() });
 
-export const promptTemplateSummarySchema = promptTemplateSchema.pick({ id: true, name: true, category: true, description: true, version: true, updatedAt: true });
+export const promptTemplateSummarySchema = promptTemplateSchema.pick({ id: true, name: true, description: true, version: true, updatedAt: true, compilationStatus: true });
 export type PromptTemplateSummary = z.infer<typeof promptTemplateSummarySchema>;
 
 export type SavePromptTemplateInput = Omit<z.infer<typeof savePromptTemplateInputSchema>, 'exampleImage'> & { exampleImage?: string | undefined };
@@ -1203,6 +1216,9 @@ export const generationTaskPayloadSchema = z.object({
   templateId: z.string().uuid().nullable().default(null),
   templateVersion: z.number().int().positive().nullable().default(null),
   resultIndex: z.number().int().positive(),
+  task_type: z.enum(['direct', 'planned']).optional(),
+  plan_id: z.string().uuid().optional(),
+  aspectRatio: z.string().regex(/^[1-9]\d?:[1-9]\d?$/u).optional(),
   storageMode: z.enum(['managed', 'portable']).default('managed'),
   analysisRevisionId: z.string().uuid().optional(),
   disabledActionIds: z.array(z.string().min(1).max(200)).max(1_000).optional().default([]),
@@ -1241,6 +1257,8 @@ export const generationResultSchema = z.object({
 });
 
 export type GenerationResult = z.infer<typeof generationResultSchema>;
+export type GenerationCardPreview = Pick<GenerationResult, 'id' | 'resultUrl' | 'width' | 'height'>;
+export type GenerationCardSummary = { count: number; preferred: GenerationCardPreview | null; latest: GenerationCardPreview | null };
 
 export const trashedGenerationResultSchema = generationResultSchema.extend({
   trashedAt: z.number().nonnegative()
@@ -1353,7 +1371,8 @@ export interface DesktopApi {
   updateMenuState(state: MenuState): void;
   getAppInfo(): Promise<AppInfo>;
   getAppSettings(): Promise<AppSettings>;
-  saveAppSettings(input: AppSettings): Promise<AppSettings>;
+  saveAppSettings(input: Partial<AppSettings>): Promise<AppSettings>;
+  onDeveloperModeChanged(listener: (enabled: boolean) => void): () => void;
   getDiagnosticSnapshot(): Promise<DiagnosticSnapshot>;
   exportDiagnosticSnapshot(): Promise<DiagnosticExportResult>;
   runLibraryIntegrityCheck(): Promise<LibraryIntegrityReport>;
@@ -1367,7 +1386,8 @@ export interface DesktopApi {
   listCatalogAssetPage(input: ListCatalogAssetsInput, diagnosticId?: string): Promise<CatalogAssetPage>;
   resolveCatalogAssetCount(token: string, diagnosticId?: string): Promise<number | null>;
   reportCatalogTiming(sample: PerformanceSample): void;
-  listCatalogFolders(input?: { background?: boolean }): Promise<CatalogFolder[]>;
+  listCatalogFolders(input?: { background?: boolean; includeUnindexed?: boolean }): Promise<CatalogFolder[]>;
+  onCatalogFolderNavigationChanged(listener: () => void): () => void;
   listCatalogFolderNavigation(input: { expandedIds: string[]; selectedFolderIds: string[] }): Promise<CatalogFolderNavigation>;
   listCatalogTags(): Promise<CatalogTag[]>;
   deleteCatalogTag(tagId: DeleteCatalogTagInput): Promise<void>;
@@ -1450,13 +1470,17 @@ export interface DesktopApi {
   resizeQueuedGenerationBatch(input: ResizeQueuedGenerationBatchInput): Promise<PersistedTask[]>;
   listPromptTemplates(): Promise<PromptTemplate[]>;
   getPromptTemplate(templateId: string): Promise<PromptTemplate>;
+  planGenerationShots(input: { prompt: string; count: number }): Promise<string[]>;
   savePromptTemplate(input: SavePromptTemplateInput): Promise<PromptTemplate>;
   archivePromptTemplate(templateId: string): Promise<void>;
-  movePromptTemplateCategory(input: { from: string; to: string }): Promise<number>;
+  resumeTemplateCompilation(): Promise<void>;
+  retryTemplateCompilation(templateId: string): Promise<void>;
+  onTemplateCompilationChanged(listener: (active: ActiveTemplateCompilation) => void): () => void;
   listAnalysisRevisions(assetId: string): Promise<AnalysisRevision[]>;
   listGenerationResults(assetId: string): Promise<GenerationResult[]>;
   listGenerationFamily(assetId: string): Promise<GenerationResult[]>;
   listGenerationFamilyPage(assetIds: string[]): Promise<Record<string, GenerationResult[]>>;
+  listGenerationCardSummaries(assetIds: string[]): Promise<Record<string, GenerationCardSummary>>;
   countGenerationFamilies(assetIds: string[]): Promise<Record<string, number>>;
   listGenerationResultsPage(assetIds: string[]): Promise<Record<string, GenerationResult[]>>;
   onGenerationResultsChanged(listener: (assetId: string) => void): () => void;

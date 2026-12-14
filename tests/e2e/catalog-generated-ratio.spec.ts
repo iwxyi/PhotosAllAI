@@ -60,6 +60,24 @@ test('legacy portrait generation has portrait geometry from the first visible fr
     expect(visibleRatios.filter((ratio) => ratio >= 1)).toEqual([]);
     const persisted = await page.evaluate(async ({ assetId, id }) => (await window.desktopApi.listGenerationResults(assetId)).find((item) => item.id === id), { assetId: source.id, id: resultId });
     expect(persisted).toMatchObject({ width: 1800, height: 2251 });
+    const version = page.getByRole('combobox', { name: '图库流程版本' });
+    const image = card.locator('img:not(.catalog-image-previous)');
+    const original = /^photoasset:\/\/thumbnail\//;
+    const generated = `photoresult://result/${resultId}`;
+    await version.selectOption('preferred-ai');
+    await expect(image).toHaveAttribute('src', original);
+    await page.evaluate((id) => window.desktopApi.updateGenerationResultReview({ resultId: id, reviewState: 'preferred' }), resultId);
+    await expect(image).toHaveAttribute('src', generated);
+    await expect(card.getByLabel('1 张 AI 生成图')).toBeVisible();
+    await version.selectOption('stage:original');
+    await expect(image).toHaveAttribute('src', original);
+    await version.selectOption('latest-ai');
+    await expect(image).toHaveAttribute('src', generated);
+    await page.evaluate((assetId) => window.desktopApi.copyDisplayedImage({
+      items: [{ kind: 'generation-target', assetId, fallbackAssetId: assetId, target: 'latest' }]
+    }), source.id);
+    const copied = await app.evaluate(({ clipboard }) => clipboard.readImage().getSize());
+    expect(copied.height).toBeGreaterThan(copied.width);
   } finally {
     await app.close();
     await rm(root, { recursive: true, force: true });

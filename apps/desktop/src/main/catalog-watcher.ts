@@ -1,9 +1,10 @@
 import { watch } from 'node:fs';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 
 import type { CatalogService } from './catalog-service';
 
-type CatalogReconciler = Pick<CatalogService, 'synchronizeImportedRoot' | 'synchronizeImportedFile' | 'synchronizeImportedDirectory'> & Partial<Pick<CatalogService, 'synchronizeFolder'>>;
+type CatalogReconciler = Pick<CatalogService, 'synchronizeImportedRoot' | 'synchronizeImportedFile' | 'synchronizeImportedDirectory'> & Partial<Pick<CatalogService, 'synchronizeFolder' | 'synchronizeFolderInBackground'>>;
 type WatchHandle = {
   close(): void;
   on(event: 'error', listener: (error: Error) => void): unknown;
@@ -38,6 +39,7 @@ export class CatalogWatcher {
   readonly #lastScopeScans = new Map<string, number>();
   #activeScopes: Map<string, Array<{ id: string; path: string }>> | null = null;
   #active = false;
+  #backgroundScan: AbortController | null = null;
   #watchFailures = 0;
   #reconciliationFailures = 0;
   #fullScans = 0;
@@ -101,6 +103,7 @@ export class CatalogWatcher {
 
   stop(): void {
     this.#active = false;
+    this.#backgroundScan?.abort();
     for (const watcher of this.#watchers.values()) watcher.close();
     this.#watchers.clear();
     this.#folders.clear();
@@ -253,14 +256,32 @@ export class CatalogWatcher {
           const startedAt = performance.now();
           this.#lastScopeScans.set(id, Date.now());
           this.#onFullScanStart?.(pending.root);
+          const scan = new AbortController();
+          this.#backgroundScan = scan;
           try {
-            await this.#catalog.synchronizeFolder?.(id);
-            await this.#onChanged();
+            if (this.#catalog.synchronizeFolderInBackground) {
+              const changed = await this.#catalog.synchronizeFolderInBackground(id, {
+                signal: scan.signal,
+                checkpoint: async () => {
+                  while (!this.#canRunBackgroundScan() && !this.#dirtyFolders.size && !this.#dirtyRenames.size && !this.#dirtyFiles.size) {
+                    await delay(250, undefined, { signal: scan.signal });
+                  }
+                  scan.signal.throwIfAborted();
+                }
+              });
+              if (changed && !scan.signal.aborted) await this.#onChanged();
+            } else {
+              await this.#catalog.synchronizeFolder?.(id);
+              if (!scan.signal.aborted) await this.#onChanged();
+            }
             this.#onFullScanEnd?.(pending.root);
           } catch (error) {
-            this.#reconciliationFailures += 1;
-            this.#onFullScanEnd?.(pending.root, error);
+            if (!scan.signal.aborted) {
+              this.#reconciliationFailures += 1;
+              this.#onFullScanEnd?.(pending.root, error);
+            }
           } finally {
+            this.#backgroundScan = null;
             this.#fullScans += 1;
             this.#fullScanMsTotal += performance.now() - startedAt;
           }

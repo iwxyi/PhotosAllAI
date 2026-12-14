@@ -20,6 +20,29 @@ afterEach(async () => {
 });
 
 describe('catalog image discovery', () => {
+  it('reports background folder changes without refreshing the catalog for unchanged scans', async () => {
+    const temporary = await createTemporaryDirectory();
+    const directory = path.join(temporary, 'photos');
+    await mkdir(directory);
+    const file = path.join(directory, 'one.jpg');
+    await writeFile(file, 'first');
+    const catalog = new CatalogService(path.join(temporary, 'catalog.sqlite'));
+    const control = { signal: new AbortController().signal, checkpoint: async () => {} };
+    try {
+      await catalog.importFolders([directory]);
+      const folderId = catalog.listFolders()[0]!.id;
+      const unchanged = catalog.catalogVersion();
+      expect(await catalog.synchronizeFolderInBackground(folderId, control)).toBe(false);
+      expect(catalog.catalogVersion()).toBe(unchanged);
+      await writeFile(file, 'edited with a different size');
+      expect(await catalog.synchronizeFolderInBackground(folderId, control)).toBe(true);
+      await rm(file);
+      expect(await catalog.synchronizeFolderInBackground(folderId, control)).toBe(true);
+      expect(catalog.listFolders()[0]?.offlineCount).toBe(1);
+      expect(await catalog.synchronizeFolderInBackground(folderId, control)).toBe(false);
+    } finally { catalog.close(); }
+  });
+
   it('keeps videos visible while image dimensions are being indexed', async () => {
     const root = await createTemporaryDirectory();
     const media = path.join(root, 'media');
@@ -804,7 +827,7 @@ describe('catalog image discovery', () => {
     try {
       expect(repaired.listSmartCollections()).toHaveLength(6);
       const verification = new DatabaseSync(databasePath);
-      expect(verification.prepare('PRAGMA user_version').get()).toEqual({ user_version: 17 });
+      expect(verification.prepare('PRAGMA user_version').get()).toEqual({ user_version: 18 });
       expect(verification.prepare("SELECT name FROM sqlite_master WHERE name = 'asset_exif'").get()).toEqual({ name: 'asset_exif' });
       expect(verification.prepare('PRAGMA table_info(asset_exif)').all()).toContainEqual(expect.objectContaining({ name: 'dimension_version' }));
       verification.close();

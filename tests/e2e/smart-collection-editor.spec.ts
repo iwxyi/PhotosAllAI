@@ -1,8 +1,10 @@
 import path from 'node:path';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { _electron as electron, expect, test } from '@playwright/test';
 import { CatalogService } from '../../apps/desktop/src/main/catalog-service';
+
+const photoFixture = path.resolve('apps/desktop/src/renderer/public/demo/portrait.jpg');
 
 test('creates and edits a smart collection with a selected directory and condition', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'photo-smart-editor-'));
@@ -11,8 +13,8 @@ test('creates and edits a smart collection with a selected directory and conditi
   await mkdir(path.join(userData, 'library'), { recursive: true });
   await mkdir(path.join(source, 'A'), { recursive: true });
   await mkdir(path.join(source, 'B'), { recursive: true });
-  await writeFile(path.join(source, 'A', 'keep.jpg'), 'keep');
-  await writeFile(path.join(source, 'B', 'other.jpg'), 'other');
+  await copyFile(photoFixture, path.join(source, 'A', 'keep.jpg'));
+  await copyFile(photoFixture, path.join(source, 'B', 'other.jpg'));
   const catalog = new CatalogService(path.join(userData, 'library', 'catalog.sqlite'));
   await catalog.importFolders([source]);
   catalog.close();
@@ -59,7 +61,7 @@ test('selects a whole scope and disables its children', async () => {
   const source = path.join(root, 'photos');
   await mkdir(path.join(userData, 'library'), { recursive: true });
   await mkdir(path.join(source, 'child'), { recursive: true });
-  await writeFile(path.join(source, 'child', 'one.jpg'), 'one');
+  await copyFile(photoFixture, path.join(source, 'child', 'one.jpg'));
   const catalog = new CatalogService(path.join(userData, 'library', 'catalog.sqlite'));
   await catalog.importFolders([source]);
   catalog.close();

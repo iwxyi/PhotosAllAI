@@ -87,18 +87,37 @@ test('hands a gallery drag to native files only after leaving the window', async
 });
 
 test('returning from a native file drag keeps the gallery clickable', async () => {
-  await page.getByRole('treeitem', { name: /source/ }).click();
-  const card = page.getByRole('option', { name: /MOVE.jpg/ });
-  const bounds = await card.boundingBox();
-  expect(bounds).toBeTruthy();
-  await page.mouse.move(bounds!.x + bounds!.width / 2, bounds!.y + bounds!.height / 2);
-  await page.mouse.down();
-  await page.mouse.move(bounds!.x + bounds!.width / 2 + 25, bounds!.y + bounds!.height / 2 + 25, { steps: 5 });
-  await page.mouse.move(-10, bounds!.y + bounds!.height / 2, { steps: 8 });
-  await page.mouse.up();
-  await expect(page.locator('.photo-drag-preview')).toHaveCount(0);
-  await page.getByRole('treeitem', { name: /target/ }).click({ timeout: 3_000 });
-  await expect(page.getByRole('treeitem', { name: /target/ })).toHaveAttribute('aria-selected', 'true');
+  // Playwright sends the mouse-up to Chromium. AppKit requires a native mouse-up to end its drag.
+  await app.evaluate(({ BrowserWindow }) => {
+    const contents = BrowserWindow.getAllWindows()[0]!.webContents;
+    const state = process as typeof process & { originalStartDrag?: typeof contents.startDrag; nativeDrag?: string[] };
+    state.originalStartDrag = contents.startDrag;
+    contents.startDrag = ({ file, files }) => { state.nativeDrag = files ?? [file]; };
+  });
+  try {
+    await page.getByRole('treeitem', { name: /source/ }).click();
+    const card = page.getByRole('option', { name: /MOVE.jpg/ });
+    const bounds = await card.boundingBox();
+    expect(bounds).toBeTruthy();
+    await page.mouse.move(bounds!.x + bounds!.width / 2, bounds!.y + bounds!.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(bounds!.x + bounds!.width / 2 + 25, bounds!.y + bounds!.height / 2 + 25, { steps: 5 });
+    await page.mouse.move(-10, bounds!.y + bounds!.height / 2, { steps: 8 });
+    await expect.poll(() => app.evaluate(() => (process as typeof process & { nativeDrag?: string[] }).nativeDrag))
+      .toEqual([path.join(sourceDirectory, 'MOVE.jpg')]);
+    await page.mouse.up();
+    await expect(page.locator('.photo-drag-preview')).toHaveCount(0);
+    await page.getByRole('treeitem', { name: /target/ }).click({ timeout: 3_000 });
+    await expect(page.getByRole('treeitem', { name: /target/ })).toHaveAttribute('aria-selected', 'true');
+  } finally {
+    await app.evaluate(({ BrowserWindow }) => {
+      const contents = BrowserWindow.getAllWindows()[0]!.webContents;
+      const state = process as typeof process & { originalStartDrag?: typeof contents.startDrag; nativeDrag?: string[] };
+      if (state.originalStartDrag) contents.startDrag = state.originalStartDrag;
+      delete state.originalStartDrag;
+      delete state.nativeDrag;
+    });
+  }
 });
 
 test('moves by default and copies with the platform copy modifier when dropped on a linked folder', async () => {
@@ -162,5 +181,10 @@ test('drops photos into a newly created child folder', async () => {
   await expect(page.getByRole('treeitem', { name: /^精选照片 1/ })).toBeVisible();
   expect((await stat(path.join(targetDirectory, '精选照片', 'COPY.jpg'))).isFile()).toBe(true);
   await page.reload();
-  await expect(page.getByRole('treeitem', { name: /^精选照片 1/ })).toBeVisible();
+  const renamedChild = page.getByRole('treeitem', { name: /^精选照片 1/ });
+  await expect(renamedChild).toBeVisible();
+  if (await renamedChild.getAttribute('aria-selected') !== 'true') await renamedChild.click();
+  await expect(renamedChild).toHaveAttribute('aria-selected', 'true');
+  await expect(page.locator('.catalog-card')).toHaveCount(1);
+  await expect(page.getByRole('option', { name: 'COPY.jpg', exact: true }).locator('img.is-ready')).toBeVisible();
 });

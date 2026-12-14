@@ -277,6 +277,35 @@ describe('safe catalog file moves', () => {
     expect(await readFile(path.join(context.source, 'copy.jpg'), 'utf8')).toBe('content:copy.jpg');
   });
 
+  it('keeps both sidebar snapshots current through a batch move, RAW pairing changes, undo and removal', async () => {
+    const { catalog, databasePath, targetFolderId } = await fixture(['capture.NEF', 'capture.jpg', 'other.jpg']);
+    const source = catalog.listFolders().find(({ name }) => name === 'source')!;
+    catalog.listFolders(true);
+    const newFolder = (await catalog.createFolder({ parentFolderId: targetFolderId })).folder;
+    const child = (await catalog.renameFolder({ folderId: newFolder.id, name: 'edited' })).folder;
+    const service = new FileOperationService(databasePath, undefined, null, process.platform, catalog);
+    services.push(service);
+    const counts = (merged: boolean, expected: Record<string, number>) => {
+      const navigation = catalog.listFolderNavigation([targetFolderId], [], merged, false);
+      expect(navigation.stale).toBe(false);
+      expect(Object.fromEntries(navigation.folders.map(({ id, assetCount }) => [id, assetCount]))).toEqual(expected);
+    };
+    counts(false, { [source.id]: 3, [targetFolderId]: 0, [child.id]: 0 });
+    counts(true, { [source.id]: 2, [targetFolderId]: 0, [child.id]: 0 });
+    const assetIds = catalog.listAssets().filter(({ fileName }) => fileName.endsWith('.jpg')).map(({ id }) => id);
+    const moved = await service.move({ assetIds, targetFolderId: child.id, includeCompanions: false });
+    expect(moved.status).toBe('completed');
+    counts(false, { [source.id]: 1, [targetFolderId]: 2, [child.id]: 2 });
+    counts(true, { [source.id]: 1, [targetFolderId]: 2, [child.id]: 2 });
+    await service.undo({ operationId: moved.operationId });
+    counts(true, { [source.id]: 2, [targetFolderId]: 0, [child.id]: 0 });
+    await service.removeFromCatalog({ assetIds });
+    await catalog.synchronizeFolder(source.id);
+    await catalog.synchronizeImportedFile(catalog.resolveFolderPath(source.id)!, 'capture.jpg');
+    counts(false, { [source.id]: 1, [targetFolderId]: 0, [child.id]: 0 });
+    counts(true, { [source.id]: 1, [targetFolderId]: 0, [child.id]: 0 });
+  });
+
   it('reserves deterministic conflict names without overwriting destination files', async () => {
     const context = await fixture();
     await writeFile(path.join(context.target, 'photo.jpg'), 'keep-me');

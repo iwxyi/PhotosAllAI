@@ -147,8 +147,10 @@ test('moves, copies, and renames originals through safe file dialogs', async () 
   await page.getByRole('button', { name: '打开工作区' }).click();
   await page.getByRole('menuitem', { name: '任务中心' }).click();
   await page.getByRole('button', { name: '文件分类' }).click();
-  await expect(page.locator('.task-center-page .operation-history-row')).toHaveCount(4);
-  await expect(page.getByText('从图库移除', { exact: true })).toBeVisible();
+  const originalFileOperations = page.locator('.task-center-page .operation-history-row').filter({
+    has: page.locator('strong').filter({ hasText: /^(从图库移除|重命名|复制原图|移动原图)$/ })
+  });
+  await expect(originalFileOperations.locator('strong')).toHaveText(['从图库移除', '重命名', '复制原图', '移动原图']);
   await page.getByLabel('撤销重命名').click();
   await expect(page.locator('.task-center-page').getByRole('status')).toContainText('已撤销重命名');
   expect(await readFile(path.join(targetDirectory, 'MOVE_ME.jpg'))).not.toHaveLength(0);

@@ -18,11 +18,13 @@ import type { TaskService } from './task-service';
 import type { TemplateService } from './template-service';
 import type { ExportPresetService } from './export-preset-service';
 import type { AppSettingsService } from './app-settings-service';
+import type { ProviderService } from './provider-service';
+import { planTextShots, saveCompiledTemplate } from './template-rule-compiler';
 import { toRendererTask } from './task-sanitizer';
 
 export function createAgentProgramTools(d: {
   catalog: CatalogService; files: FileOperationService; generation: GenerationService; tasks: TaskService;
-  templates: TemplateService; imageCache: ImageCacheService; exportPresets: ExportPresetService; settings: AppSettingsService;
+  templates: TemplateService; providers: Pick<ProviderService, 'list' | 'resolve'>; imageCache: ImageCacheService; exportPresets: ExportPresetService; settings: AppSettingsService;
   wake(): void; cancelTask(id: string): void; changed(): void; watchFolders(): void;
   relocate(assetId: string, previous: { path: string; fileName: string } | null): Promise<void>;
   settingsChanged(): Promise<void>; diagnostics(): Promise<unknown>;
@@ -32,8 +34,8 @@ export function createAgentProgramTools(d: {
       execute: async (raw, c) => ({ result: await run(schema.parse(raw), c) }) });
   const ids = z.array(z.string().min(1)).min(1).max(500);
   const selectFolderBatch = (folderId: string, c: AgentToolContext, next = false, batchSize = 100) => {
-    const folder = d.catalog.listFolders().find((item) => item.id === folderId);
-    if (!folder) throw new Error('FOLDER_NOT_FOUND');
+    const folderName = d.catalog.resolveFolderName(folderId);
+    if (!folderName) throw new Error('FOLDER_NOT_FOUND');
     if (next && c.session.folderScope?.folderId !== folderId) throw new Error('没有可继续的文件夹范围，请先选择该文件夹');
     if (next) {
       const current = new Set(c.session.assetIds);
@@ -47,7 +49,7 @@ export function createAgentProgramTools(d: {
     const start = next ? c.session.folderScope!.nextIndex : 0;
     const batch = next ? (c.session.folderScope!.batch ?? 1) + 1 : 1;
     const assetIds = snapshot.slice(start, start + batchSize);
-    if (next && !assetIds.length) return { folderId, folderName: folder.name, assetIds: [], added: 0, batch: batch - 1, total: snapshot.length, selectedBefore: start, remaining: 0, hasNext: false };
+    if (next && !assetIds.length) return { folderId, folderName, assetIds: [], added: 0, batch: batch - 1, total: snapshot.length, selectedBefore: start, remaining: 0, hasNext: false };
     if (snapshot.length <= batchSize && !next) {
       const merged = [...new Set([...c.session.assetIds, ...assetIds])];
       if (merged.length > 500) throw new Error('合并后的会话范围超过 500 张，请先在新会话中选择该文件夹');
@@ -59,7 +61,7 @@ export function createAgentProgramTools(d: {
       if (next) { c.session.turns = 0; c.session.outputs = 0; }
     }
     c.save();
-    return { folderId, folderName: folder.name, assetIds, added: assetIds.length, batch, total: snapshot.length,
+    return { folderId, folderName, assetIds, added: assetIds.length, batch, total: snapshot.length,
       selectedBefore: start, remaining: snapshot.length - start - assetIds.length, hasNext: start + assetIds.length < snapshot.length };
   };
   const scope = (assetIds: string[], c: AgentToolContext) => {
@@ -201,9 +203,9 @@ export function createAgentProgramTools(d: {
     define('scope.folder', '按需读取已关联文件夹及子文件夹中的下一段图片。batchSize 可按任务选择 1–200，默认 100；返回已选数量、剩余数量及 hasNext。处理当前范围后用相同 folderId、next=true 继续，直到 hasNext=false；每次可调整 batchSize。', z.object({ folderId: z.string().min(1), next: z.boolean().optional(), batchSize: z.number().int().min(1).max(200).optional() }).strict(), false, true, (a, c) => selectFolderBatch(a.folderId, c, a.next, a.batchSize)),
     define('catalog.stats', '图库图片总数和离线数量。', z.object({}).strict(), false, true, () => d.catalog.getStats()),
     define('tags.list', '读取图库标签。', z.object({}).strict(), false, true, () => d.catalog.listTags()),
-    define('collections.list', '读取智能集合及其筛选规则。', z.object({}).strict(), false, true, () => d.catalog.listSmartCollections()),
-    define('collections.save', '创建或更新智能集合规则。先读取 collections.list，更新时传原 id；只改变应用内动态筛选定义，不移动照片。', saveSmartCollectionInputSchema, false, false, (a) => { const result = d.catalog.saveSmartCollection(a); d.changed(); return result; }),
-    define('collections.delete', '删除指定智能集合定义，不删除原图；默认集合不可删除。', idSchema, true, false, (a) => { const collection = d.catalog.listSmartCollections().find((item) => item.id === a.id); if (!collection || collection.isDefault) throw new Error('SMART_COLLECTION_NOT_DELETABLE'); d.catalog.deleteSmartCollection(a.id); d.changed(); return { deleted: a.id }; }),
+    define('collections.list', '读取智能集合及其筛选规则。', z.object({}).strict(), false, true, () => d.catalog.listSmartCollectionsInBackground()),
+    define('collections.save', '创建或更新智能集合规则。先读取 collections.list，更新时传原 id；只改变应用内动态筛选定义，不移动照片。', saveSmartCollectionInputSchema, false, false, async (a) => { const result = await d.catalog.saveSmartCollectionInBackground(a); d.changed(); return result; }),
+    define('collections.delete', '删除指定智能集合定义，不删除原图；默认集合不可删除。', idSchema, true, false, (a) => { if (!d.catalog.isCustomSmartCollection(a.id)) throw new Error('SMART_COLLECTION_NOT_DELETABLE'); d.catalog.deleteSmartCollection(a.id); d.changed(); return { deleted: a.id }; }),
     define('albums.save', '创建或重命名相册，不移动原文件。', saveCatalogAlbumInputSchema, false, false, (a) => { const r = d.catalog.saveAlbum(a); d.changed(); return r; }),
     define('albums.delete', '删除相册定义，照片保留。', idSchema, true, false, (a) => { d.catalog.deleteAlbum(a.id); d.changed(); return { deleted: a.id }; }),
     define('folders.import', '关联用户明确指定的绝对目录并导入照片，不移动原文件。自动选择首个新关联文件夹，每批最多 100 张；完成当前批后用 scope.folder(next=true) 继续，多个文件夹依次选择。', z.object({ paths: z.array(z.string().min(1)).min(1).max(20) }).strict(), false, false, async (a, c) => {
@@ -219,15 +221,8 @@ export function createAgentProgramTools(d: {
     define('folders.synchronize', '重新扫描已关联文件夹的新增和离线图片。', z.object({ folderId: z.string().min(1) }).strict(), false, true, async (a) => { const r = await d.catalog.synchronizeFolder(a.folderId); d.changed(); return r; }),
     define('folders.create', '在已关联父目录创建新文件夹，返回名称与 ID。', createCatalogFolderInputSchema, false, false, async (a) => { const r = await d.catalog.createFolder(a); d.watchFolders(); d.changed(); return r; }),
     define('folders.rename', '重命名已关联文件夹并同步目录内 AI 版本位置。', renameCatalogFolderInputSchema, true, false, async (a) => {
-      const before = new Map<string, { path: string; fileName: string } | null>();
-      let page = d.catalog.listAssetPage({ folderId: a.folderId, workflow: false, limit: 500 });
-      for (;;) {
-        for (const asset of page.items) before.set(asset.id, d.catalog.resolveAssetFile(asset.id));
-        if (!page.nextCursor) break;
-        page = d.catalog.listAssetPage({ folderId: a.folderId, workflow: false, limit: 500, cursor: page.nextCursor });
-      }
       const r = await d.catalog.renameFolder(a);
-      for (const [id, previous] of before) await d.relocate(id, previous);
+      for (const item of r.relocations) await d.relocate(item.assetId, { path: item.previousPath, fileName: item.previousFileName });
       d.watchFolders(); d.changed(); return r;
     }),
     define('folders.move', '移动已关联文件夹并同步目录内 AI 版本位置。', moveCatalogFolderInputSchema, true, false, async (a) => {
@@ -267,10 +262,33 @@ export function createAgentProgramTools(d: {
     }),
     define('tasks.reorder', '调整本会话排队任务顺序。', moveQueuedTaskInputSchema, false, false, (a, c) => { taskScope(a.taskId, c); return toRendererTask(d.tasks.moveQueued(a)); }),
     define('tasks.update-generation', '修改本会话尚未执行的生成任务提示词。', updateQueuedGenerationTaskInputSchema, false, true, (a, c) => { taskScope(a.taskId, c); return toRendererTask(d.tasks.updateQueuedGeneration(a)); }),
-    define('templates.list', '读取提示词模板候选目录，仅包含名称、用户自定义分类和简短描述，不包含正文。用户要求 Agent 自行选择模板时，先根据描述筛选候选列表；再按需调用 templates.get 读取候选模板正文后判断是否使用。', z.object({}).strict(), false, true, () => d.templates.listSummaries()),
+    define('templates.list', '读取提示词模板候选目录，返回名称和说明；没有说明时提供正文短摘。用户要求 Agent 自行选择模板时，先根据描述筛选候选列表；再按需调用 templates.get 读取候选模板正文后判断是否使用。', z.object({}).strict(), false, true, () => d.templates.listSummaries()),
     define('templates.get', '按模板 ID 读取单个模板的正文和选择信息，不返回示例图片数据。选择模板前，先从 templates.list 候选目录筛选，再读取少数候选的详细正文进行判断。', z.object({ id: z.string().uuid() }).strict(), false, true, (a) => { const { exampleImage: _exampleImage, ...template } = d.templates.get(a.id); return template; }),
-    define('templates.save', '创建提示词模板或保存指定模板的新版本；传 id 表示修改，历史版本会保留。根据用户的简短意图主动扩写为专业、具体、可执行的修图提示词，包含目标、操作边界、主体/身份保护、光影与质感保留、伪影检查和变量占位符；不要只把用户原话复制进 body。保存后再调用 templates.list 核实实际结果。', savePromptTemplateInputSchema, false, false, (a) => { const result = d.templates.save(a); d.changed(); return result; }),
-    define('templates.save-batch', '批量创建模板或保存多个模板的新版本，最多 50 项；每项都应根据意图优化为完整、专业、可执行的修图提示词。已有模板传 id 创建新版本。先 templates.list 检查目标，再保存并读取核实；回执会分别列出成功与失败。', templateBatchSchema, false, false, (a) => { const templates: unknown[] = []; const failed: Array<{ name: string; error: string }> = []; for (const item of a.templates) { try { templates.push(d.templates.save(item)); } catch (error) { failed.push({ name: item.name, error: error instanceof Error ? error.message : String(error) }); } } if (templates.length) d.changed(); return { saved: templates.length, templates, failed }; }),
+    define('templates.save', '创建模板或保存新版本。普通指令可直接使用，正文中的自然语言条件会由程序编译为规则。保留用户的条件和要求；保存后检查返回的 compile_status，invalid 时报告错误或调整原文。', savePromptTemplateInputSchema, false, false, async (a, c) => {
+      const result = await saveCompiledTemplate(d.templates, d.providers, a, c?.signal);
+      d.changed();
+      return result;
+    }),
+    define('templates.save-batch', '批量保存最多 50 项模板；每项和 templates.save 使用同一编译流程。返回成功和失败的详情。', templateBatchSchema, false, false, async (a, c) => {
+      const templates: unknown[] = [];
+      const failed: Array<{ name: string; error: string }> = [];
+      try {
+        for (const item of a.templates) {
+          c?.signal?.throwIfAborted();
+          try { templates.push(await saveCompiledTemplate(d.templates, d.providers, item, c?.signal)); }
+          catch (error) {
+            c?.signal?.throwIfAborted();
+            failed.push({ name: item.name, error: error instanceof Error ? error.message : String(error) });
+          }
+        }
+      } finally {
+        if (templates.length) d.changed();
+      }
+      return { saved: templates.length, templates, failed };
+    }),
+    define('generation.plan-shots', '根据文生图提示词规划 2 至 8 张独立作品的动作、角度或构图变化，返回每张的建议，不创建任务。与批量工作区的动作规划共用同一模型调用。', z.object({
+      prompt: z.string().trim().min(1).max(50_000), count: z.number().int().min(2).max(8)
+    }).strict(), false, false, async (a, c) => ({ poses: await planTextShots(a.prompt, a.count, d.providers, c.signal) })),
     define('templates.set-examples', '把当前会话中选中的图片分别设为现有模板的示例图。先用 templates.list 查模板 ID，再将每个 templateId 与 assetId 明确配对；一个模板只能有一张示例图，多个模板可以批量分配。', templateExamplesSchema, false, false, async (a, c) => {
       scope(a.assignments.map((item) => item.assetId), c);
       const saved: Array<{ templateId: string; assetId: string; version: number }> = [];
@@ -281,7 +299,7 @@ export function createAgentProgramTools(d: {
           const path = await d.imageCache.getOrCreate(assetId, 'thumbnail', undefined, 'visible');
           if (!path) throw new Error('图片不可用或缩略图生成失败');
           const exampleImage = `data:image/jpeg;base64,${(await readFile(path)).toString('base64')}`;
-          const updated = d.templates.save({ id: templateId, name: template.name, category: template.category, description: template.description, body: template.body, exampleImage });
+          const updated = d.templates.save({ id: templateId, name: template.name, description: template.description, body: template.body, plan: template.plan, exampleImage }, template.compilationStatus === 'compiled' ? 'compiled' : template.compilationStatus ? 'pending' : undefined);
           saved.push({ templateId, assetId, version: updated.version });
         } catch (error) {
           failed.push({ templateId, assetId, error: error instanceof Error ? error.message : String(error) });

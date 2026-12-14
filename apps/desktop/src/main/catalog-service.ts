@@ -109,8 +109,16 @@ function stableFolderId(folderPath: string): string {
   return createHash('sha256').update(folderPath).digest('hex').slice(0, 32);
 }
 
+function normalizePathKey(value: string, separator: string): string {
+  return value.split(separator).map((part) => part.normalize('NFC').toLocaleLowerCase('en-US')).join('/');
+}
+
+function hashDirectoryId(hash: typeof createHash, separator: string, rootId: string, relativePath: string): string {
+  return hash('sha256').update(`${rootId}\0${normalizePathKey(relativePath, separator)}`).digest('hex').slice(0, 32);
+}
+
 function stableDirectoryId(rootId: string, relativePath: string): string {
-  return createHash('sha256').update(`${rootId}\0${normalizeRelativePath(relativePath)}`).digest('hex').slice(0, 32);
+  return hashDirectoryId(createHash, path.sep, rootId, relativePath);
 }
 
 async function* walkImages(root: string, strict = false): AsyncGenerator<string> {
@@ -140,6 +148,12 @@ async function* walkImages(root: string, strict = false): AsyncGenerator<string>
   }
 }
 
+type FolderScanControl = { signal: AbortSignal; checkpoint: () => Promise<void> };
+type FolderSyncResult = { discovered: number; offline: number };
+
+type WorkflowCatalogMember = Pick<CatalogAsset, 'id' | 'folderId' | 'fileName' | 'relativePath'>;
+type WorkflowSourcePage<T> = { items: T[]; nextCursor: CatalogAssetPage['nextCursor'] };
+
 type AssetCountQuery = {
   key: string;
   version: string;
@@ -148,6 +162,114 @@ type AssetCountQuery = {
   values: Array<string | number>;
 };
 
+
+type FolderDirectory = { rootId: string; rootPath: string; relativePath: string };
+type FolderTreeSnapshot = { folders: CatalogFolder[]; lookup: Map<string, FolderDirectory> };
+
+function buildFolderTree(database: DatabaseSync, path: typeof import('node:path'), stableDirectoryId: (rootId: string, relativePath: string) => string, requireIndexedDimensions: boolean): FolderTreeSnapshot {
+  const roots = database.prepare(`
+    SELECT id, path, name FROM folders WHERE removed_at IS NULL
+    ORDER BY name COLLATE NOCASE ASC, id ASC
+  `).all() as { id: string; path: string; name: string }[];
+  const paths = database.prepare(`SELECT assets.path, assets.offline_at FROM assets
+    ${requireIndexedDimensions ? `JOIN asset_exif ON asset_exif.asset_id = assets.id
+      AND asset_exif.source_size = assets.size_bytes
+      AND asset_exif.source_modified_at = assets.modified_at
+      AND asset_exif.width > 0 AND asset_exif.height > 0` : ''}
+    WHERE assets.path >= ? AND assets.path < ? AND assets.removed_at IS NULL`);
+  const result: CatalogFolder[] = [];
+  const lookup = new Map<string, { rootId: string; rootPath: string; relativePath: string }>();
+  for (const root of roots) {
+    lookup.set(root.id, { rootId: root.id, rootPath: root.path, relativePath: '' });
+    const rootFolder: CatalogFolder = { id: root.id, name: root.name, assetCount: 0, offlineCount: 0, parentId: null, rootId: root.id, depth: 0, isRoot: true };
+    result.push(rootFolder);
+    const directories = new Map<string, { assetCount: number; offlineCount: number }>();
+    for (const item of database.prepare('SELECT path FROM created_directories WHERE root_id = ?').all(root.id) as { path: string }[]) {
+      let relative = path.relative(root.path, item.path);
+      while (relative && relative !== '.' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)) {
+        directories.set(relative, { assetCount: 0, offlineCount: 0 });
+        relative = path.dirname(relative);
+      }
+    }
+    const directCounts = new Map<string, { assetCount: number; offlineCount: number }>();
+    const prefix = root.path + path.sep;
+    for (const asset of paths.iterate(prefix, root.path + String.fromCharCode(path.sep.charCodeAt(0) + 1)) as Iterable<{ path: string; offline_at: number | null }>) {
+      rootFolder.assetCount += 1;
+      if (asset.offline_at !== null) rootFolder.offlineCount += 1;
+      const parent = path.dirname(asset.path);
+      const counts = directCounts.get(parent) ?? { assetCount: 0, offlineCount: 0 };
+      counts.assetCount += 1;
+      if (asset.offline_at !== null) counts.offlineCount += 1;
+      directCounts.set(parent, counts);
+    }
+    for (const [parent, direct] of directCounts) {
+      for (let relative = path.relative(root.path, parent); relative && relative !== '.' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative); relative = path.dirname(relative)) {
+        const counts = directories.get(relative) ?? { assetCount: 0, offlineCount: 0 };
+        counts.assetCount += direct.assetCount;
+        counts.offlineCount += direct.offlineCount;
+        directories.set(relative, counts);
+      }
+    }
+    for (const [relativePath, counts] of [...directories].sort(([left], [right]) => left.localeCompare(right))) {
+      const parentPath = path.dirname(relativePath);
+      const directoryId = stableDirectoryId(root.id, relativePath);
+      lookup.set(directoryId, { rootId: root.id, rootPath: root.path, relativePath });
+      result.push({
+        id: directoryId,
+        name: path.basename(relativePath),
+        assetCount: counts.assetCount,
+        offlineCount: counts.offlineCount,
+        parentId: parentPath === '.' ? root.id : stableDirectoryId(root.id, parentPath),
+        rootId: root.id,
+        depth: relativePath.split(path.sep).length,
+        isRoot: false
+      });
+    }
+  }
+  return { folders: result, lookup };
+}
+
+function mergeFolderTree(database: DatabaseSync, path: typeof import('node:path'), requireIndexedDimensions: boolean, pairedRawSql: string, folders: CatalogFolder[], lookup: Map<string, FolderDirectory>): CatalogFolder[] {
+  const paired = database.prepare(`SELECT assets.path, assets.offline_at FROM assets
+    ${requireIndexedDimensions ? `JOIN asset_exif ON asset_exif.asset_id = assets.id
+      AND asset_exif.source_size = assets.size_bytes AND asset_exif.source_modified_at = assets.modified_at
+      AND asset_exif.width > 0 AND asset_exif.height > 0` : ''}
+    WHERE assets.removed_at IS NULL AND ${pairedRawSql}`)
+    .iterate() as Iterable<{ path: string; offline_at: number | null }>;
+  const reductions = new Map<string, { total: number; offline: number }>();
+  const idsByPath = new Map<string, string[]>();
+  for (const folder of folders) {
+    const directory = lookup.get(folder.id)!;
+    const folderPath = path.join(directory.rootPath, directory.relativePath);
+    const ids = idsByPath.get(folderPath) ?? [];
+    ids.push(folder.id);
+    idsByPath.set(folderPath, ids);
+  }
+  const pairedByDirectory = new Map<string, { total: number; offline: number }>();
+  for (const asset of paired) {
+    const parent = path.dirname(asset.path);
+    const count = pairedByDirectory.get(parent) ?? { total: 0, offline: 0 };
+    count.total += 1;
+    if (asset.offline_at !== null) count.offline += 1;
+    pairedByDirectory.set(parent, count);
+  }
+  for (const [directory, pairedCount] of pairedByDirectory) {
+    let currentPath = directory;
+    while (true) {
+      for (const id of idsByPath.get(currentPath) ?? []) {
+        const count = reductions.get(id) ?? { total: 0, offline: 0 };
+        count.total += pairedCount.total;
+        count.offline += pairedCount.offline;
+        reductions.set(id, count);
+      }
+      const parentPath = path.dirname(currentPath);
+      if (parentPath === currentPath) break;
+      currentPath = parentPath;
+    }
+  }
+  return folders.map((folder) => ({ ...folder, assetCount: folder.assetCount - (reductions.get(folder.id)?.total ?? 0), offlineCount: folder.offlineCount - (reductions.get(folder.id)?.offline ?? 0) }));
+}
+
 export class CatalogService {
   readonly #database: DatabaseSync;
   readonly #databasePath: string;
@@ -155,9 +277,14 @@ export class CatalogService {
   readonly #requireIndexedDimensions: boolean;
   readonly #countCache = new Map<string, number>();
   readonly #deferredAssetCounts = new Map<string, AssetCountQuery>();
+  readonly #assetCountsInFlight = new Map<string, Promise<number | null>>();
   #countPending = 0;
   #countTail: Promise<unknown> = Promise.resolve();
+  #smartCollectionCounts: { key: string; pending: Promise<CatalogSmartCollection[]> } | null = null;
   #countWorker: Worker | null = null;
+  #folderSnapshotWorker: Worker | null = null;
+  #folderSnapshotPending: Promise<void> | null = null;
+  readonly #renamedFolderIds = new Set<string>();
   #closed = false;
   #folderCache: CatalogFolder[] | null = null;
   #folderCacheVersion = 0;
@@ -437,6 +564,9 @@ export class CatalogService {
         COMMIT;
       `);
     }
+    if (dimensionVersion.user_version < 18) {
+      this.#database.exec('BEGIN IMMEDIATE; DROP TRIGGER IF EXISTS folder_tree_assets_update; PRAGMA user_version = 18; COMMIT');
+    }
     this.#ensureCreatedDirectories();
     this.#database.exec(`
       CREATE TABLE IF NOT EXISTS workflow_membership_revision (id INTEGER PRIMARY KEY CHECK(id = 1), revision INTEGER NOT NULL);
@@ -474,8 +604,10 @@ export class CatalogService {
       CREATE TRIGGER IF NOT EXISTS folder_tree_assets_delete AFTER DELETE ON assets BEGIN
         UPDATE folder_tree_revision SET revision = revision + 1 WHERE id = 1;
       END;
-      CREATE TRIGGER IF NOT EXISTS folder_tree_assets_update AFTER UPDATE OF folder_id, path, removed_at, offline_at ON assets
-      WHEN OLD.folder_id IS NOT NEW.folder_id OR OLD.path IS NOT NEW.path OR OLD.removed_at IS NOT NEW.removed_at OR OLD.offline_at IS NOT NEW.offline_at BEGIN
+      CREATE TRIGGER IF NOT EXISTS folder_tree_assets_update AFTER UPDATE OF folder_id, path, removed_at, offline_at, extension, size_bytes, modified_at ON assets
+      WHEN OLD.folder_id IS NOT NEW.folder_id OR OLD.path IS NOT NEW.path OR OLD.removed_at IS NOT NEW.removed_at
+        OR OLD.offline_at IS NOT NEW.offline_at OR OLD.extension IS NOT NEW.extension
+        OR OLD.size_bytes IS NOT NEW.size_bytes OR OLD.modified_at IS NOT NEW.modified_at BEGIN
         UPDATE folder_tree_revision SET revision = revision + 1 WHERE id = 1;
       END;
       CREATE TRIGGER IF NOT EXISTS folder_tree_folders_insert AFTER INSERT ON folders BEGIN
@@ -543,6 +675,7 @@ export class CatalogService {
   close(): void {
     this.#closed = true;
     void this.#countWorker?.terminate();
+    void this.#folderSnapshotWorker?.terminate();
     this.#deferredAssetCounts.clear();
     void this.#nameSortBackfillWorker?.terminate();
     this.#nameSortBackfillWorker = null;
@@ -642,8 +775,8 @@ export class CatalogService {
     return row?.asset_count ?? 0;
   }
 
-  #readFolderSnapshot(version: number, merged = false): CatalogFolder[] | null {
-    const mode = Number(this.#requireIndexedDimensions) * 2 + Number(merged);
+  #readFolderSnapshot(version: number, merged = false, updateLookup = true, requireDimensions = this.#requireIndexedDimensions): CatalogFolder[] | null {
+    const mode = Number(requireDimensions) * 2 + Number(merged);
     const state = this.#database.prepare('SELECT revision FROM folder_tree_snapshot_state WHERE mode = ?').get(mode) as { revision: number } | undefined;
     if (state?.revision !== version) return null;
     const rows = this.#database.prepare('SELECT * FROM folder_tree_snapshot WHERE mode = ? ORDER BY ordinal').all(mode) as Array<{
@@ -660,12 +793,12 @@ export class CatalogService {
         offlineCount: row.offline_count, isRoot: Boolean(row.is_root)
       });
     });
-    this.#directoryLookup = lookup;
+    if (updateLookup) this.#directoryLookup = lookup;
     return folders;
   }
 
-  #saveFolderSnapshot(folders: CatalogFolder[], lookup: Map<string, { rootId: string; rootPath: string; relativePath: string }>, version: number, merged = false): void {
-    const mode = Number(this.#requireIndexedDimensions) * 2 + Number(merged);
+  #saveFolderSnapshot(folders: CatalogFolder[], lookup: Map<string, { rootId: string; rootPath: string; relativePath: string }>, version: number, merged = false, requireDimensions = this.#requireIndexedDimensions): void {
+    const mode = Number(requireDimensions) * 2 + Number(merged);
     const insert = this.#database.prepare('INSERT INTO folder_tree_snapshot (mode, id, parent_id, root_id, root_path, relative_path, name, depth, asset_count, offline_count, is_root, ordinal) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
     this.#database.exec('BEGIN IMMEDIATE');
     try {
@@ -683,57 +816,136 @@ export class CatalogService {
     }
   }
 
-  #applyIndexedFolderCount(assetId: string): void {
-    const asset = this.#database.prepare(`
-      SELECT assets.folder_id, assets.path, assets.offline_at, assets.extension, folders.path AS root_path
-      FROM assets JOIN folders ON folders.id = assets.folder_id
-      WHERE assets.id = ? AND assets.removed_at IS NULL
-    `).get(assetId) as { folder_id: string; path: string; offline_at: number | null; extension: string; root_path: string } | undefined;
-    if (!asset) return;
-    const relative = path.relative(asset.root_path, path.dirname(asset.path));
-    const ids = [asset.folder_id];
-    if (relative && relative !== '.' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)) {
-      const parts = relative.split(path.sep).filter(Boolean);
-      for (let depth = 1; depth <= parts.length; depth += 1) ids.push(stableDirectoryId(asset.folder_id, parts.slice(0, depth).join(path.sep)));
+  // Called before editing catalog rows, with the file operation's write transaction open.
+  // The returned callback publishes count changes in that same transaction.
+  prepareFolderAssetChanges(database: DatabaseSync, locations: ReadonlyArray<{ folderId: string; filePath: string }>): () => void {
+    const version = database.prepare('SELECT revision FROM folder_tree_revision WHERE id = 1');
+    const previous = (version.get() as { revision: number }).revision;
+    const modes = (database.prepare('SELECT mode FROM folder_tree_snapshot_state WHERE revision = ?').all(previous) as { mode: number }[]).map(({ mode }) => mode);
+    if (modes.length === 0 || locations.length === 0) return () => {};
+    const stems = new Map<string, { folderId: string; stem: string }>();
+    for (const { folderId, filePath } of locations) {
+      const stem = filePath.slice(0, filePath.length - path.extname(filePath).length);
+      stems.set(`${folderId}\0${stem}`, { folderId, stem });
     }
-    const version = this.#folderTreeVersion();
-    const updateSnapshot = (mode: number, count: number) => {
-      const state = this.#database.prepare('SELECT revision FROM folder_tree_snapshot_state WHERE mode = ?').get(mode) as { revision: number } | undefined;
-      if (!count || state?.revision !== version) return;
-      const membership = `mode = ? AND id IN (${ids.map(() => '?').join(',')})`;
-      const { total } = this.#database.prepare(`SELECT COUNT(*) AS total FROM folder_tree_snapshot WHERE ${membership}`).get(mode, ...ids) as { total: number };
-      if (total !== ids.length) {
-        this.#database.prepare('DELETE FROM folder_tree_snapshot_state WHERE mode = ?').run(mode);
-        return;
+    const assets = database.prepare(`
+      SELECT assets.id, assets.path, assets.offline_at, (${pairedRawSql}) AS paired, EXISTS (
+        SELECT 1 FROM asset_exif WHERE asset_id = assets.id AND source_size = assets.size_bytes
+          AND source_modified_at = assets.modified_at AND width > 0 AND height > 0
+      ) AS indexed
+      FROM assets INDEXED BY assets_pair_lookup_idx
+      WHERE assets.folder_id = ? AND assets.removed_at IS NULL
+        AND lower(substr(assets.path, 1, length(assets.path) - length(assets.extension))) = lower(?)
+    `);
+    type Contribution = { path: string; offline_at: number | null; paired: number; indexed: number };
+    const read = () => {
+      const result = new Map<string, Contribution>();
+      for (const { folderId, stem } of stems.values()) {
+        for (const row of assets.all(folderId, stem) as Array<Contribution & { id: string }>) result.set(row.id, row);
       }
-      this.#database.prepare(`UPDATE folder_tree_snapshot SET asset_count = asset_count + ?, offline_count = offline_count + ? WHERE ${membership}`)
-        .run(count, asset.offline_at === null ? 0 : count, mode, ...ids);
+      return result;
     };
-    const add = (folders: CatalogFolder[] | null, count: number, merged: boolean) => {
-      if (this.#requireIndexedDimensions) updateSnapshot(merged ? 3 : 2, count);
-      if (!folders || count === 0) return;
-      const byId = new Map(folders.map((folder) => [folder.id, folder]));
-      if (ids.some((id) => !byId.has(id))) {
-        if (merged) this.#mergedFolderCache = null;
-        else this.#folderCache = null;
-        return;
-      }
-      for (const id of ids) {
-        const folder = byId.get(id);
-        if (!folder) continue;
-        folder.assetCount += count;
-        if (asset.offline_at !== null) folder.offlineCount += count;
+    const before = read();
+    return () => {
+      const current = (version.get() as { revision: number }).revision;
+      if (current === previous) return;
+      const after = read();
+      const roots = database.prepare('SELECT id, path FROM folders WHERE removed_at IS NULL').all() as { id: string; path: string }[];
+      const find = database.prepare('SELECT relative_path, asset_count, offline_count FROM folder_tree_snapshot WHERE mode = ? AND id = ?');
+      const update = database.prepare('UPDATE folder_tree_snapshot SET asset_count = ?, offline_count = ? WHERE mode = ? AND id = ?');
+      const insert = database.prepare(`INSERT INTO folder_tree_snapshot
+        (mode, id, parent_id, root_id, root_path, relative_path, name, depth, asset_count, offline_count, is_root, ordinal)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0)`);
+      const remove = database.prepare('DELETE FROM folder_tree_snapshot WHERE mode = ? AND id = ?');
+      const created = database.prepare('SELECT 1 FROM created_directories WHERE root_id = ? AND (path = ? OR (path >= ? AND path < ?)) LIMIT 1');
+      const fresh = database.prepare('UPDATE folder_tree_snapshot_state SET revision = ? WHERE mode = ? AND revision = ?');
+      type Delta = { directory: FolderDirectory; total: number; offline: number; visible: number };
+      for (const mode of modes) {
+        const deltas = new Map<string, Delta>();
+        let ambiguous = false;
+        const countRows = (rows: Map<string, Contribution>, direction: number) => {
+          for (const row of rows.values()) {
+            if (mode >= 2 && !row.indexed) continue;
+            const visible = mode % 2 === 0 || !row.paired ? direction : 0;
+            const parent = path.dirname(row.path);
+            for (const root of roots) {
+              if (parent !== root.path && !parent.startsWith(root.path + path.sep)) continue;
+              for (let relative = path.relative(root.path, parent); ; ) {
+                const id = relative ? stableDirectoryId(root.id, relative) : root.id;
+                const delta = deltas.get(id) ?? { directory: { rootId: root.id, rootPath: root.path, relativePath: relative }, total: 0, visible: 0, offline: 0 };
+                if (delta.directory.relativePath !== relative) ambiguous = true;
+                delta.total += direction;
+                delta.visible += visible;
+                if (row.offline_at !== null) delta.offline += visible;
+                deltas.set(id, delta);
+                if (!relative) break;
+                const next = path.dirname(relative);
+                relative = next === '.' ? '' : next;
+              }
+            }
+          }
+        };
+        countRows(before, -1);
+        countRows(after, 1);
+        const changes = [...deltas].map(([id, delta]) => ({
+          id, ...delta, existing: find.get(mode, id) as { relative_path: string; asset_count: number; offline_count: number } | undefined
+        }));
+        if (ambiguous || changes.some(({ existing, directory, total, visible, offline }) =>
+          (existing ? existing.relative_path !== directory.relativePath : total < 0 || !directory.relativePath)
+          || (existing?.asset_count ?? 0) + visible < 0 || (existing?.offline_count ?? 0) + offline < 0)) continue;
+        for (const { id, directory, existing, total, visible, offline } of changes) {
+          if (!total && !visible && !offline) continue;
+          const { rootId, rootPath, relativePath } = directory;
+          const assetsAfter = (existing?.asset_count ?? 0) + visible;
+          const offlineAfter = (existing?.offline_count ?? 0) + offline;
+          if (existing) {
+            if (relativePath && total < 0 && assetsAfter === 0) {
+              const directoryPath = path.join(rootPath, relativePath);
+              // A merged branch can have zero visible photos and still contain indexed originals.
+              const hasFiles = database.prepare(`SELECT 1 FROM assets INDEXED BY assets_count_path_idx
+                ${mode >= 2 ? `JOIN asset_exif ON asset_exif.asset_id = assets.id AND source_size = assets.size_bytes
+                  AND source_modified_at = assets.modified_at AND width > 0 AND height > 0` : ''}
+                WHERE assets.removed_at IS NULL AND assets.path >= ? AND assets.path < ? LIMIT 1`).get(...directoryAssetRange(directoryPath));
+              if (!hasFiles && !created.get(rootId, directoryPath, ...directoryAssetRange(directoryPath))) {
+                remove.run(mode, id);
+                continue;
+              }
+            }
+            update.run(assetsAfter, offlineAfter, mode, id);
+          } else if (total > 0) {
+            const parent = path.dirname(relativePath);
+            insert.run(mode, id, parent === '.' ? rootId : stableDirectoryId(rootId, parent), rootId, rootPath,
+              relativePath, path.basename(relativePath), relativePath.split(path.sep).length, assetsAfter, offlineAfter);
+          }
+        }
+        fresh.run(current, mode, previous);
       }
     };
-    add(this.#folderCache, 1, false);
-    const isRaw = RAW_EXTENSIONS_SQL.includes(`'${asset.extension.toLowerCase()}'`);
-    const hasPreview = isRaw && Boolean(this.#database.prepare(`
-      SELECT 1 FROM assets AS companion WHERE companion.removed_at IS NULL AND companion.offline_at IS NULL
-        AND companion.folder_id = ? AND companion.extension COLLATE NOCASE IN (${CAMERA_PREVIEW_EXTENSIONS_SQL})
-        AND lower(substr(companion.path, 1, length(companion.path) - length(companion.extension))) =
-          lower(substr(?, 1, length(?) - length(?))) LIMIT 1
-    `).get(asset.folder_id, asset.path, asset.path, asset.extension));
-    add(this.#mergedFolderCache, isRaw && hasPreview ? 0 : 1, true);
+  }
+
+  #writeDimensions(assetId: string, hasDimensions: boolean, write: () => void): void {
+    if (this.#hasStoredDimensions(assetId) === hasDimensions) {
+      write();
+      return;
+    }
+    this.#database.exec('BEGIN IMMEDIATE');
+    try {
+      const asset = this.#database.prepare('SELECT folder_id, path FROM assets WHERE id = ? AND removed_at IS NULL').get(assetId) as { folder_id: string; path: string } | undefined;
+      const update = asset && this.prepareFolderAssetChanges(this.#database, [{ folderId: asset.folder_id, filePath: asset.path }]);
+      const previous = this.#folderTreeVersion();
+      write();
+      if (asset) {
+        this.#database.prepare('UPDATE folder_tree_revision SET revision = revision + 1 WHERE id = 1').run();
+        update?.();
+        const version = this.#folderTreeVersion();
+        if (!this.#requireIndexedDimensions && this.#folderCacheVersion === previous) this.#folderCacheVersion = version;
+        if (!this.#requireIndexedDimensions && this.#mergedFolderCacheVersion === previous) this.#mergedFolderCacheVersion = version;
+      }
+      this.#database.exec('COMMIT');
+    } catch (error) {
+      this.#database.exec('ROLLBACK');
+      throw error;
+    }
   }
 
   #assetCountVersion(membershipOnly: boolean): string {
@@ -759,11 +971,6 @@ export class CatalogService {
     return count;
   }
 
-  #countAssets(where: string, values: Array<string | number>, indexName?: string, indexedFirst = false): number {
-    const query = this.#prepareAssetCount(where, values, indexName, indexedFirst);
-    return this.#readAssetCount(query);
-  }
-
   #readAssetCount(query: AssetCountQuery): number {
     const cached = this.#countCache.get(query.key);
     return this.#rememberCount(query.key, cached ?? (this.#database.prepare(query.sql).get(...query.values) as { value: number }).value);
@@ -779,7 +986,10 @@ export class CatalogService {
   resolveDeferredAssetCount(token: string): Promise<number | null> {
     const query = this.#deferredAssetCounts.get(token);
     this.#deferredAssetCounts.delete(token);
-    if (!query || this.#closed || this.#countPending >= 4) return Promise.resolve(null);
+    if (!query || this.#closed) return Promise.resolve(null);
+    const existing = this.#assetCountsInFlight.get(query.key);
+    if (existing) return existing;
+    if (this.#countPending >= 4) return Promise.resolve(null);
     ++this.#countPending;
     const count = this.#countTail.then(async () => {
       if (this.#closed) return null;
@@ -794,10 +1004,20 @@ export class CatalogService {
       return this.#rememberCount(query.key, value);
     });
     this.#countTail = count.catch(() => undefined);
-    return count.finally(() => { this.#countPending -= 1; });
+    const pending = count.finally(() => {
+      this.#assetCountsInFlight.delete(query.key);
+      this.#countPending -= 1;
+    });
+    this.#assetCountsInFlight.set(query.key, pending);
+    return pending;
   }
 
-  #countOnWorker(query: Pick<AssetCountQuery, 'sql' | 'values'>): Promise<number> {
+  async #countOnWorker(query: Pick<AssetCountQuery, 'sql' | 'values'>): Promise<number> {
+    const [count] = await this.#countsOnWorker([query]);
+    return count!;
+  }
+
+  #countsOnWorker(queries: Array<Pick<AssetCountQuery, 'sql' | 'values'>>): Promise<number[]> {
     const worker = new Worker(`
       const { parentPort, workerData } = require('node:worker_threads');
       const { DatabaseSync } = require('node:sqlite');
@@ -807,11 +1027,12 @@ export class CatalogService {
         const validateSmartRegex = (${validateSmartRegex.toString()});
         db.function('smart_regexp', (pattern, candidate) =>
           typeof pattern === 'string' && typeof candidate === 'string' && validateSmartRegex(pattern).test(candidate) ? 1 : 0);
-        parentPort.postMessage(db.prepare(workerData.sql).get(...workerData.values).value);
+        db.exec('BEGIN');
+        parentPort.postMessage(workerData.queries.map(({ sql, values }) => db.prepare(sql).get(...values).value));
       } finally { db.close(); }
-    `, { eval: true, workerData: { file: this.#databasePath, sql: query.sql, values: query.values } });
+    `, { eval: true, workerData: { file: this.#databasePath, queries } });
     this.#countWorker = worker;
-    return new Promise<number>((resolve, reject) => {
+    return new Promise<number[]>((resolve, reject) => {
       worker.once('message', resolve);
       worker.once('error', reject);
       worker.once('exit', (code) => reject(new Error(`Catalog count worker exited without a result (${code})`)));
@@ -972,11 +1193,29 @@ export class CatalogService {
     const baseName = path.basename(xmpPath, path.extname(xmpPath)).toLocaleLowerCase();
     const extensions = ['.dng', '.cr2', '.cr3', '.nef', '.nrw', '.arw', '.raf', '.rw2', '.orf', '.pef', '.jpg', '.jpeg', '.heic', '.heif', '.tif', '.tiff'];
     const candidates = extensions.map((extension) => path.join(directory, `${path.basename(xmpPath, path.extname(xmpPath))}${extension}`).toLocaleLowerCase());
-    const rows = this.#database.prepare(`SELECT id, path FROM assets WHERE removed_at IS NULL AND lower(path) IN (${candidates.map(() => '?').join(',')})`).all(...candidates) as Array<{ id: string; path: string }>;
+    const rows = this.#database.prepare(`SELECT id, path FROM assets INDEXED BY assets_count_path_idx
+      WHERE removed_at IS NULL AND path >= ? AND path < ? AND lower(path) IN (${candidates.map(() => '?').join(',')})
+    `).all(...directoryAssetRange(directory), ...candidates) as Array<{ id: string; path: string }>;
     return rows.filter((row) => path.dirname(row.path) === directory && path.basename(row.path, path.extname(row.path)).toLocaleLowerCase() === baseName).map((row) => row.id);
   }
 
   listAssetPage(rawInput: ListCatalogAssetsInput): CatalogAssetPage {
+    return this.#listAssetPage(rawInput, 'catalog');
+  }
+
+  listWorkflowMemberPage(rawInput: ListCatalogAssetsInput): WorkflowSourcePage<WorkflowCatalogMember> {
+    return this.#listAssetPage(rawInput, 'members');
+  }
+
+  listWorkflowSourcePage(rawInput: ListCatalogAssetsInput): WorkflowSourcePage<CatalogAsset> {
+    return this.#listAssetPage(rawInput, 'projection');
+  }
+
+  #listAssetPage(rawInput: ListCatalogAssetsInput, purpose: 'catalog'): CatalogAssetPage;
+  #listAssetPage(rawInput: ListCatalogAssetsInput, purpose: 'members'): WorkflowSourcePage<WorkflowCatalogMember>;
+  #listAssetPage(rawInput: ListCatalogAssetsInput, purpose: 'projection'): WorkflowSourcePage<CatalogAsset>;
+  #listAssetPage(rawInput: ListCatalogAssetsInput, purpose: 'catalog' | 'members' | 'projection'):
+    CatalogAssetPage | WorkflowSourcePage<WorkflowCatalogMember> {
     const input = listCatalogAssetsInputSchema.parse(rawInput);
     const legacyNameOrder = input.sortBy === 'fileName' && this.#populateMissingNameSortKeys(input.folderId);
     if (input.cursor && input.offset !== undefined) throw new RangeError('Use either cursor or offset for catalog paging');
@@ -1047,10 +1286,11 @@ export class CatalogService {
       for (const id of input.folderIds) {
         const directory = this.#resolveDirectory(id);
         if (!directory) continue;
-        directories.push('(path >= ? AND path < ?)');
+        directories.push('SELECT id FROM assets INDEXED BY assets_count_path_idx WHERE removed_at IS NULL AND path >= ? AND path < ?');
         baseValues.push(...directoryAssetRange(path.join(directory.rootPath, directory.relativePath)));
       }
-      baseConditions.push(directories.length ? `(${directories.join(' OR ')})` : '0');
+      if (!directories.length) return { items: [], totalCount: 0, nextCursor: null };
+      baseConditions.push(`id IN (${directories.join(' UNION ')})`);
     }
     if (input.dateFrom !== null) {
       baseConditions.push('modified_at >= ?');
@@ -1115,16 +1355,16 @@ export class CatalogService {
     if (input.cursor) {
       if (input.sortBy === 'fileName') {
         const field = legacyNameOrder ? 'file_name COLLATE NOCASE' : 'name_sort_key';
-        conditions.push(`(${field} ${comparison} ? OR (${field} = ? AND id ${idComparison} ?))`);
+        conditions.push(`(${field} ${comparison}= ? AND (${field} ${comparison} ? OR (${field} = ? AND id ${idComparison} ?)))`);
         const key = legacyNameOrder ? String(input.cursor.sortValue ?? '') : naturalSortKey(typeof input.cursor.sortValue === 'string' ? input.cursor.sortValue : '');
-        values.push(key, key, input.cursor.id);
+        values.push(key, key, key, input.cursor.id);
       } else if (input.sortBy === 'rating') {
-        conditions.push(`(rating ${comparison} ? OR (rating = ? AND id ${idComparison} ?))`);
+        conditions.push(`(rating ${comparison}= ? AND (rating ${comparison} ? OR (rating = ? AND id ${idComparison} ?)))`);
         const rating = typeof input.cursor.sortValue === 'number' ? input.cursor.sortValue : 0;
-        values.push(rating, rating, input.cursor.id);
+        values.push(rating, rating, rating, input.cursor.id);
       } else {
-        conditions.push(`(modified_at ${comparison} ? OR (modified_at = ? AND id ${idComparison} ?))`);
-        values.push(input.cursor.modifiedAt, input.cursor.modifiedAt, input.cursor.id);
+        conditions.push(`(modified_at ${comparison}= ? AND (modified_at ${comparison} ? OR (modified_at = ? AND id ${idComparison} ?)))`);
+        values.push(input.cursor.modifiedAt, input.cursor.modifiedAt, input.cursor.modifiedAt, input.cursor.id);
       }
     }
     const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
@@ -1158,19 +1398,41 @@ export class CatalogService {
       : browseIndex;
     const availableSortIndex = sortIndex && this.#database.prepare('SELECT 1 FROM sqlite_master WHERE type = ? AND name = ?').get('index', sortIndex)
       ? sortIndex : input.sortBy === 'modifiedAt' ? 'assets_modified_at_idx' : null;
-    const indexedBy = pathScopedFolder && !broadFolderBrowse ? 'INDEXED BY sqlite_autoindex_assets_2'
-      : availableSortIndex ? `INDEXED BY ${availableSortIndex}` : '';
+    let indexedBy = availableSortIndex ? `INDEXED BY ${availableSortIndex}` : '';
+    if (input.assetIds || input.folderIds.length) indexedBy = 'INDEXED BY sqlite_autoindex_assets_1';
+    else if (pathScopedFolder && !broadFolderBrowse) indexedBy = 'INDEXED BY assets_count_path_idx';
+    else if (input.albumId || input.tagId) indexedBy = '';
+    const fields = purpose === 'members' ? 'id, folder_id, path, file_name, modified_at, rating' : `
+      id, folder_id, path, file_name, extension, size_bytes, modified_at, rating, label_color, flag, favorite, offline_at,
+      (SELECT width FROM asset_exif WHERE asset_id = assets.id AND source_size = assets.size_bytes AND source_modified_at = assets.modified_at AND dimension_version = 1) AS width,
+        (SELECT height FROM asset_exif WHERE asset_id = assets.id AND source_size = assets.size_bytes AND source_modified_at = assets.modified_at AND dimension_version = 1) AS height`;
     const rows = this.#database.prepare(`
-      SELECT id, folder_id, path, file_name, extension, size_bytes, modified_at, rating, label_color, flag, favorite, offline_at,
-        (SELECT width FROM asset_exif WHERE asset_id = assets.id AND source_size = assets.size_bytes AND source_modified_at = assets.modified_at AND dimension_version = 1) AS width,
-        (SELECT height FROM asset_exif WHERE asset_id = assets.id AND source_size = assets.size_bytes AND source_modified_at = assets.modified_at AND dimension_version = 1) AS height
-      FROM assets ${indexedBy} ${where}
+      SELECT ${fields} FROM assets ${indexedBy} ${where}
       ORDER BY ${orderBy}
       LIMIT ? ${input.offset === undefined ? '' : 'OFFSET ?'}
     `).all(...values, input.limit + 1, ...(input.offset === undefined ? [] : [input.offset])) as AssetRow[];
     const hasMore = rows.length > input.limit;
     const pageRows = hasMore ? rows.slice(0, input.limit) : rows;
     if (backward) pageRows.reverse();
+    const edge = backward ? pageRows[0] : pageRows.at(-1);
+    const sortValue = edge
+      ? input.sortBy === 'fileName'
+        ? edge.file_name
+        : input.sortBy === 'rating'
+          ? edge.rating
+          : undefined
+      : undefined;
+    const nextCursor = hasMore && edge ? { modifiedAt: edge.modified_at, id: edge.id, ...(sortValue === undefined ? {} : { sortValue }) } : null;
+    if (purpose === 'members') {
+      const roots = this.#assetRootPaths(pageRows);
+      return { nextCursor, items: pageRows.map((row) => {
+        const root = roots.get(row.folder_id);
+        return { id: row.id, folderId: row.folder_id, fileName: row.file_name,
+          ...(root ? { relativePath: path.relative(root, row.path).split(path.sep).join('/') } : {}) };
+      }) };
+    }
+    const items = this.#toAssets(pageRows);
+    if (purpose === 'projection') return { items, nextCursor };
     const indexedFirst = this.#requireIndexedDimensions && input.mediaType === 'image' && !input.assetIds && !input.folderId && input.folderIds.length === 0 && !input.tagId && !input.albumId;
     const countConditions = indexedFirst ? baseConditions.filter((condition) => condition !== indexedDimensionsCondition) : baseConditions;
     const countWhere = countConditions.length > 0 ? `WHERE ${countConditions.join(' AND ')}` : '';
@@ -1181,7 +1443,10 @@ export class CatalogService {
     else {
       const membershipOnly = !input.assetIds && !input.tagId && !input.albumId && !input.smartCollection
         && !input.favoriteOnly && !query && input.minimumRating === null && !input.flags.length && !input.colors.length;
-      const count = this.#prepareAssetCount(countWhere, baseValues, pathScopedFolder ? 'assets_count_path_idx' : rootFolderScope ? 'assets_count_folder_idx' : undefined, indexedFirst, membershipOnly);
+      const countIndex = input.assetIds || input.folderIds.length ? 'sqlite_autoindex_assets_1'
+        : pathScopedFolder ? 'assets_count_path_idx'
+          : rootFolderScope ? 'assets_count_folder_idx' : undefined;
+      const count = this.#prepareAssetCount(countWhere, baseValues, countIndex, indexedFirst, membershipOnly);
       const cached = this.#countCache.get(count.key);
       if (input.deferTotalCount && !input.offset && !input.cursor && cached === undefined && hasMore) {
         totalCount = (input.offset ?? 0) + rows.length;
@@ -1191,23 +1456,15 @@ export class CatalogService {
         totalCount = completeFirstPage ? this.#rememberCount(count.key, pageRows.length) : this.#readAssetCount(count);
       }
     }
-    const edge = backward ? pageRows[0] : pageRows.at(-1);
-    const sortValue = edge
-      ? input.sortBy === 'fileName'
-        ? edge.file_name
-        : input.sortBy === 'rating'
-          ? edge.rating
-          : undefined
-      : undefined;
     return catalogAssetPageSchema.parse({
-      items: this.#toAssets(pageRows),
+      items,
       totalCount,
       countToken,
-      nextCursor: hasMore && edge ? { modifiedAt: edge.modified_at, id: edge.id, ...(sortValue === undefined ? {} : { sortValue }) } : null
+      nextCursor
     });
   }
 
-  workflowFileLocation(asset: CatalogAsset): { rootId: string; relativePath: string; ancestors: { id: string; relativePath: string }[] } | null {
+  workflowFileLocation(asset: WorkflowCatalogMember): { rootId: string; relativePath: string; ancestors: { id: string; relativePath: string }[] } | null {
     if (!asset.relativePath) return null;
     const ancestors = [{ id: asset.folderId, relativePath: '' }];
     let directory = path.posix.dirname(asset.relativePath);
@@ -1229,36 +1486,7 @@ export class CatalogService {
         return snapshot;
       }
       const folders = this.listFolders();
-      const paired = this.#database.prepare(`SELECT assets.path, assets.offline_at FROM assets
-        ${this.#requireIndexedDimensions ? `JOIN asset_exif ON asset_exif.asset_id = assets.id
-          AND asset_exif.source_size = assets.size_bytes AND asset_exif.source_modified_at = assets.modified_at
-          AND asset_exif.width > 0 AND asset_exif.height > 0` : ''}
-        WHERE assets.removed_at IS NULL AND ${pairedRawSql}`)
-        .all() as Array<{ path: string; offline_at: number | null }>;
-      const reductions = new Map<string, { total: number; offline: number }>();
-      const idsByPath = new Map<string, string[]>();
-      for (const folder of folders) {
-        const directory = this.#directoryLookup.get(folder.id)!;
-        const folderPath = path.join(directory.rootPath, directory.relativePath);
-        const ids = idsByPath.get(folderPath) ?? [];
-        ids.push(folder.id);
-        idsByPath.set(folderPath, ids);
-      }
-      for (const asset of paired) {
-        let currentPath = path.dirname(asset.path);
-        while (true) {
-          for (const id of idsByPath.get(currentPath) ?? []) {
-            const count = reductions.get(id) ?? { total: 0, offline: 0 };
-            count.total += 1;
-            if (asset.offline_at !== null) count.offline += 1;
-            reductions.set(id, count);
-          }
-          const parentPath = path.dirname(currentPath);
-          if (parentPath === currentPath) break;
-          currentPath = parentPath;
-        }
-      }
-      this.#mergedFolderCache = folders.map((folder) => ({ ...folder, assetCount: folder.assetCount - (reductions.get(folder.id)?.total ?? 0), offlineCount: folder.offlineCount - (reductions.get(folder.id)?.offline ?? 0) }));
+      this.#mergedFolderCache = mergeFolderTree(this.#database, path, this.#requireIndexedDimensions, pairedRawSql, folders, this.#directoryLookup);
       this.#mergedFolderCacheVersion = version;
       this.#saveFolderSnapshot(this.#mergedFolderCache, this.#directoryLookup, version, true);
       return this.#mergedFolderCache;
@@ -1271,65 +1499,7 @@ export class CatalogService {
       this.#folderCacheVersion = version;
       return snapshot;
     }
-    const roots = this.#database.prepare(`
-      SELECT id, path, name FROM folders WHERE removed_at IS NULL
-      ORDER BY name COLLATE NOCASE ASC, id ASC
-    `).all() as { id: string; path: string; name: string }[];
-    const countsForPath = this.#database.prepare(`SELECT COUNT(*) AS asset_count,
-        SUM(CASE WHEN assets.offline_at IS NOT NULL THEN 1 ELSE 0 END) AS offline_count
-      FROM assets ${this.#requireIndexedDimensions ? `JOIN asset_exif ON asset_exif.asset_id = assets.id
-        AND asset_exif.source_size = assets.size_bytes
-        AND asset_exif.source_modified_at = assets.modified_at
-        AND asset_exif.width > 0 AND asset_exif.height > 0` : ''}
-      WHERE assets.path >= ? AND assets.path < ? AND assets.removed_at IS NULL`);
-    const paths = this.#database.prepare(`SELECT assets.path, assets.offline_at FROM assets
-      ${this.#requireIndexedDimensions ? `JOIN asset_exif ON asset_exif.asset_id = assets.id
-        AND asset_exif.source_size = assets.size_bytes
-        AND asset_exif.source_modified_at = assets.modified_at
-        AND asset_exif.width > 0 AND asset_exif.height > 0` : ''}
-      WHERE assets.path >= ? AND assets.path < ? AND assets.removed_at IS NULL`);
-    const result: CatalogFolder[] = [];
-    const lookup = new Map<string, { rootId: string; rootPath: string; relativePath: string }>();
-    for (const root of roots) {
-      lookup.set(root.id, { rootId: root.id, rootPath: root.path, relativePath: '' });
-      const counts = countsForPath.get(...directoryAssetRange(root.path)) as { asset_count: number; offline_count: number };
-      result.push(catalogFolderSchema.parse({ id: root.id, name: root.name, assetCount: counts?.asset_count ?? 0, offlineCount: counts?.offline_count ?? 0, parentId: null, rootId: root.id, depth: 0, isRoot: true }));
-      const directories = new Map<string, { assetCount: number; offlineCount: number }>();
-      for (const item of this.#database.prepare('SELECT path FROM created_directories WHERE root_id = ?').all(root.id) as { path: string }[]) {
-        let relative = path.relative(root.path, item.path);
-        while (relative && relative !== '.' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)) {
-          directories.set(relative, { assetCount: 0, offlineCount: 0 });
-          relative = path.dirname(relative);
-        }
-      }
-      for (const asset of paths.iterate(...directoryAssetRange(root.path)) as Iterable<{ path: string; offline_at: number | null }>) {
-        const relativeDirectory = path.relative(root.path, path.dirname(asset.path));
-        if (!relativeDirectory || relativeDirectory === '.' || relativeDirectory.startsWith(`..${path.sep}`) || path.isAbsolute(relativeDirectory)) continue;
-        const parts = relativeDirectory.split(path.sep).filter(Boolean);
-        for (let depth = 1; depth <= parts.length; depth += 1) {
-          const relativePath = parts.slice(0, depth).join(path.sep);
-          const current = directories.get(relativePath) ?? { assetCount: 0, offlineCount: 0 };
-          current.assetCount += 1;
-          if (asset.offline_at !== null) current.offlineCount += 1;
-          directories.set(relativePath, current);
-        }
-      }
-      for (const [relativePath, counts] of [...directories].sort(([left], [right]) => left.localeCompare(right))) {
-        const parentPath = path.dirname(relativePath);
-        const directoryId = stableDirectoryId(root.id, relativePath);
-        lookup.set(directoryId, { rootId: root.id, rootPath: root.path, relativePath });
-        result.push(catalogFolderSchema.parse({
-          id: directoryId,
-          name: path.basename(relativePath),
-          assetCount: counts.assetCount,
-          offlineCount: counts.offlineCount,
-          parentId: parentPath === '.' ? root.id : stableDirectoryId(root.id, parentPath),
-          rootId: root.id,
-          depth: relativePath.split(path.sep).length,
-          isRoot: false
-        }));
-      }
-    }
+    const { folders: result, lookup } = buildFolderTree(this.#database, path, stableDirectoryId, this.#requireIndexedDimensions);
     this.#folderCache = result;
     this.#folderCacheVersion = version;
     this.#directoryLookup = lookup;
@@ -1337,10 +1507,75 @@ export class CatalogService {
     return result;
   }
 
-  listFolderNavigation(expandedIds: readonly string[], selectedFolderIds: readonly string[], mergeRawPairs = false): { folders: Array<CatalogFolder & { hasChildren: boolean }>; stale: boolean } {
+  async listFoldersInBackground(mergeRawPairs = false, includeUnindexed = false): Promise<CatalogFolder[]> {
+    if (this.#closed) return [];
+    const requireDimensions = this.#requireIndexedDimensions && !includeUnindexed;
+    if (this.#databasePath === ':memory:') {
+      if (requireDimensions === this.#requireIndexedDimensions) return this.listFolders(mergeRawPairs);
+      const { folders, lookup } = buildFolderTree(this.#database, path, stableDirectoryId, requireDimensions);
+      return mergeRawPairs ? mergeFolderTree(this.#database, path, requireDimensions, pairedRawSql, folders, lookup) : folders;
+    }
+    for (let attempt = 0; attempt < 2 && !this.#closed; attempt += 1) {
+      const version = this.#folderTreeVersion();
+      const snapshot = this.#readFolderSnapshot(version, mergeRawPairs, false, requireDimensions);
+      if (snapshot) return snapshot;
+      this.#folderSnapshotPending ??= this.#rebuildFolderSnapshot(mergeRawPairs, requireDimensions).finally(() => { this.#folderSnapshotPending = null; });
+      await this.#folderSnapshotPending;
+    }
+    // A writer can advance the revision while the worker reads. The latest
+    // published tree remains available until the next background refresh.
+    if (this.#closed) return [];
+    const mode = Number(requireDimensions) * 2 + Number(mergeRawPairs);
+    const published = this.#database.prepare('SELECT revision FROM folder_tree_snapshot_state WHERE mode = ?').get(mode) as { revision: number } | undefined;
+    return published ? this.#readFolderSnapshot(published.revision, mergeRawPairs, false, requireDimensions) ?? [] : [];
+  }
+
+  async #rebuildFolderSnapshot(mergeRawPairs: boolean, requireDimensions: boolean): Promise<void> {
+    const worker = new Worker(`
+      const { parentPort, workerData } = require('node:worker_threads');
+      const { DatabaseSync } = require('node:sqlite');
+      const { createHash } = require('node:crypto');
+      const path = require('node:path');
+      const normalizePathKey = (${normalizePathKey.toString()});
+      const hashDirectoryId = (${hashDirectoryId.toString()});
+      const stableDirectoryId = (rootId, relativePath) => hashDirectoryId(createHash, path.sep, rootId, relativePath);
+      const buildFolderTree = (${buildFolderTree.toString()});
+      const mergeFolderTree = (${mergeFolderTree.toString()});
+      const database = new DatabaseSync(workerData.file, { readOnly: true });
+      let snapshot;
+      try {
+        database.exec('PRAGMA busy_timeout = 5000; BEGIN');
+        const { revision } = database.prepare('SELECT revision FROM folder_tree_revision WHERE id = 1').get();
+        const { folders, lookup } = buildFolderTree(database, path, stableDirectoryId, workerData.requireDimensions);
+        const merged = workerData.merge ? mergeFolderTree(database, path, workerData.requireDimensions, workerData.pairedRawSql, folders, lookup) : null;
+        snapshot = { revision, folders, lookup, merged };
+      } finally { database.close(); }
+      parentPort.postMessage(snapshot);
+    `, { eval: true, workerData: { file: this.#databasePath, requireDimensions, merge: mergeRawPairs, pairedRawSql } });
+    this.#folderSnapshotWorker = worker;
+    try {
+      const snapshot = await new Promise<FolderTreeSnapshot & { revision: number; merged: CatalogFolder[] | null }>((resolve, reject) => {
+        worker.once('message', resolve);
+        worker.once('error', reject);
+        worker.once('exit', (code) => reject(new Error(`Folder tree worker exited without a result (${code})`)));
+      });
+      if (this.#closed || this.#folderTreeVersion() !== snapshot.revision) return;
+      this.#saveFolderSnapshot(snapshot.folders, snapshot.lookup, snapshot.revision, false, requireDimensions);
+      if (snapshot.merged) this.#saveFolderSnapshot(snapshot.merged, snapshot.lookup, snapshot.revision, true, requireDimensions);
+      if (requireDimensions !== this.#requireIndexedDimensions) return;
+      this.#folderCache = snapshot.folders;
+      this.#folderCacheVersion = snapshot.revision;
+      this.#directoryLookup = snapshot.lookup;
+      if (snapshot.merged) { this.#mergedFolderCache = snapshot.merged; this.#mergedFolderCacheVersion = snapshot.revision; }
+    } catch (error) {
+      if (!this.#closed) throw error;
+    } finally { if (this.#folderSnapshotWorker === worker) this.#folderSnapshotWorker = null; }
+  }
+
+  listFolderNavigation(expandedIds: readonly string[], selectedFolderIds: readonly string[], mergeRawPairs = false, buildIfMissing = true): { folders: Array<CatalogFolder & { hasChildren: boolean }>; stale: boolean } {
     const mode = Number(this.#requireIndexedDimensions) * 2 + Number(mergeRawPairs);
     let state = this.#database.prepare('SELECT revision FROM folder_tree_snapshot_state WHERE mode = ?').get(mode) as { revision: number } | undefined;
-    if (!state && !this.#database.prepare('SELECT 1 FROM folder_tree_snapshot WHERE mode = ? LIMIT 1').get(mode)) {
+    if (buildIfMissing && !state && !this.#database.prepare('SELECT 1 FROM folder_tree_snapshot WHERE mode = ? LIMIT 1').get(mode)) {
       this.listFolders(mergeRawPairs);
       state = this.#database.prepare('SELECT revision FROM folder_tree_snapshot_state WHERE mode = ?').get(mode) as { revision: number } | undefined;
     }
@@ -1417,22 +1652,84 @@ export class CatalogService {
     const mode = Number(this.#requireIndexedDimensions) * 2;
     const saved = this.#database.prepare(`SELECT snapshot.root_id, folders.path AS root_path, snapshot.relative_path
       FROM folder_tree_snapshot snapshot JOIN folders ON folders.id = snapshot.root_id AND folders.removed_at IS NULL
-      WHERE snapshot.mode = ? AND snapshot.id = ?`).get(mode, directoryId) as { root_id: string; root_path: string; relative_path: string } | undefined;
+      WHERE snapshot.mode IN (0, ?) AND snapshot.id = ? ORDER BY snapshot.mode DESC LIMIT 1`).get(mode, directoryId) as { root_id: string; root_path: string; relative_path: string } | undefined;
     if (saved) {
       const absolute = path.join(saved.root_path, saved.relative_path);
       const [start, end] = directoryAssetRange(absolute);
-      const exists = this.#database.prepare('SELECT 1 FROM assets WHERE path >= ? AND path < ? AND removed_at IS NULL LIMIT 1').get(start, end)
-        || this.#database.prepare('SELECT 1 FROM created_directories WHERE root_id = ? AND path = ?').get(saved.root_id, absolute);
+      const exists = this.#database.prepare('SELECT 1 FROM assets INDEXED BY assets_count_path_idx WHERE path >= ? AND path < ? AND removed_at IS NULL LIMIT 1').get(start, end)
+        || this.#database.prepare('SELECT 1 FROM created_directories WHERE root_id = ? AND (path = ? OR (path >= ? AND path < ?)) LIMIT 1').get(saved.root_id, absolute, start, end);
       if (exists) return { rootId: saved.root_id, rootPath: saved.root_path, relativePath: saved.relative_path };
+      return null;
     }
+    if (this.#renamedFolderIds.has(directoryId)) return null;
+    const state = this.#database.prepare('SELECT revision FROM folder_tree_snapshot_state WHERE mode = ?').get(mode) as { revision: number } | undefined;
+    if (state?.revision === this.#folderTreeVersion()) return null;
     if (!this.#folderCache || this.#folderCacheVersion !== this.#folderTreeVersion()) this.listFolders();
     return this.#directoryLookup.get(directoryId) ?? null;
   }
 
+  #hasIndexedFolderPath(rootId: string, directoryPath: string): boolean {
+    const range = directoryAssetRange(directoryPath);
+    return Boolean(this.#database.prepare('SELECT 1 FROM assets INDEXED BY assets_count_path_idx WHERE removed_at IS NULL AND path >= ? AND path < ? LIMIT 1').get(...range)
+      || this.#database.prepare('SELECT 1 FROM created_directories WHERE root_id = ? AND (path = ? OR (path >= ? AND path < ?)) LIMIT 1').get(rootId, directoryPath, ...range));
+  }
+
+  #folderTreeHasOverlaps(excludedRootIds: readonly string[], ...paths: string[]): boolean {
+    const roots = this.#database.prepare(`SELECT path FROM folders WHERE removed_at IS NULL
+      AND id NOT IN (${excludedRootIds.map(() => '?').join(',')})`).all(...excludedRootIds) as { path: string }[];
+    return roots.some((root) => paths.some((item) => item === root.path || item.startsWith(root.path + path.sep) || root.path.startsWith(item + path.sep)));
+  }
+
+  #updateFolderSnapshotAncestors(mode: number, directory: FolderDirectory, count: number, offline: number, add: boolean): void {
+    const find = this.#database.prepare('SELECT asset_count, offline_count FROM folder_tree_snapshot WHERE mode = ? AND id = ?');
+    const write = this.#database.prepare('UPDATE folder_tree_snapshot SET asset_count = ?, offline_count = ? WHERE mode = ? AND id = ?');
+    const remove = this.#database.prepare('DELETE FROM folder_tree_snapshot WHERE mode = ? AND id = ?');
+    const child = this.#database.prepare('SELECT 1 FROM folder_tree_snapshot WHERE mode = ? AND parent_id = ? LIMIT 1');
+    const created = this.#database.prepare('SELECT 1 FROM created_directories WHERE root_id = ? AND path = ?');
+    const hasAsset = this.#database.prepare(`SELECT 1 FROM assets INDEXED BY assets_count_path_idx
+      ${mode >= 2 ? `JOIN asset_exif ON asset_exif.asset_id = assets.id AND source_size = assets.size_bytes
+        AND source_modified_at = assets.modified_at AND width > 0 AND height > 0` : ''}
+      WHERE assets.removed_at IS NULL AND assets.path >= ? AND assets.path < ? LIMIT 1`);
+    let relative = directory.relativePath;
+    while (relative) {
+      const parent = path.dirname(relative);
+      relative = parent === '.' ? '' : parent;
+      const id = relative ? stableDirectoryId(directory.rootId, relative) : directory.rootId;
+      const row = find.get(mode, id) as { asset_count: number; offline_count: number } | undefined;
+      if (!row) continue;
+      const total = row.asset_count + (add ? count : -count);
+      const offlineTotal = row.offline_count + (add ? offline : -offline);
+      if (total < 0 || offlineTotal < 0) throw new Error('INVALID_FOLDER_SNAPSHOT_COUNT');
+      const absolute = path.join(directory.rootPath, relative);
+      if (!add && relative && total === 0 && !child.get(mode, id) && !created.get(directory.rootId, absolute)
+        && !hasAsset.get(...directoryAssetRange(absolute))) remove.run(mode, id);
+      else write.run(total, offlineTotal, mode, id);
+    }
+  }
+
+  #removeFolderFromSnapshot(directory: FolderDirectory, previous: number, canAdvance: boolean): void {
+    const id = directory.relativePath ? stableDirectoryId(directory.rootId, directory.relativePath) : directory.rootId;
+    const matching = this.#database.prepare(`SELECT state.mode, state.revision, node.asset_count, node.offline_count
+      FROM folder_tree_snapshot_state state LEFT JOIN folder_tree_snapshot node ON node.mode = state.mode AND node.id = ?`)
+      .all(id) as Array<{ mode: number; revision: number; asset_count: number | null; offline_count: number | null }>;
+    const remove = this.#database.prepare(`WITH RECURSIVE branch(id) AS (
+      VALUES (?) UNION ALL SELECT node.id FROM folder_tree_snapshot node JOIN branch ON node.parent_id = branch.id WHERE node.mode = ?
+    ) DELETE FROM folder_tree_snapshot WHERE mode = ? AND id IN (SELECT id FROM branch)`);
+    const advance = this.#database.prepare('UPDATE folder_tree_snapshot_state SET revision = ? WHERE mode = ?');
+    for (const row of matching) {
+      remove.run(id, row.mode, row.mode);
+      if (!canAdvance || row.revision !== previous) continue;
+      if (row.asset_count !== null && row.offline_count !== null) {
+        this.#updateFolderSnapshotAncestors(row.mode, directory, row.asset_count, row.offline_count, false);
+      }
+      advance.run(this.#folderTreeVersion(), row.mode);
+    }
+  }
+
   unregisterFolder(folderId: string): UnregisterCatalogFolderReport {
     const folder = this.#database.prepare(`
-      SELECT id FROM folders WHERE id = ? AND removed_at IS NULL
-    `).get(folderId) as { id: string } | undefined;
+      SELECT id, path FROM folders WHERE id = ? AND removed_at IS NULL
+    `).get(folderId) as { id: string; path: string } | undefined;
     if (!folder) throw new Error('CATALOG_FOLDER_NOT_FOUND');
     const assetCount = (this.#database.prepare(`
       SELECT COUNT(*) AS value FROM assets WHERE folder_id = ? AND removed_at IS NULL
@@ -1460,6 +1757,9 @@ export class CatalogService {
     const now = Date.now();
     this.#database.exec('BEGIN IMMEDIATE');
     try {
+      const version = this.#folderTreeVersion();
+      const directory = { rootId: folderId, rootPath: folder.path, relativePath: '' };
+      const overlapping = this.#folderTreeHasOverlaps([directory.rootId], folder.path);
       this.#database.prepare(`
         UPDATE assets SET removed_at = ?, trashed_at = NULL WHERE folder_id = ? AND removed_at IS NULL
       `).run(now, folderId);
@@ -1467,6 +1767,7 @@ export class CatalogService {
         UPDATE folders SET removed_at = ? WHERE id = ? AND removed_at IS NULL
       `).run(now, folderId);
       if (result.changes !== 1) throw new Error('CATALOG_CONCURRENT_CHANGE');
+      this.#removeFolderFromSnapshot(directory, version, !overlapping);
       this.#database.exec('COMMIT');
     } catch (error) {
       this.#database.exec('ROLLBACK');
@@ -1479,15 +1780,15 @@ export class CatalogService {
     const directory = this.#resolveDirectory(folderId);
     if (!directory) throw new Error('CATALOG_FOLDER_NOT_FOUND');
     const folderPath = path.join(directory.rootPath, directory.relativePath);
-    const prefix = `${escapeLike(folderPath + path.sep)}%`;
+    const range = directoryAssetRange(folderPath);
     if (this.#tableExists('tasks')) {
       const activeTask = this.#database.prepare(`
         SELECT 1 FROM tasks JOIN assets ON assets.id = tasks.asset_id
         WHERE assets.folder_id = ? AND assets.removed_at IS NULL
-          AND assets.path LIKE ? ESCAPE '\\'
+          AND assets.path >= ? AND assets.path < ?
           AND tasks.status IN ('draft', 'queued', 'preparing', 'uploading', 'processing', 'downloading', 'saving')
         LIMIT 1
-      `).get(directory.rootId, prefix);
+      `).get(directory.rootId, ...range);
       if (activeTask) throw new Error('FOLDER_HAS_ACTIVE_TASKS');
     }
     if (this.#tableExists('file_operations') && this.#tableExists('file_operation_items')) {
@@ -1504,20 +1805,23 @@ export class CatalogService {
     const now = Date.now();
     this.#database.exec('BEGIN IMMEDIATE');
     try {
+      const version = this.#folderTreeVersion();
+      const overlapping = this.#folderTreeHasOverlaps([directory.rootId], folderPath);
       if (directory.relativePath) {
         this.#database.prepare(`
-          UPDATE assets SET removed_at = ?, trashed_at = ?
-          WHERE folder_id = ? AND removed_at IS NULL AND path LIKE ? ESCAPE '\\'
-        `).run(now, now, directory.rootId, prefix);
+          UPDATE assets INDEXED BY assets_count_path_idx SET removed_at = ?, trashed_at = ?
+          WHERE folder_id = ? AND removed_at IS NULL AND path >= ? AND path < ?
+        `).run(now, now, directory.rootId, ...range);
         this.#database.prepare(`
-          DELETE FROM created_directories WHERE root_id = ? AND (path = ? OR path LIKE ? ESCAPE '\\')
-        `).run(directory.rootId, folderPath, prefix);
+          DELETE FROM created_directories WHERE root_id = ? AND (path = ? OR (path >= ? AND path < ?))
+        `).run(directory.rootId, folderPath, ...range);
       } else {
         this.#database.prepare('UPDATE assets SET removed_at = ?, trashed_at = ? WHERE folder_id = ? AND removed_at IS NULL')
           .run(now, now, directory.rootId);
         this.#database.prepare('UPDATE folders SET removed_at = ? WHERE id = ? AND removed_at IS NULL')
           .run(now, directory.rootId);
       }
+      this.#removeFolderFromSnapshot(directory, version, !overlapping);
       this.#database.exec('COMMIT');
     } catch (error) {
       this.#database.exec('ROLLBACK');
@@ -1644,8 +1948,9 @@ export class CatalogService {
       this.#database.exec('ROLLBACK');
       throw error;
     }
-    const relinked = this.listFolders().find((item) => item.id === folderId);
-    if (!relinked) throw new Error('CATALOG_FOLDER_NOT_FOUND');
+    const relinked = this.#describeFolder({ rootId: folderId, rootPath: nextRoot, relativePath: '' });
+    this.#publishChangedFolder(relinked, { rootId: folderId, rootPath: nextRoot, relativePath: '' },
+      { rootId: folderId, rootPath: folder.path, relativePath: '' });
     const offline = (this.#database.prepare('SELECT COUNT(*) AS value FROM assets WHERE folder_id = ? AND removed_at IS NULL AND offline_at IS NOT NULL')
       .get(folderId) as { value: number }).value;
     return {
@@ -1665,11 +1970,10 @@ export class CatalogService {
     if (!nextPath.startsWith(`${directory.rootPath}${path.sep}`) || nextPath === oldPath)
       throw new Error('RELINK_TARGET_OUTSIDE_ASSOCIATED_ROOT');
     if (await stat(oldPath).then(() => true).catch(() => false)) throw new Error('RELINK_SOURCE_STILL_PRESENT');
-    const prefix = `${oldPath}${path.sep}`;
-    const existing = (this.#database.prepare(`
-      SELECT id, path, file_name, size_bytes, modified_at, content_hash FROM assets
+    const existing = this.#database.prepare(`
+      SELECT id, path, file_name, size_bytes, modified_at, content_hash FROM assets INDEXED BY assets_count_path_idx
       WHERE folder_id = ? AND path >= ? AND path < ? AND removed_at IS NULL
-    `).all(directory.rootId, prefix, `${prefix}\uffff`) as RelinkAsset[]);
+    `).all(directory.rootId, ...directoryAssetRange(oldPath)) as RelinkAsset[];
     const files: RelinkFile[] = [];
     for await (const filePath of walkImages(nextPath)) {
       const metadata = await stat(filePath);
@@ -1755,9 +2059,9 @@ export class CatalogService {
       this.#database.exec('ROLLBACK');
       throw error;
     }
-    const nextId = stableDirectoryId(directory.rootId, path.relative(directory.rootPath, nextPath));
-    const folder = this.listFolders().find((item) => item.id === nextId);
-    if (!folder) throw new Error('CATALOG_FOLDER_NOT_FOUND');
+    const nextDirectory = { ...directory, relativePath: path.relative(directory.rootPath, nextPath) };
+    const folder = this.#describeFolder(nextDirectory);
+    this.#publishChangedFolder(folder, nextDirectory, directory);
     return { ...relinkCatalogFolderResultSchema.parse({ folder, matched: matches.size, discovered, offline: folder.offlineCount }), relocations };
   }
 
@@ -1766,11 +2070,80 @@ export class CatalogService {
   }
 
   #relocateCreatedDirectories(rootId: string, oldPath: string, nextRootId: string, nextPath: string): void {
-    const rows = this.#database.prepare('SELECT path FROM created_directories WHERE root_id = ?').all(rootId) as { path: string }[];
+    const rows = this.#database.prepare('SELECT path FROM created_directories WHERE root_id = ? AND (path = ? OR (path >= ? AND path < ?))').all(rootId, oldPath, ...directoryAssetRange(oldPath)) as { path: string }[];
     for (const row of rows) {
       if (row.path !== oldPath && !row.path.startsWith(`${oldPath}${path.sep}`)) continue;
       this.#database.prepare('DELETE FROM created_directories WHERE root_id = ? AND path = ?').run(rootId, row.path);
       this.#database.prepare('INSERT OR IGNORE INTO created_directories (root_id, path) VALUES (?, ?)').run(nextRootId, nextPath + row.path.slice(oldPath.length));
+    }
+  }
+
+  #describeFolder(directory: FolderDirectory, name?: string): CatalogFolder {
+    const parent = path.dirname(directory.relativePath);
+    const isRoot = !directory.relativePath;
+    const count = this.#database.prepare(`SELECT COUNT(*) AS total, COUNT(assets.offline_at) AS offline FROM assets INDEXED BY assets_count_path_idx
+      ${this.#requireIndexedDimensions ? `JOIN asset_exif ON asset_exif.asset_id = assets.id
+        AND asset_exif.source_size = assets.size_bytes AND asset_exif.source_modified_at = assets.modified_at
+        AND asset_exif.width > 0 AND asset_exif.height > 0` : ''}
+      WHERE assets.removed_at IS NULL AND assets.path >= ? AND assets.path < ?`)
+      .get(...directoryAssetRange(path.join(directory.rootPath, directory.relativePath))) as { total: number; offline: number };
+    return {
+      id: isRoot ? directory.rootId : stableDirectoryId(directory.rootId, directory.relativePath),
+      parentId: isRoot ? null : parent === '.' ? directory.rootId : stableDirectoryId(directory.rootId, parent),
+      rootId: directory.rootId,
+      name: name ?? path.basename(directory.relativePath || directory.rootPath),
+      assetCount: count.total, offlineCount: count.offline, depth: isRoot ? 0 : directory.relativePath.split(path.sep).length, isRoot
+    };
+  }
+
+  #publishChangedFolder(folder: CatalogFolder, directory: FolderDirectory, previous?: FolderDirectory, preservedRevision?: number, updateAncestors = false): void {
+    const oldId = previous && (previous.relativePath ? stableDirectoryId(previous.rootId, previous.relativePath) : previous.rootId);
+    const upsert = this.#database.prepare(`INSERT OR REPLACE INTO folder_tree_snapshot
+      (mode, id, parent_id, root_id, root_path, relative_path, name, depth, asset_count, offline_count, is_root, ordinal)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+    const nodes = this.#database.prepare(`WITH RECURSIVE branch AS (
+      SELECT * FROM folder_tree_snapshot WHERE mode = ? AND id = ?
+      UNION ALL
+      SELECT child.* FROM folder_tree_snapshot child JOIN branch parent ON parent.id = child.parent_id WHERE child.mode = ?
+    ) SELECT id, relative_path, name, asset_count, offline_count, ordinal FROM branch`);
+    const remove = this.#database.prepare('DELETE FROM folder_tree_snapshot WHERE mode = ? AND id = ?');
+    const modes = this.#database.prepare('SELECT mode FROM folder_tree_snapshot_state').all() as { mode: number }[];
+    const activeMode = Number(this.#requireIndexedDimensions) * 2;
+    const findNode = this.#database.prepare('SELECT asset_count, offline_count, ordinal FROM folder_tree_snapshot WHERE mode = ? AND id = ?');
+    const snapshotState = this.#database.prepare('SELECT revision FROM folder_tree_snapshot_state WHERE mode = ?');
+    const advance = this.#database.prepare('UPDATE folder_tree_snapshot_state SET revision = ? WHERE mode = ? AND revision = ?');
+    for (const mode of new Set([activeMode, activeMode + 1, ...modes.map(({ mode }) => mode)])) {
+      const branch = oldId ? nodes.all(mode, oldId, mode) as Array<{
+        id: string; relative_path: string; name: string; asset_count: number; offline_count: number; ordinal: number;
+      }> : [];
+      for (const row of branch) remove.run(mode, row.id);
+      const original = previous ? branch.find((row) => row.id === oldId)
+        : findNode.get(mode, folder.id) as { asset_count: number; offline_count: number; ordinal: number } | undefined;
+      // Counts already in the merged snapshot use that mode's RAW/JPEG
+      // semantics. The worker will reconcile any changes to those counts.
+      upsert.run(mode, folder.id, folder.parentId, folder.rootId, directory.rootPath, directory.relativePath,
+        folder.name, folder.depth, original?.asset_count ?? folder.assetCount, original?.offline_count ?? folder.offlineCount,
+        Number(folder.isRoot), original?.ordinal ?? 0);
+      const state = snapshotState.get(mode) as { revision: number } | undefined;
+      if (preservedRevision !== undefined && state?.revision === preservedRevision
+        && (previous ? original : folder.isRoot || folder.parentId && findNode.get(mode, folder.parentId))) {
+        // Add first so shared ancestors retain the moved branch's contribution.
+        if (updateAncestors && previous && original) {
+          this.#updateFolderSnapshotAncestors(mode, directory, original.asset_count, original.offline_count, true);
+          this.#updateFolderSnapshotAncestors(mode, previous, original.asset_count, original.offline_count, false);
+        }
+        advance.run(this.#folderTreeVersion(), mode, preservedRevision);
+      }
+      if (!previous) continue;
+      for (const row of branch) {
+        if (row.id === oldId) continue;
+        const suffix = path.relative(previous.relativePath || '.', row.relative_path);
+        const relative = path.join(directory.relativePath, suffix);
+        const parent = path.dirname(relative);
+        const parentId = parent === '.' ? directory.rootId : stableDirectoryId(directory.rootId, parent);
+        upsert.run(mode, stableDirectoryId(directory.rootId, relative), parentId, directory.rootId, directory.rootPath,
+          relative, row.name, relative.split(path.sep).length, row.asset_count, row.offline_count, 0, row.ordinal);
+      }
     }
   }
 
@@ -1785,11 +2158,21 @@ export class CatalogService {
         if ((error as NodeJS.ErrnoException).code === 'EEXIST') continue;
         throw error;
       }
+      const directory = { ...parent, relativePath: path.relative(parent.rootPath, destination) };
+      this.#database.exec('BEGIN IMMEDIATE');
       try {
+        const version = this.#folderTreeVersion();
         this.#database.prepare('INSERT INTO created_directories (root_id, path) VALUES (?, ?)').run(parent.rootId, destination);
-      } catch (error) { await rmdir(destination).catch(() => undefined); throw error; }
-      const id = stableDirectoryId(parent.rootId, path.relative(parent.rootPath, destination));
-      return { folder: this.listFolders().find((folder) => folder.id === id)! };
+        const folder = this.#describeFolder(directory, name);
+        this.#publishChangedFolder(folder, directory, undefined, folder.assetCount === 0 ? version : undefined);
+        this.#database.exec('COMMIT');
+        this.#renamedFolderIds.delete(folder.id);
+        return { folder };
+      } catch (error) {
+        this.#database.exec('ROLLBACK');
+        await rmdir(destination).catch(() => undefined);
+        throw error;
+      }
     }
   }
 
@@ -1800,11 +2183,9 @@ export class CatalogService {
     const oldPath = path.join(directory.rootPath, directory.relativePath);
     const nextPath = path.join(path.dirname(oldPath), input.name);
     const scopeChanges = this.#scopeRelocations(oldPath, nextPath, directory.rootId, directory.relativePath ? directory.rootPath : nextPath);
-    if (oldPath === nextPath) {
-      const folder = this.listFolders().find((item) => item.id === input.folderId);
-      if (!folder) throw new Error('CATALOG_FOLDER_NOT_FOUND');
-      return { folder, relocations: [] };
-    }
+    if (oldPath === nextPath) return { folder: this.#describeFolder(directory, input.name), relocations: [] };
+    const nextDirectory = directory.relativePath ? { ...directory, relativePath: path.relative(directory.rootPath, nextPath) }
+      : { ...directory, rootPath: nextPath };
     try {
       await stat(nextPath);
       throw new Error('FOLDER_NAME_ALREADY_EXISTS');
@@ -1818,7 +2199,9 @@ export class CatalogService {
     const relocations: MoveCatalogFolderOperationResult['relocations'] = [];
     this.#database.exec('BEGIN IMMEDIATE');
     try {
-      const assets = this.#database.prepare('SELECT id, path FROM assets WHERE folder_id = ? AND removed_at IS NULL').all(directory.rootId) as Array<{ id: string; path: string }>;
+      const version = this.#folderTreeVersion();
+      const canPreserveCounts = !this.#folderTreeHasOverlaps([directory.rootId], oldPath, nextPath) && !this.#hasIndexedFolderPath(directory.rootId, nextPath);
+      const assets = this.#database.prepare('SELECT id, path, offline_at FROM assets INDEXED BY assets_count_path_idx WHERE folder_id = ? AND removed_at IS NULL AND path >= ? AND path < ?').all(directory.rootId, ...directoryAssetRange(oldPath)) as Array<{ id: string; path: string; offline_at: number | null }>;
       const updateAsset = this.#database.prepare('UPDATE assets SET path = ?, offline_at = NULL WHERE id = ?');
       for (const asset of assets) {
         const relocated = asset.path === oldPath ? nextPath : asset.path.startsWith(prefix) ? `${nextPrefix}${asset.path.slice(prefix.length)}` : null;
@@ -1830,16 +2213,21 @@ export class CatalogService {
       if (directory.relativePath === '') this.#database.prepare('UPDATE folders SET path = ?, name = ? WHERE id = ?').run(nextPath, input.name, directory.rootId);
       this.#relocateCreatedDirectories(directory.rootId, oldPath, directory.rootId, nextPath);
       this.#applyScopeRelocations(scopeChanges);
+      const folder = this.#describeFolder(nextDirectory, input.name);
+      this.#publishChangedFolder(folder, nextDirectory, directory,
+        canPreserveCounts && assets.every((asset) => asset.offline_at === null) ? version : undefined);
       this.#database.exec('COMMIT');
+      this.#renamedFolderIds.delete(folder.id);
+      if (folder.id !== input.folderId) {
+        this.#renamedFolderIds.add(input.folderId);
+        if (this.#renamedFolderIds.size > 2_048) this.#renamedFolderIds.delete(this.#renamedFolderIds.keys().next().value!);
+      }
+      return { folder, relocations };
     } catch (error) {
       this.#database.exec('ROLLBACK');
       try { await rename(nextPath, oldPath); } catch { /* preserve the database error */ }
       throw error;
     }
-    const nextId = directory.relativePath ? stableDirectoryId(directory.rootId, path.relative(directory.rootPath, nextPath)) : directory.rootId;
-    const folder = this.listFolders().find((item) => item.id === nextId);
-    if (!folder) throw new Error('CATALOG_FOLDER_NOT_FOUND');
-    return { folder, relocations };
   }
 
   async moveFolder(input: MoveCatalogFolderInput): Promise<MoveCatalogFolderOperationResult> {
@@ -1861,9 +2249,10 @@ export class CatalogService {
       if (error instanceof Error && error.message === 'FOLDER_NAME_ALREADY_EXISTS') throw error;
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     }
-    const affected = (this.#database.prepare(`
-      SELECT id, path, file_name FROM assets WHERE folder_id = ? AND removed_at IS NULL
-    `).all(source.rootId) as Array<{ id: string; path: string; file_name: string }>).filter((asset) => asset.path === sourcePath || asset.path.startsWith(sourcePrefix));
+    const affected = this.#database.prepare(`
+      SELECT id, path, file_name, offline_at FROM assets INDEXED BY assets_count_path_idx
+      WHERE folder_id = ? AND removed_at IS NULL AND path >= ? AND path < ?
+    `).all(source.rootId, ...directoryAssetRange(sourcePath)) as Array<{ id: string; path: string; file_name: string; offline_at: number | null }>;
     await rename(sourcePath, nextPath);
     const nextPrefix = `${nextPath}${path.sep}`;
     const relocations = affected.map((asset) => {
@@ -1871,24 +2260,28 @@ export class CatalogService {
       return { assetId: asset.id, previousPath: asset.path, nextPath: nextAssetPath, previousFileName: asset.file_name, nextFileName: path.basename(nextAssetPath) };
     });
     this.#database.exec('BEGIN IMMEDIATE');
+    const nextDirectory = { ...target, relativePath: path.relative(target.rootPath, nextPath) };
     try {
+      const version = this.#folderTreeVersion();
+      const separateRoots = !source.rootPath.startsWith(target.rootPath + path.sep) && !target.rootPath.startsWith(source.rootPath + path.sep);
+      const canAdvance = (source.rootId === target.rootId || separateRoots)
+        && !this.#folderTreeHasOverlaps([source.rootId, target.rootId], sourcePath, nextPath) && !this.#hasIndexedFolderPath(target.rootId, nextPath)
+        && affected.every((asset) => asset.offline_at === null);
       const update = this.#database.prepare('UPDATE assets SET folder_id = ?, path = ?, offline_at = NULL WHERE id = ?');
       for (const item of relocations) update.run(target.rootId, item.nextPath, item.assetId);
       this.#relocateCreatedDirectories(source.rootId, sourcePath, target.rootId, nextPath);
       this.#applyScopeRelocations(scopeChanges);
       this.#database.prepare('INSERT OR IGNORE INTO created_directories (root_id, path) VALUES (?, ?)').run(target.rootId, nextPath);
       if (source.relativePath === '') this.#database.prepare('UPDATE folders SET removed_at = ? WHERE id = ? AND removed_at IS NULL').run(Date.now(), source.rootId);
+      const folder = this.#describeFolder(nextDirectory);
+      this.#publishChangedFolder(folder, nextDirectory, source, canAdvance ? version : undefined, true);
       this.#database.exec('COMMIT');
+      return { folder, relocations };
     } catch (error) {
       this.#database.exec('ROLLBACK');
       try { await rename(nextPath, sourcePath); } catch { /* preserve the database error */ }
       throw error;
     }
-    const relativePath = path.relative(target.rootPath, nextPath);
-    const nextId = relativePath ? stableDirectoryId(target.rootId, relativePath) : target.rootId;
-    const folder = this.listFolders().find((item) => item.id === nextId);
-    if (!folder) throw new Error('CATALOG_FOLDER_NOT_FOUND');
-    return { folder, relocations };
   }
 
   listFolderPaths(): string[] {
@@ -1916,25 +2309,65 @@ export class CatalogService {
     }));
   }
 
-  listSmartCollections(): CatalogSmartCollection[] {
-    const rows = this.#database.prepare('SELECT id, name, rule_json, is_default FROM smart_collections ORDER BY is_default DESC, created_at, name COLLATE NOCASE').all() as Array<{ id: string; name: string; rule_json: string; is_default: number }>;
-    let missingExif: boolean | null = null;
-    return rows.map((row) => {
+  #smartCollectionCountPlan(id?: string) {
+    const rows = this.#database.prepare(`SELECT id, name, rule_json, is_default FROM smart_collections
+      ${id ? 'WHERE id = ?' : ''} ORDER BY is_default DESC, created_at, name COLLATE NOCASE`)
+      .all(...(id ? [id] : [])) as Array<{ id: string; name: string; rule_json: string; is_default: number }>;
+    const entries = rows.map((row) => {
       const rule = smartCollectionRuleSchema.parse(JSON.parse(row.rule_json));
       const { sql, values } = this.#compileSmartCollection(rule);
+      const visible = 'assets.removed_at IS NULL AND assets.offline_at IS NULL';
       const onlyUnanalyzed = rule.scope.all && !rule.scope.favorites && !rule.scope.folders && !rule.scope.albums
         && rule.scope.folderIds.length === 0 && rule.scope.albumIds.length === 0 && rule.match === 'all'
         && rule.conditions.length === 1 && rule.conditions[0]?.field === 'analyzed'
         && rule.conditions[0].operator === 'eq' && rule.conditions[0].value === false;
-      const count = onlyUnanalyzed
-        ? this.#countAssets('WHERE removed_at IS NULL AND offline_at IS NULL', []) - (this.#tableExists('analysis_revisions')
-          ? (this.#database.prepare(`SELECT COUNT(DISTINCT assets.id) AS value FROM analysis_revisions
-              CROSS JOIN assets ON assets.id = analysis_revisions.asset_id
-              WHERE assets.removed_at IS NULL AND assets.offline_at IS NULL`).get() as { value: number }).value : 0)
-        : (this.#database.prepare(`SELECT COUNT(*) AS value FROM assets WHERE removed_at IS NULL AND offline_at IS NULL AND (${sql})`).get(...values) as { value: number }).value;
-      if (rule.conditions.some((condition) => EXIF_FIELDS.has(condition.field)) && missingExif === null) missingExif = this.listExifIndexCandidates(1).length > 0;
-      return catalogSmartCollectionSchema.parse({ id: row.id, name: row.name, rule, assetCount: count, isDefault: Boolean(row.is_default), indexing: rule.conditions.some((condition) => EXIF_FIELDS.has(condition.field)) && missingExif });
+      const count = onlyUnanalyzed ? {
+        sql: `SELECT (SELECT COUNT(*) FROM assets WHERE ${visible}) - ${this.#tableExists('analysis_revisions')
+          ? `(SELECT COUNT(DISTINCT assets.id) FROM analysis_revisions CROSS JOIN assets ON assets.id = analysis_revisions.asset_id WHERE ${visible})`
+          : '0'} AS value`,
+        values: []
+      } : { sql: `SELECT COUNT(*) AS value FROM assets WHERE ${visible} AND (${sql})`, values };
+      return { row, rule, count, needsExif: rule.conditions.some((condition) => EXIF_FIELDS.has(condition.field)) };
     });
+    const queries = entries.map(({ count }) => count);
+    if (entries.some(({ needsExif }) => needsExif)) queries.push({ sql: `
+      SELECT EXISTS (
+        SELECT 1 FROM assets LEFT JOIN asset_exif ON asset_exif.asset_id = assets.id
+        WHERE assets.removed_at IS NULL AND assets.offline_at IS NULL
+          AND (asset_exif.asset_id IS NULL OR asset_exif.source_size != assets.size_bytes OR asset_exif.source_modified_at != assets.modified_at)
+      ) AS value`, values: [] });
+    const result = (counts: number[]) => entries.map(({ row, rule, needsExif }, index) => catalogSmartCollectionSchema.parse({
+      id: row.id, name: row.name, rule, assetCount: counts[index], isDefault: Boolean(row.is_default),
+      indexing: needsExif && counts[entries.length] === 1
+    }));
+    return { queries, result };
+  }
+
+  listSmartCollections(id?: string): CatalogSmartCollection[] {
+    const plan = this.#smartCollectionCountPlan(id);
+    return plan.result(plan.queries.map(({ sql, values }) => (this.#database.prepare(sql).get(...values) as { value: number }).value));
+  }
+
+  listSmartCollectionsInBackground(id?: string): Promise<CatalogSmartCollection[]> {
+    if (this.#closed) return Promise.resolve([]);
+    if (this.#databasePath === ':memory:') return Promise.resolve(this.listSmartCollections(id));
+    const key = this.#databaseVersion();
+    if (!id && this.#smartCollectionCounts?.key === key) return this.#smartCollectionCounts.pending;
+    const pending = this.#countTail.then(async () => {
+      if (this.#closed) return [];
+      const plan = this.#smartCollectionCountPlan(id);
+      return plan.result(await this.#countsOnWorker(plan.queries));
+    });
+    this.#countTail = pending.catch(() => undefined);
+    if (!id) this.#smartCollectionCounts = { key, pending };
+    void pending.catch(() => {
+      if (this.#smartCollectionCounts?.pending === pending) this.#smartCollectionCounts = null;
+    });
+    return pending;
+  }
+
+  isCustomSmartCollection(id: string): boolean {
+    return Boolean(this.#database.prepare('SELECT 1 FROM smart_collections WHERE id = ? AND is_default = 0').get(id));
   }
 
   hasExifSmartCollections(): boolean {
@@ -2003,8 +2436,7 @@ export class CatalogService {
   saveExifDetails(assetId: string, details: FileDetails): void {
     const asset = this.resolveAssetFile(assetId);
     if (!asset || asset.sizeBytes !== details.sizeBytes || asset.modifiedAt !== Math.trunc(details.modifiedAt)) return;
-    const wasCounted = this.#hasStoredDimensions(assetId);
-    this.#database.prepare(`
+    this.#writeDimensions(assetId, (details.width ?? 0) > 0 && (details.height ?? 0) > 0, () => this.#database.prepare(`
       INSERT INTO asset_exif (asset_id, source_size, source_modified_at, width, height, dimension_version, camera_make, camera_model, lens_make, lens_model, city, country, taken_at, exposure_seconds, aperture, focal_length, iso)
       VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(asset_id) DO UPDATE SET
@@ -2016,9 +2448,8 @@ export class CatalogService {
     `).run(assetId, asset.sizeBytes, asset.modifiedAt, details.width ?? null, details.height ?? null,
       details.cameraMake ?? null, details.cameraModel ?? null, details.lensMake ?? null, details.lensModel ?? null,
       details.city ?? null, details.country ?? null, details.takenAt ? Date.parse(details.takenAt) : null,
-      details.exposureSeconds ?? null, details.aperture ?? null, details.focalLength ?? null, details.iso ?? null);
+      details.exposureSeconds ?? null, details.aperture ?? null, details.focalLength ?? null, details.iso ?? null));
     this.#countCache.clear();
-    if (!wasCounted && details.width && details.height) this.#applyIndexedFolderCount(assetId);
   }
 
   getCachedFileDetails(assetIds: readonly string[]): Record<string, FileDetails | null> {
@@ -2029,7 +2460,7 @@ export class CatalogService {
         asset_exif.width, asset_exif.height, asset_exif.camera_make, asset_exif.camera_model,
         asset_exif.lens_make, asset_exif.lens_model, asset_exif.city, asset_exif.country,
         asset_exif.taken_at, asset_exif.exposure_seconds, asset_exif.aperture, asset_exif.focal_length, asset_exif.iso
-      FROM assets LEFT JOIN asset_exif ON asset_exif.asset_id = assets.id
+      FROM assets INDEXED BY sqlite_autoindex_assets_1 LEFT JOIN asset_exif ON asset_exif.asset_id = assets.id
         AND asset_exif.source_size = assets.size_bytes AND asset_exif.source_modified_at = assets.modified_at
       WHERE assets.id IN (${ids.map(() => '?').join(',')}) AND assets.removed_at IS NULL
     `).all(...ids) as Array<{
@@ -2073,16 +2504,14 @@ export class CatalogService {
 
   saveDimensions(assetId: string, width: number, height: number): void {
     if (!(width > 0 && height > 0)) return;
-    const wasCounted = this.#hasStoredDimensions(assetId);
-    this.#database.prepare(`
+    this.#writeDimensions(assetId, true, () => this.#database.prepare(`
       INSERT INTO asset_exif (asset_id, source_size, source_modified_at, width, height, dimension_version)
       SELECT id, size_bytes, modified_at, ?, ?, 1 FROM assets WHERE id = ? AND removed_at IS NULL
       ON CONFLICT(asset_id) DO UPDATE SET
         source_size = excluded.source_size, source_modified_at = excluded.source_modified_at,
         width = excluded.width, height = excluded.height, dimension_version = 1
-    `).run(width, height, assetId);
+    `).run(width, height, assetId));
     this.#countCache.clear();
-    if (!wasCounted) this.#applyIndexedFolderCount(assetId);
   }
 
   currentDimensions(assetIds: readonly string[]): Map<string, { width: number; height: number }> {
@@ -2104,6 +2533,16 @@ export class CatalogService {
   }
 
   saveSmartCollection(rawInput: SaveSmartCollectionInput): CatalogSmartCollection {
+    return this.listSmartCollections(this.#writeSmartCollection(rawInput))[0]!;
+  }
+
+  async saveSmartCollectionInBackground(rawInput: SaveSmartCollectionInput): Promise<CatalogSmartCollection> {
+    const [saved] = await this.listSmartCollectionsInBackground(this.#writeSmartCollection(rawInput));
+    if (!saved) throw new Error('SMART_COLLECTION_NOT_FOUND');
+    return saved;
+  }
+
+  #writeSmartCollection(rawInput: SaveSmartCollectionInput): string {
     const input = saveSmartCollectionInputSchema.parse(rawInput);
     this.#compileSmartCollection(input.rule);
     const id = input.id ?? randomUUID();
@@ -2114,7 +2553,7 @@ export class CatalogService {
     } else {
       this.#database.prepare('INSERT INTO smart_collections (id, name, rule_json, is_default, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?)').run(id, input.name, JSON.stringify(input.rule), now, now);
     }
-    return this.listSmartCollections().find((item) => item.id === id)!;
+    return id;
   }
 
   deleteSmartCollection(id: string): void {
@@ -2128,14 +2567,16 @@ export class CatalogService {
 
   #scopeRelocations(sourcePath: string, nextPath: string, targetRootId: string, targetRootPath: string): Map<string, string> {
     const changes = new Map<string, string>();
-    for (const folder of this.listFolders()) {
-      const directory = this.#resolveDirectory(folder.id);
+    const rules = this.#database.prepare('SELECT rule_json FROM smart_collections').all() as Array<{ rule_json: string }>;
+    const ids = new Set(rules.flatMap((row) => smartCollectionRuleSchema.parse(JSON.parse(row.rule_json)).scope.folderIds));
+    for (const id of ids) {
+      const directory = this.#resolveDirectory(id);
       if (!directory) continue;
       const currentPath = path.join(directory.rootPath, directory.relativePath);
       if (currentPath !== sourcePath && !currentPath.startsWith(`${sourcePath}${path.sep}`)) continue;
       const relocated = currentPath === sourcePath ? nextPath : path.join(nextPath, path.relative(sourcePath, currentPath));
       const relative = path.relative(targetRootPath, relocated);
-      changes.set(folder.id, relative && relative !== '.' ? stableDirectoryId(targetRootId, relative) : targetRootId);
+      changes.set(id, relative && relative !== '.' ? stableDirectoryId(targetRootId, relative) : targetRootId);
     }
     return changes;
   }
@@ -2427,25 +2868,42 @@ export class CatalogService {
     return this.listTags();
   }
 
-  async importFolders(folderPaths: readonly string[], seenPaths?: Set<string>, onProgress?: (processed: number, imported: number) => void, scope?: { rootId: string }): Promise<number> {
+  async importFolders(folderPaths: readonly string[], seenPaths?: Set<string>, onProgress?: (processed: number, imported: number) => void, scope?: { rootId: string; control?: FolderScanControl; onChanged?: () => void }): Promise<number> {
     let importedCount = 0;
     let processedCount = 0;
 
     for (const requestedPath of folderPaths) {
+      scope?.control?.signal.throwIfAborted();
       const folderPath = await realpath(requestedPath);
       const folderStats = await stat(folderPath);
+      scope?.control?.signal.throwIfAborted();
       if (!folderStats.isDirectory()) continue;
 
       const folderId = scope?.rootId ?? stableFolderId(folderPath);
       const now = Date.now();
       const findExisting = this.#database.prepare('SELECT folder_id, size_bytes, modified_at, offline_at, removed_at, trashed_at FROM assets WHERE path = ? LIMIT 1');
-      if (!scope) this.#database
-        .prepare(`
-          INSERT INTO folders (id, path, name, imported_at)
-          VALUES (?, ?, ?, ?)
-          ON CONFLICT(path) DO UPDATE SET name = excluded.name, removed_at = NULL
-        `)
-        .run(folderId, folderPath, path.basename(folderPath), now);
+      if (!scope) {
+        this.#database.exec('BEGIN IMMEDIATE');
+        try {
+          const version = this.#folderTreeVersion();
+          this.#database.prepare(`
+            INSERT INTO folders (id, path, name, imported_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(path) DO UPDATE SET name = excluded.name, removed_at = NULL
+          `).run(folderId, folderPath, path.basename(folderPath), now);
+          if (version !== this.#folderTreeVersion()) {
+            const directory = { rootId: folderId, rootPath: folderPath, relativePath: '' };
+            const folder = this.#describeFolder(directory);
+            const canAdvance = folder.assetCount === 0 && !this.#folderTreeHasOverlaps([folderId], folderPath)
+              && !this.#database.prepare('SELECT 1 FROM created_directories WHERE root_id = ? LIMIT 1').get(folderId);
+            this.#publishChangedFolder(folder, directory, undefined, canAdvance ? version : undefined);
+          }
+          this.#database.exec('COMMIT');
+        } catch (error) {
+          this.#database.exec('ROLLBACK');
+          throw error;
+        }
+      }
 
       const registeredRoots = (this.#database.prepare('SELECT id, path FROM folders WHERE removed_at IS NULL ORDER BY LENGTH(path) DESC').all() as Array<{ id: string; path: string }>);
       const rootForPath = (filePath: string) => registeredRoots.find((root) => filePath === root.path || filePath.startsWith(root.path + path.sep));
@@ -2469,9 +2927,19 @@ export class CatalogService {
           trashed_at = NULL,
           offline_at = NULL
       `);
+      const findChanges = (batch: Array<{ path: string; size: number; modifiedAt: number }>) => batch.flatMap((file) => {
+        const owner = rootForPath(file.path);
+        if (owner && owner.id !== folderId) return [];
+        const existing = findExisting.get(file.path) as { folder_id: string; size_bytes: number; modified_at: number; offline_at: number | null; removed_at: number | null; trashed_at: number | null } | undefined;
+        if (scope && existing && existing.removed_at !== null) return [];
+        const unchanged = existing?.folder_id === folderId && existing.size_bytes === file.size && existing.modified_at === file.modifiedAt
+          && existing.offline_at === null && existing.removed_at === null && existing.trashed_at === null;
+        return unchanged ? [] : [{ file, existing }];
+      });
       const pendingPaths: string[] = [];
       const flush = async () => {
         if (pendingPaths.length === 0) return;
+        await scope?.control?.checkpoint();
         const paths = pendingPaths.splice(0);
         const batch: Array<{ path: string; size: number; modifiedAt: number }> = [];
         for (let offset = 0; offset < paths.length; offset += IMPORT_STAT_CONCURRENCY) {
@@ -2487,31 +2955,39 @@ export class CatalogService {
           }));
           for (const item of metadata) if (item) batch.push(item);
         }
+        scope?.control?.signal.throwIfAborted();
         if (batch.length === 0) return;
+        if (scope && findChanges(batch).length === 0) {
+          processedCount += batch.length;
+          onProgress?.(processedCount, importedCount);
+          for (const file of batch) seenPaths?.add(file.path);
+          return;
+        }
         let newlyImported = 0;
         this.#database.exec('BEGIN IMMEDIATE');
         try {
-          for (const file of batch) {
-            const owner = rootForPath(file.path);
-            if (owner && owner.id !== folderId) continue;
-            const existing = findExisting.get(file.path) as { folder_id: string; size_bytes: number; modified_at: number; offline_at: number | null; removed_at: number | null; trashed_at: number | null } | undefined;
-            if (!existing || existing.folder_id !== folderId || existing.size_bytes !== file.size || existing.modified_at !== file.modifiedAt
-              || existing.offline_at !== null || existing.removed_at !== null || existing.trashed_at !== null) {
-              upsert.run(
-                randomUUID(),
-                folderId,
-                file.path,
-                path.basename(file.path),
-                naturalSortKey(path.basename(file.path)),
-                path.extname(file.path).toLowerCase(),
-                file.size,
-                file.modifiedAt,
-                now
-              );
-              if (!existing || existing.removed_at !== null) newlyImported += 1;
-            }
+          const changed = findChanges(batch);
+          const updateFolderCounts = this.prepareFolderAssetChanges(this.#database, changed.flatMap(({ file, existing }) =>
+            existing && existing.folder_id !== folderId
+              ? [{ folderId, filePath: file.path }, { folderId: existing.folder_id, filePath: file.path }]
+              : [{ folderId, filePath: file.path }]));
+          for (const { file, existing } of changed) {
+            upsert.run(
+              randomUUID(),
+              folderId,
+              file.path,
+              path.basename(file.path),
+              naturalSortKey(path.basename(file.path)),
+              path.extname(file.path).toLowerCase(),
+              file.size,
+              file.modifiedAt,
+              now
+            );
+            if (!existing || existing.removed_at !== null) newlyImported += 1;
           }
+          updateFolderCounts();
           this.#database.exec('COMMIT');
+          if (changed.length) scope?.onChanged?.();
           importedCount += newlyImported;
           processedCount += batch.length;
           onProgress?.(processedCount, importedCount);
@@ -2600,36 +3076,55 @@ export class CatalogService {
     if (relativePath.split(/[\\/]/u).some((part) => part.startsWith('.') || IGNORED_DIRECTORIES.has(part))) return;
     const filePath = path.resolve(rootPath, relativePath);
     if (!filePath.startsWith(rootPath + path.sep) || !isSupportedBrowseMedia(filePath)) return;
-    const owner = (this.#database.prepare('SELECT id, path FROM folders WHERE removed_at IS NULL ORDER BY LENGTH(path) DESC').all() as Array<{ id: string; path: string }>)
-      .find((item) => filePath.startsWith(item.path + path.sep));
+    const owner = this.#owningRoot(filePath);
     const ownerId = owner?.id ?? root.id;
     const metadata = await stat(filePath).catch(() => null);
-    if (!metadata?.isFile()) {
-      this.#database.prepare('UPDATE assets SET offline_at = ? WHERE path = ? AND removed_at IS NULL AND offline_at IS NULL')
-        .run(Date.now(), filePath);
-      return;
-    }
-    const modifiedAt = Math.trunc(metadata.mtimeMs);
     const existing = this.#database.prepare('SELECT folder_id, size_bytes, modified_at, offline_at, removed_at, trashed_at FROM assets WHERE path = ?')
       .get(filePath) as { folder_id: string; size_bytes: number; modified_at: number; offline_at: number | null; removed_at: number | null; trashed_at: number | null } | undefined;
-    if (existing?.folder_id === ownerId && existing.size_bytes === metadata.size && existing.modified_at === modifiedAt
+    if (existing && existing.removed_at !== null) return;
+    const modifiedAt = metadata?.isFile() ? Math.trunc(metadata.mtimeMs) : null;
+    if (modifiedAt === null && (!existing || existing.offline_at !== null || existing.removed_at !== null)) return;
+    if (modifiedAt !== null && existing?.folder_id === ownerId && existing.size_bytes === metadata!.size && existing.modified_at === modifiedAt
       && existing.offline_at === null && existing.removed_at === null && existing.trashed_at === null) return;
-    this.#database.prepare(`
-      INSERT INTO assets (id, folder_id, path, file_name, name_sort_key, extension, size_bytes, modified_at, imported_at, offline_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
-      ON CONFLICT(path) DO UPDATE SET
-        folder_id = excluded.folder_id, file_name = excluded.file_name,
-        name_sort_key = excluded.name_sort_key,
-        extension = excluded.extension,
-        content_hash = CASE WHEN assets.size_bytes = excluded.size_bytes AND assets.modified_at = excluded.modified_at THEN assets.content_hash ELSE NULL END,
-        size_bytes = excluded.size_bytes, modified_at = excluded.modified_at,
-        removed_at = NULL, trashed_at = NULL, offline_at = NULL
-    `).run(randomUUID(), ownerId, filePath, path.basename(filePath), naturalSortKey(path.basename(filePath)), path.extname(filePath).toLowerCase(), metadata.size, modifiedAt, Date.now());
+    this.#database.exec('BEGIN IMMEDIATE');
+    try {
+      const locations = [{ folderId: ownerId, filePath }];
+      if (existing && existing.folder_id !== ownerId) locations.push({ folderId: existing.folder_id, filePath });
+      const updateFolderCounts = this.prepareFolderAssetChanges(this.#database, locations);
+      if (modifiedAt === null) {
+        this.#database.prepare('UPDATE assets SET offline_at = ? WHERE path = ? AND removed_at IS NULL AND offline_at IS NULL')
+          .run(Date.now(), filePath);
+      } else {
+        this.#database.prepare(`
+          INSERT INTO assets (id, folder_id, path, file_name, name_sort_key, extension, size_bytes, modified_at, imported_at, offline_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+          ON CONFLICT(path) DO UPDATE SET
+            folder_id = excluded.folder_id, file_name = excluded.file_name,
+            name_sort_key = excluded.name_sort_key,
+            extension = excluded.extension,
+            content_hash = CASE WHEN assets.size_bytes = excluded.size_bytes AND assets.modified_at = excluded.modified_at THEN assets.content_hash ELSE NULL END,
+            size_bytes = excluded.size_bytes, modified_at = excluded.modified_at,
+            removed_at = NULL, trashed_at = NULL, offline_at = NULL
+        `).run(randomUUID(), ownerId, filePath, path.basename(filePath), naturalSortKey(path.basename(filePath)), path.extname(filePath).toLowerCase(), metadata!.size, modifiedAt, Date.now());
+      }
+      updateFolderCounts();
+      this.#database.exec('COMMIT');
+    } catch (error) {
+      this.#database.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  #owningRoot(filePath: string): { id: string; path: string } | undefined {
+    const find = this.#database.prepare('SELECT id, path FROM folders WHERE path = ? AND removed_at IS NULL');
+    for (let directory = path.dirname(filePath); ; directory = path.dirname(directory)) {
+      const root = find.get(directory) as { id: string; path: string } | undefined;
+      if (root || path.dirname(directory) === directory) return root;
+    }
   }
 
   async synchronizeExportedFile(filePath: string): Promise<void> {
-    const roots = this.#database.prepare('SELECT path FROM folders WHERE removed_at IS NULL ORDER BY LENGTH(path) DESC').all() as { path: string }[];
-    const root = roots.find((item) => filePath.startsWith(item.path + path.sep));
+    const root = this.#owningRoot(filePath);
     if (root) await this.synchronizeImportedFile(root.path, path.relative(root.path, filePath));
   }
 
@@ -2645,11 +3140,22 @@ export class CatalogService {
       const parts = path.relative(rootPath, changedPath).split(path.sep);
       if (parts.some((part) => part.startsWith('.') || IGNORED_DIRECTORIES.has(part))) return true;
       if (this.#pendingExternalDirectoryMoves.has(root.id)) return false;
-      const existing = this.#database.prepare('SELECT 1 FROM assets WHERE path >= ? AND path < ? AND removed_at IS NULL LIMIT 1')
-        .get(...directoryAssetRange(changedPath));
-      if (existing) return false;
       await this.importFolders([changedPath], undefined, undefined, { rootId: root.id });
-      this.#database.prepare('INSERT OR IGNORE INTO created_directories (root_id, path) VALUES (?, ?)').run(root.id, changedPath);
+      this.#database.exec('BEGIN IMMEDIATE');
+      try {
+        const version = this.#folderTreeVersion();
+        const inserted = this.#database.prepare('INSERT OR IGNORE INTO created_directories (root_id, path) VALUES (?, ?)').run(root.id, changedPath);
+        if (inserted.changes) {
+          const directory = { rootId: root.id, rootPath, relativePath: path.relative(rootPath, changedPath) };
+          const folder = this.#describeFolder(directory);
+          // A nonempty branch may hold different visible counts in the merged view.
+          if (folder.assetCount === 0) this.#publishChangedFolder(folder, directory, undefined, version);
+        }
+        this.#database.exec('COMMIT');
+      } catch (error) {
+        this.#database.exec('ROLLBACK');
+        throw error;
+      }
       return true;
     }
     const directoryMetadata = await stat(directory).catch(() => null);
@@ -2657,7 +3163,10 @@ export class CatalogService {
     const directoryRelative = path.relative(rootPath, directory);
     if (directoryRelative.split(path.sep).some((part) => part.startsWith('.') || IGNORED_DIRECTORIES.has(part))) return true;
 
-    const known = new Set<string>();
+    const indexedFile = this.#database.prepare('SELECT size_bytes, modified_at, offline_at, removed_at FROM assets WHERE path = ?')
+      .get(changedPath) as { size_bytes: number; modified_at: number; offline_at: number | null; removed_at: number | null } | undefined;
+    if (changedMetadata?.isFile() && indexedFile?.offline_at === null && indexedFile.removed_at === null
+      && indexedFile.size_bytes === changedMetadata.size && indexedFile.modified_at === Math.trunc(changedMetadata.mtimeMs)) return true;
     const nestedPrefix = changedPath + path.sep;
     if (this.#database.prepare('SELECT 1 FROM created_directories WHERE root_id = ? AND (path = ? OR (path >= ? AND path < ?)) LIMIT 1')
       .get(root.id, changedPath, nestedPrefix, nestedPrefix + '\uffff')) {
@@ -2669,8 +3178,12 @@ export class CatalogService {
       this.#pendingExternalDirectoryMoves.add(root.id);
       return false;
     }
+    // A catalog-managed move has already relocated its old row. A missing,
+    // untracked path gives us no old identity that requires sibling matching.
+    if (!changedMetadata && (!indexedFile || indexedFile.removed_at !== null)) return true;
+    const known = new Set<string>();
     for (const row of this.#database.prepare(`
-      SELECT path FROM assets WHERE path >= ? AND path < ? AND removed_at IS NULL
+      SELECT path FROM assets INDEXED BY assets_count_path_idx WHERE path >= ? AND path < ? AND removed_at IS NULL
     `).iterate(...directoryAssetRange(directory)) as Iterable<{ path: string }>) {
       if (path.dirname(row.path) === directory) known.add(row.path);
     }
@@ -2684,14 +3197,24 @@ export class CatalogService {
       if (entry.isFile() && isSupportedBrowseMedia(entry.name)) found.add(entry.name);
     }
     for (const name of found) await this.synchronizeImportedFile(rootPath, path.relative(rootPath, path.join(directory, name)));
-    const markOffline = this.#database.prepare('UPDATE assets SET offline_at = ? WHERE path = ? AND removed_at IS NULL AND offline_at IS NULL');
-    for (const file of known) if (!found.has(path.basename(file))) markOffline.run(Date.now(), file);
+    for (const file of known) if (!found.has(path.basename(file))) await this.synchronizeImportedFile(rootPath, path.relative(rootPath, file));
     return true;
   }
 
-  resolveFolderPath(folderId: string): string | null {
+  resolveFolderLocation(folderId: string): { id: string; path: string } | null {
     const directory = this.#resolveDirectory(folderId);
-    return directory ? path.join(directory.rootPath, directory.relativePath) : null;
+    return directory ? { id: directory.rootId, path: path.join(directory.rootPath, directory.relativePath) } : null;
+  }
+
+  resolveFolderName(folderId: string): string | null {
+    const directory = this.#resolveDirectory(folderId);
+    if (!directory) return null;
+    if (directory.relativePath) return path.basename(directory.relativePath);
+    return (this.#database.prepare('SELECT name FROM folders WHERE id = ?').get(directory.rootId) as { name: string }).name;
+  }
+
+  resolveFolderPath(folderId: string): string | null {
+    return this.resolveFolderLocation(folderId)?.path ?? null;
   }
 
   async registerGeneratedFile(folderId: string, filePath: string): Promise<string> {
@@ -2706,37 +3229,51 @@ export class CatalogService {
     return asset.id;
   }
 
-  async synchronizeFolder(folderId: string): Promise<{ discovered: number; offline: number }> {
+  async synchronizeFolder(folderId: string): Promise<FolderSyncResult> {
+    const { discovered, offline } = await this.#synchronizeFolder(folderId);
+    return { discovered, offline };
+  }
+
+  async synchronizeFolderInBackground(folderId: string, control: FolderScanControl): Promise<boolean> {
+    return (await this.#synchronizeFolder(folderId, control)).changed;
+  }
+
+  async #synchronizeFolder(folderId: string, control?: FolderScanControl): Promise<FolderSyncResult & { changed: boolean }> {
+    control?.signal.throwIfAborted();
     const directory = this.#resolveDirectory(folderId);
     if (!directory) throw new Error('CATALOG_FOLDER_NOT_FOUND');
     const scanStartedAt = Date.now();
     const selectedPath = path.join(directory.rootPath, directory.relativePath);
     let discovered = 0;
+    let changed = false;
     const seenPaths = new Set<string>();
     try {
-      discovered = await this.importFolders([selectedPath], seenPaths, undefined, { rootId: directory.rootId });
-      await this.#markMissingAssetsOffline(selectedPath, seenPaths);
-    } catch {
+      discovered = await this.importFolders([selectedPath], seenPaths, undefined, { rootId: directory.rootId, ...(control ? { control } : {}), onChanged: () => { changed = true; } });
+      changed = await this.#markMissingAssetsOffline(selectedPath, seenPaths, control?.signal) || changed;
+    } catch (error) {
+      if (control?.signal.aborted || this.#closed) throw error;
       // A missing root is offline. A partially scanned root keeps its last
       // known state, since it is unsafe to infer which files disappeared.
       if (!await stat(selectedPath).then((item) => item.isDirectory()).catch(() => false)) {
-        await this.#markMissingAssetsOffline(selectedPath, seenPaths);
+        changed = await this.#markMissingAssetsOffline(selectedPath, seenPaths, control?.signal) || changed;
       }
     }
-    if (discovered > 0 && !directory.relativePath) discovered -= await this.#reconcileExternalFolderRenames(directory.rootId, directory.rootPath, scanStartedAt);
+    control?.signal.throwIfAborted();
+    if (discovered > 0 && !directory.relativePath) discovered -= await this.#reconcileExternalFolderRenames(directory.rootId, directory.rootPath, scanStartedAt, control?.signal);
+    control?.signal.throwIfAborted();
     const row = this.#database.prepare(`
       SELECT COUNT(*) AS value FROM assets
       WHERE path >= ? AND path < ? AND offline_at IS NOT NULL AND removed_at IS NULL
     `).get(...directoryAssetRange(selectedPath)) as { value: number };
     if (!directory.relativePath) this.#pendingExternalDirectoryMoves.delete(directory.rootId);
-    return { discovered, offline: row.value };
+    return { discovered, offline: row.value, changed };
   }
 
   takeExternalRelocations(): RelinkCatalogFolderOperationResult['relocations'] {
     return this.#externalRelocations.splice(0);
   }
 
-  async #reconcileExternalFolderRenames(rootId: string, rootPath: string, scanStartedAt: number): Promise<number> {
+  async #reconcileExternalFolderRenames(rootId: string, rootPath: string, scanStartedAt: number, signal?: AbortSignal): Promise<number> {
     const oldAssets = this.#database.prepare(`
       SELECT id, path, file_name, size_bytes, modified_at, content_hash FROM assets
       WHERE folder_id = ? AND removed_at IS NULL AND offline_at IS NOT NULL
@@ -2766,6 +3303,7 @@ export class CatalogService {
       }
       if (exists || newAsset.rating || newAsset.favorite || newAsset.label_color || newAsset.flag !== 'unflagged') continue;
       if (oldAsset.content_hash && oldAsset.content_hash !== await hashFile(newAsset.path).catch(() => null)) continue;
+      signal?.throwIfAborted();
       const linked = ['asset_tags', 'album_assets', 'analysis_revisions', 'generation_results', 'generation_write_intents', 'tasks', 'file_operation_items'].some((table) =>
         this.#tableExists(table) && Boolean(this.#database.prepare(`SELECT 1 FROM ${table} WHERE asset_id = ? LIMIT 1`).get(newAsset.id))
       ) || (this.#tableExists('file_operation_items') && Boolean(this.#database.prepare('SELECT 1 FROM file_operation_items WHERE result_asset_id = ? LIMIT 1').get(newAsset.id)));
@@ -2794,6 +3332,7 @@ export class CatalogService {
       const oldPath = path.join(oldDirectory.rootPath, oldDirectory.relativePath);
       if (!await stat(oldPath).then(() => true).catch(() => false)) scopeChanges.set(oldId, nextId);
     }
+    signal?.throwIfAborted();
     this.#database.exec('BEGIN IMMEDIATE');
     try {
       const deleteAsset = this.#database.prepare('DELETE FROM assets WHERE id = ?');
@@ -2816,26 +3355,35 @@ export class CatalogService {
     return relocations.length;
   }
 
-  async #markMissingAssetsOffline(directoryPath: string, seenPaths: ReadonlySet<string>): Promise<void> {
+  async #markMissingAssetsOffline(directoryPath: string, seenPaths: ReadonlySet<string>, signal?: AbortSignal): Promise<boolean> {
     const [start, end] = directoryAssetRange(directoryPath);
-    const select = this.#database.prepare('SELECT id, path FROM assets INDEXED BY sqlite_autoindex_assets_2 WHERE path >= ? AND path < ? AND removed_at IS NULL AND path > ? ORDER BY path LIMIT ?');
+    const select = this.#database.prepare('SELECT id, path, folder_id, offline_at FROM assets INDEXED BY sqlite_autoindex_assets_2 WHERE path >= ? AND path < ? AND removed_at IS NULL AND path > ? ORDER BY path LIMIT ?');
     const mark = this.#database.prepare('UPDATE assets SET offline_at = ? WHERE id = ? AND offline_at IS NULL');
     const now = Date.now();
     let cursor = '';
+    let changed = false;
     while (true) {
-      const rows = select.all(start, end, cursor, RECONCILE_BATCH_SIZE) as Array<{ id: string; path: string }>;
+      signal?.throwIfAborted();
+      const rows = select.all(start, end, cursor, RECONCILE_BATCH_SIZE) as Array<{ id: string; path: string; folder_id: string; offline_at: number | null }>;
       if (!rows.length) break;
-      this.#database.exec('BEGIN IMMEDIATE');
-      try {
-        for (const row of rows) if (!seenPaths.has(row.path)) mark.run(now, row.id);
-        this.#database.exec('COMMIT');
-      } catch (error) {
-        this.#database.exec('ROLLBACK');
-        throw error;
+      const missing = rows.filter((row) => row.offline_at === null && !seenPaths.has(row.path));
+      if (missing.length) {
+        this.#database.exec('BEGIN IMMEDIATE');
+        try {
+          const update = this.prepareFolderAssetChanges(this.#database, missing.map((row) => ({ folderId: row.folder_id, filePath: row.path })));
+          for (const row of missing) mark.run(now, row.id);
+          update();
+          this.#database.exec('COMMIT');
+          changed = true;
+        } catch (error) {
+          this.#database.exec('ROLLBACK');
+          throw error;
+        }
       }
       cursor = rows[rows.length - 1]!.path;
       await new Promise<void>((resolve) => setImmediate(resolve));
     }
+    return changed;
   }
 
   resolveAssetFile(assetId: string): { path: string; fileName: string; modifiedAt: number; sizeBytes: number } | null {
@@ -2879,6 +3427,13 @@ export class CatalogService {
     });
   }
 
+  #assetRootPaths(rows: readonly Pick<AssetRow, 'folder_id'>[]): Map<string, string> {
+    const ids = [...new Set(rows.map((row) => row.folder_id))];
+    if (!ids.length) return new Map();
+    const roots = this.#database.prepare(`SELECT id, path FROM folders WHERE id IN (${ids.map(() => '?').join(', ')})`).all(...ids) as { id: string; path: string }[];
+    return new Map(roots.map((root) => [root.id, root.path]));
+  }
+
   #toAssets(rows: AssetRow[]): CatalogAsset[] {
     if (rows.length === 0) return [];
     const placeholders = rows.map(() => '?').join(', ');
@@ -2894,9 +3449,7 @@ export class CatalogService {
       tags.push({ id: tag.id, name: tag.name });
       tagsByAsset.set(tag.asset_id, tags);
     }
-    const rootIds = [...new Set(rows.map((row) => row.folder_id))];
-    const roots = this.#database.prepare(`SELECT id, path FROM folders WHERE id IN (${rootIds.map(() => '?').join(', ')})`).all(...rootIds) as { id: string; path: string }[];
-    const rootPaths = new Map(roots.map((root) => [root.id, root.path]));
+    const rootPaths = this.#assetRootPaths(rows);
     const motionRows = this.#database.prepare(`
       SELECT still.id AS still_id, motion.id AS motion_id
       FROM assets AS still INDEXED BY sqlite_autoindex_assets_1
@@ -2941,7 +3494,7 @@ export class CatalogService {
 }
 
 function normalizeRelativePath(value: string): string {
-  return value.split(path.sep).map((part) => part.normalize('NFC').toLocaleLowerCase('en-US')).join('/');
+  return normalizePathKey(value, path.sep);
 }
 
 type RelinkAsset = {

@@ -1,3 +1,5 @@
+import { createServer } from 'node:http';
+import { randomUUID } from 'node:crypto';
 import { mkdtemp, mkdir, writeFile, rm, stat, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -152,6 +154,50 @@ describe('Agent program tools', () => {
     }
   });
 
+  it('compiles Agent-written conditions once and supplies a preview for templates without descriptions', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'agent-template-compiler-'));
+    const templates = new TemplateService(join(root, 'catalog.sqlite'));
+    const requests: Array<{ response_format?: unknown }> = [];
+    const server = createServer(async (request, response) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of request) chunks.push(Buffer.from(chunk));
+      const body = JSON.parse(Buffer.concat(chunks).toString()) as { response_format?: unknown };
+      requests.push(body);
+      if (body.response_format) {
+        response.writeHead(400).end(JSON.stringify({ error: 'Unsupported JSON mode' }));
+        return;
+      }
+      const compiled = JSON.stringify({
+        condition: { op: 'cmp', field: 'regions.sky.overexposed_ratio', cmp: '>', value: 0.2 },
+        actions: [{ type: 'append_instruction', instruction: '压低天空高光。' }]
+      });
+      response.end(JSON.stringify({ choices: [{ message: { content: [{ type: 'text', text: '\`\`\`json\n' + compiled + '\n\`\`\`' }] } }] }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const { port } = server.address() as { port: number };
+      const profile = { id: randomUUID(), purpose: 'vision', kind: 'openai-compatible', enabled: true, isDefault: true,
+        baseUrl: `http://127.0.0.1:${port}`, modelId: 'fixture', requestTimeoutMs: 3000, customHeaders: {} };
+      const providers = { list: async () => [profile], resolve: async () => ({ profile, apiKey: 'fixture' }) };
+      const tools = createAgentProgramTools({ templates, providers, changed: vi.fn() } as unknown as Parameters<typeof createAgentProgramTools>[0]);
+      const context = { signal: new AbortController().signal } as AgentToolContext;
+      const save = tools.find((tool) => tool.name === 'templates.save')!;
+      const list = tools.find((tool) => tool.name === 'templates.list')!;
+      const input = { name: '天空高光', body: '天空过曝就压高光。' };
+      const first = await save.execute(input, context);
+      expect(first.result, JSON.stringify(first.result)).toMatchObject({ body: input.body, description: '', plan: { rules: [{ compile_status: 'compiled', compile_source: 'model' }] } });
+      const { id } = first.result as { id: string };
+      await save.execute({ ...input, id }, context);
+      expect(requests).toHaveLength(2);
+      expect(requests[1]?.response_format).toBeUndefined();
+      expect((await list.execute({}, context)).result).toMatchObject([{ id, description: input.body, version: 2 }]);
+    } finally {
+      templates.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('creates, revises, lists, batch saves, and archives prompt templates through Agent tools', async () => {
     const root = await mkdtemp(join(tmpdir(), 'agent-templates-'));
     const templates = new TemplateService(join(root, 'catalog.sqlite'));
@@ -164,16 +210,16 @@ describe('Agent program tools', () => {
       const get = tools.find((tool) => tool.name === 'templates.get')!;
       const batchSave = tools.find((tool) => tool.name === 'templates.save-batch')!;
       const archiveBatch = tools.find((tool) => tool.name === 'templates.archive-batch')!;
-      const first = await create.execute({ name: '清理背景', description: '清除背景杂物', category: '其他', body: '保留主体与自然光影。' }, context);
+      const first = await create.execute({ name: '清理背景', description: '清除背景杂物', body: '保留主体与自然光影。' }, context);
       const created = first.result as { id: string; version: number };
       expect(created.version).toBe(1);
       expect(changed).toHaveBeenCalledOnce();
 
-      await create.execute({ id: created.id, name: '清理背景', description: '清除背景杂物并自然融合', category: '其他', body: '保留主体、材质和自然光影。' }, context);
+      await create.execute({ id: created.id, name: '清理背景', description: '清除背景杂物并自然融合', body: '保留主体、材质和自然光影。' }, context);
       expect((await list.execute({}, context)).result).toMatchObject([{ id: created.id, version: 2, description: '清除背景杂物并自然融合' }]);
       expect((await get.execute({ id: created.id }, context)).result).toMatchObject({ id: created.id, body: '保留主体、材质和自然光影。' });
 
-      const batch = await batchSave.execute({ templates: [{ name: '修复污渍', description: '清理污渍', category: '其他', body: '只移除污渍，保留纹理。' }] }, context);
+      const batch = await batchSave.execute({ templates: [{ name: '修复污渍', description: '清理污渍', body: '只移除污渍，保留纹理。' }] }, context);
       expect(batch.result).toMatchObject({ saved: 1, failed: [] });
       const all = (await list.execute({}, context)).result as Array<{ id: string }>;
       const extraId = all.find((item) => item.id !== created.id)!.id;
@@ -189,8 +235,8 @@ describe('Agent program tools', () => {
   it('assigns selected photos to separate template examples without returning image data', async () => {
     const root = await mkdtemp(join(tmpdir(), 'agent-template-examples-'));
     const templates = new TemplateService(join(root, 'catalog.sqlite'));
-    const first = templates.save({ name: '背景', description: '背景处理', category: '修图', body: '处理背景' });
-    const second = templates.save({ name: '光线', description: '光线处理', category: '修图', body: '处理光线' });
+    const first = templates.save({ name: '背景', description: '背景处理', body: '处理背景' });
+    const second = templates.save({ name: '光线', description: '光线处理', body: '处理光线' });
     const firstPath = join(root, 'first.jpg');
     const secondPath = join(root, 'second.jpg');
     await writeFile(firstPath, 'first');

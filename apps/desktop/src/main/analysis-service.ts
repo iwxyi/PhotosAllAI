@@ -8,6 +8,7 @@ import {
   analysisResultSchema,
   analysisRevisionSchema,
   collectionAnalysisReportSchema,
+  factRecordSchema,
   type AnalysisResult,
   type AnalysisRevision,
   type CollectionAnalysisReport
@@ -28,6 +29,7 @@ type RevisionRow = {
   provider_profile_id: string;
   result_json: string;
   created_at: number;
+  source_fingerprint: string | null;
 };
 
 const SYSTEM_PROMPT = `You are a professional photography analysis engine. Return only JSON matching schema version 1.0. Analyze image content, technical quality, deterministic adjustment suggestions, generative editing actions, and searchable catalog metadata. Never guess a person's identity or an exact location. Coordinates use normalized_box with x, y, width, height in 0..1. All confidence and severity values use 0..1.`;
@@ -46,7 +48,8 @@ export class AnalysisService {
     databasePath: string,
     providers: ProviderResolver,
     images: AnalysisImageSource,
-    locale: () => Promise<'zh-CN' | 'en-US'> = async () => 'zh-CN'
+    locale: () => Promise<'zh-CN' | 'en-US'> = async () => 'zh-CN',
+    private readonly sourceFingerprint?: (assetId: string) => string | undefined
   ) {
     this.#providers = providers;
     this.#images = images;
@@ -60,7 +63,8 @@ export class AnalysisService {
         provider_profile_id TEXT NOT NULL,
         schema_version TEXT NOT NULL,
         result_json TEXT NOT NULL,
-        created_at INTEGER NOT NULL
+        created_at INTEGER NOT NULL,
+        source_fingerprint TEXT
       );
       CREATE INDEX IF NOT EXISTS analysis_asset_idx
         ON analysis_revisions(asset_id, created_at DESC);
@@ -74,7 +78,11 @@ export class AnalysisService {
         PRIMARY KEY (asset_id, token)
       );
       CREATE INDEX IF NOT EXISTS asset_search_token_idx ON asset_search_tokens(token, asset_id);
-    `);
+`);
+    const columns = this.#database.prepare('PRAGMA table_info(analysis_revisions)').all() as { name: string }[];
+    if (!columns.some((column) => column.name === 'source_fingerprint')) {
+      this.#database.exec('ALTER TABLE analysis_revisions ADD COLUMN source_fingerprint TEXT');
+    }
   }
 
   close(): void {
@@ -83,7 +91,7 @@ export class AnalysisService {
 
   list(assetId: string): AnalysisRevision[] {
     return (this.#database.prepare(`
-      SELECT id, asset_id, provider_profile_id, result_json, created_at
+      SELECT id, asset_id, provider_profile_id, result_json, created_at, source_fingerprint
       FROM analysis_revisions WHERE asset_id = ? ORDER BY created_at DESC
     `).all(assetId) as RevisionRow[]).map((row) => this.#toRevision(row));
   }
@@ -95,6 +103,7 @@ export class AnalysisService {
       throw new Error('PROVIDER_DOES_NOT_SUPPORT_VISION');
     }
 
+    const fingerprint = this.sourceFingerprint?.(assetId);
     const previewPath = await this.#images.getOrCreate(assetId, 'preview');
     if (!previewPath) throw new Error('ASSET_PREVIEW_NOT_FOUND');
     const image = await readFile(previewPath).catch((error: unknown) => {
@@ -120,7 +129,7 @@ export class AnalysisService {
           {
             role: 'user',
             content: [
-              { type: 'text', text: 'Perform a complete editing and catalog analysis of this image. Return only a JSON object matching the required JSON Schema.' },
+              { type: 'text', text: 'Perform a complete editing and catalog analysis of this image. Include the facts object independently of editing advice. Use normalized bounding boxes [x,y,width,height]. Use null for unknown measurements, false only when absence is observed. Return only a JSON object matching the required JSON Schema.' },
               { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${image.toString('base64')}` } }
             ]
           }
@@ -137,11 +146,13 @@ export class AnalysisService {
     const envelope = parseProviderJson(text);
     const content = extractContent(envelope);
     const parsedResult = parseProviderJson(stripCodeFence(content), 'ANALYSIS_CONTENT_NOT_JSON');
-    const result = analysisResultSchema.safeParse(parsedResult);
+    const resultInput = parsedResult && typeof parsedResult === 'object' && 'facts' in parsedResult
+      && !factRecordSchema.safeParse(parsedResult.facts).success ? { ...parsedResult, facts: undefined } : parsedResult;
+    const result = analysisResultSchema.safeParse(resultInput);
     if (!result.success) throw new Error('ANALYSIS_RESPONSE_SCHEMA_INVALID');
     signal?.throwIfAborted();
     try {
-      return this.#save(assetId, providerProfileId, result.data);
+      return this.#save(assetId, providerProfileId, result.data, fingerprint);
     } catch {
       throw new Error('ANALYSIS_RESULT_SAVE_FAILED');
     }
@@ -196,7 +207,7 @@ export class AnalysisService {
     });
   }
 
-  #save(assetId: string, providerProfileId: string, result: AnalysisResult): AnalysisRevision {
+  #save(assetId: string, providerProfileId: string, result: AnalysisResult, fingerprint?: string): AnalysisRevision {
     const revision: AnalysisRevision = {
       id: randomUUID(), assetId, providerProfileId, result, createdAt: Date.now()
     };
@@ -218,11 +229,11 @@ export class AnalysisService {
     try {
       this.#database.prepare(`
         INSERT INTO analysis_revisions (
-          id, asset_id, provider_profile_id, schema_version, result_json, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?)
+          id, asset_id, provider_profile_id, schema_version, result_json, created_at, source_fingerprint
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
       `).run(
         revision.id, assetId, providerProfileId, result.schemaVersion,
-        JSON.stringify(result), revision.createdAt
+        JSON.stringify(result), revision.createdAt, fingerprint ?? null
       );
       this.#database.prepare('DELETE FROM asset_search_tokens WHERE asset_id = ?').run(assetId);
       this.#database.prepare(`
@@ -240,11 +251,14 @@ export class AnalysisService {
   }
 
   #toRevision(row: RevisionRow): AnalysisRevision {
+    const rawResult: unknown = JSON.parse(row.result_json);
+    const stale = this.sourceFingerprint && this.sourceFingerprint(row.asset_id) !== row.source_fingerprint;
+    const result = stale && rawResult && typeof rawResult === 'object' ? { ...rawResult, facts: undefined } : rawResult;
     return analysisRevisionSchema.parse({
       id: row.id,
       assetId: row.asset_id,
       providerProfileId: row.provider_profile_id,
-      result: JSON.parse(row.result_json) as unknown,
+      result,
       createdAt: row.created_at
     });
   }

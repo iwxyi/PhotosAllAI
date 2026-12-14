@@ -18,8 +18,8 @@ test('creates custom templates and composes selected prompt fragments', async ()
   try {
     const page = await app.firstWindow();
     const templates = await page.evaluate(async () => Promise.all([
-      window.desktopApi.savePromptTemplate({ name: '清理背景', category: '局部修饰', description: '移除背景中不需要的杂物', body: '只清理背景杂物，保持主体不变。' }),
-      window.desktopApi.savePromptTemplate({ name: '增加阳光', category: '光线氛围', description: '为逆光照片添加自然暖阳', body: '在画面左上方加入柔和自然的阳光。' })
+      window.desktopApi.savePromptTemplate({ name: '清理背景', description: '移除背景中不需要的杂物', body: '只清理背景杂物，保持主体不变。' }),
+      window.desktopApi.savePromptTemplate({ name: '增加阳光', description: '为逆光照片添加自然暖阳', body: '在画面左上方加入柔和自然的阳光。' })
     ]));
     await page.getByRole('button', { name: '打开工作区', exact: true }).click();
     await page.getByRole('menuitem', { name: '图片生成', exact: true }).click();
@@ -37,13 +37,13 @@ test('creates custom templates and composes selected prompt fragments', async ()
     const selectedChips = page.getByLabel('已选模板');
     await expect(selectedChips.getByText('清理背景', { exact: true })).toBeVisible();
     await expect(selectedChips.getByText('增加阳光', { exact: true })).toBeVisible();
-    await expect.poll(() => prompt.inputValue()).toContain(templates[0]!.body);
-    await expect.poll(() => prompt.inputValue()).toContain(templates[1]!.body);
+    await expect(prompt).not.toContainText(templates[0]!.body);
+    await expect(prompt).not.toContainText(templates[1]!.body);
     await expect(picker).toBeVisible();
     await first.uncheck();
     await expect(selectedChips.getByText('清理背景', { exact: true })).toHaveCount(0);
     await expect.poll(() => prompt.inputValue()).not.toContain(templates[0]!.body);
-    await expect.poll(() => prompt.inputValue()).toContain(templates[1]!.body);
+    await expect(selectedChips.getByText('增加阳光', { exact: true })).toBeVisible();
     await prompt.fill('自定义改写：在画面右边缘加入柔和阳光。');
     await expect(picker).toBeHidden();
     await addButton.click();
@@ -68,23 +68,11 @@ test('creates custom templates and composes selected prompt fragments', async ()
 
     await page.getByRole('button', { name: '打开工作区', exact: true }).click();
     await page.getByRole('menuitem', { name: '提示词模板', exact: true }).click();
-    await page.getByRole('button', { name: '自由提示词' }).click();
-    const asset = await page.evaluate(async () => (await window.desktopApi.listCatalogAssetPage({ limit: 1 })).items[0]);
-    expect(asset).toBeTruthy();
-    const example = page.getByRole('button', { name: '选择模板示例图' });
-    await example.evaluate((element, assetId) => {
-      const dataTransfer = new DataTransfer();
-      dataTransfer.setData('application/x-photoallisai-assets', JSON.stringify([assetId]));
-      element.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer }));
-      element.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer }));
-    }, asset!.id);
-    await expect(page.locator('.template-example-trigger img[alt="当前示例图"]')).toBeVisible();
-    await page.getByRole('textbox', { name: '模板名称' }).fill('拖拽示例图模板');
-    await page.locator('.template-editor input[list="prompt-template-categories"]').fill('拖拽测试');
-    await page.getByRole('textbox', { name: '简短描述' }).fill('验证图库图片可以拖入模板');
-    await page.getByRole('textbox', { name: '模板正文' }).fill('保留主体。');
+    await page.getByRole('button', { name: '新建模板' }).click();
+    await page.getByRole('textbox', { name: '标题', exact: true }).fill('主体保护');
+    await page.getByRole('textbox', { name: '规则', exact: true }).fill('保留主体。');
     await page.getByRole('button', { name: '创建模板', exact: true }).click();
-    await expect.poll(() => page.evaluate(async () => (await window.desktopApi.listPromptTemplates()).find((item) => item.name === '拖拽示例图模板')?.exampleImage.startsWith('data:image/jpeg;base64,'))).toBe(true);
+    await expect.poll(() => page.evaluate(async () => (await window.desktopApi.listPromptTemplates()).find((item) => item.name === '主体保护')?.body)).toBe('保留主体。');
   } finally {
     await app.close();
     await rm(userData, { recursive: true, force: true });
