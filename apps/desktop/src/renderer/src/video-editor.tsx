@@ -967,7 +967,18 @@ export function VideoEditor({ initialAsset, onClose }: { initialAsset: VideoAsse
     return { time: outputTime, major: tickIndex % minorTickDivisions === 0, left: totalDuration > 0 && segment ? segment.left + segment.width * clamp((outputTime - segment.timeStart) / Math.max(.05, segment.clip.end - segment.clip.start), 0, 1) : outputTime / Math.max(1, rulerDuration) * timelineContentWidth };
   });
   const endLabel = preciseTime(totalDuration);
-  const endLabelWidth = endLabel.length * 7 + 8;
+  useLayoutEffect(() => {
+    const scale = timelineViewportRef.current?.querySelector('.video-editor-time-scale');
+    const endTick = scale?.querySelector('.video-editor-time-tick.is-end');
+    const endLeft = endTick?.getBoundingClientRect().left ?? Infinity;
+    const labels = Array.from(scale?.querySelectorAll<HTMLElement>('.video-editor-time-label') ?? [], (label) => ({
+      label,
+      overlapsEnd: label.getBoundingClientRect().right + 4 > endLeft,
+    }));
+    for (const { label, overlapsEnd } of labels) {
+      label.style.visibility = overlapsEnd ? 'hidden' : '';
+    }
+  }, [endLabel, firstVisibleTick, lastVisibleTick, minorTickDivisions, rulerDuration, tickStep, timelineContentWidth, timelineGeometry]);
   const fitTimeline = () => {
     if (!totalDuration || timelineViewportWidth <= 0) return;
     setPixelsPerSecond(clamp((timelineViewportWidth - clipGap * Math.max(0, clips.length - 1) - 28) / totalDuration, 12, 320));
@@ -1075,7 +1086,11 @@ export function VideoEditor({ initialAsset, onClose }: { initialAsset: VideoAsse
       <div className="video-editor-ruler" ref={timelineViewportRef} onScroll={(event) => setTimelineScrollLeft(event.currentTarget.scrollLeft)}>
         <div className="video-editor-timeline-content" style={{ width: `${timelineContentWidth}px` }}>
         <div className="video-editor-time-scale" aria-label="时间刻度" onPointerDown={startScrub}>
-          {timelineTicks.map((tick) => <span key={tick.time} className={`video-editor-time-tick${tick.major ? ' is-major' : ' is-minor'}`} style={{ left: `${tick.left}px` }} aria-hidden={!tick.major}>{tick.major && (!totalDuration || Math.abs(timelineWidth - tick.left) > endLabelWidth) ? tickStep < 1 ? preciseTime(tick.time) : time(tick.time) : null}</span>)}
+          {timelineTicks.filter((tick) => !totalDuration || timelineWidth - tick.left > 1).map((tick) => (
+            <span key={tick.time} className={`video-editor-time-tick${tick.major ? ' is-major' : ' is-minor'}`} style={{ left: `${tick.left}px` }} aria-hidden={!tick.major}>
+              {tick.major && <span className="video-editor-time-label">{tickStep < 1 ? preciseTime(tick.time) : time(tick.time)}</span>}
+            </span>
+          ))}
           {totalDuration > 0 && <span className="video-editor-time-tick is-major is-end" style={{ left: `${timelineWidth}px` }}>{endLabel}</span>}
           <button type="button" className="video-editor-ruler-playhead" aria-label="拖动播放指针" title={`播放位置 ${preciseTime(playhead)}`} style={{ left: `${timelinePlayhead}px` }} onKeyDown={(event) => { if (!selected) return; const step = event.shiftKey ? 5 : .1; if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') { event.preventDefault(); const offset = selectedGeometry?.timeStart ?? 0; const current = offset + playhead - selected.start; const next = clamp(current + (event.key === 'ArrowRight' ? step : -step), 0, totalDuration); const segment = timelineGeometry.find((item) => next < item.timeStart + item.clip.end - item.clip.start) ?? timelineGeometry.at(-1); if (segment) { const time = segment.clip.start + next - segment.timeStart; pendingSeekRef.current = { clipKey: segment.clip.key, time }; setSelectedKey(segment.clip.key); seek(time); } } }} />
         </div>

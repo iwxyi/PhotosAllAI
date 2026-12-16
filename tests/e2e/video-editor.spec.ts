@@ -122,11 +122,16 @@ test('opens the video editor from the viewer and lays out appended clips on the 
     });
     expect(Math.abs(initialAlignment.tickX - initialAlignment.clipX)).toBeLessThan(1);
     expect(initialAlignment.scaleBottom).toBeLessThan(initialAlignment.clipTop);
-    await expect(page.locator('.video-editor-time-tick.is-major')).toHaveCount(3);
+    const majorTicks = page.locator('.video-editor-time-tick.is-major');
+    const endTick = page.locator('.video-editor-time-tick.is-end');
+    await expect(majorTicks).toHaveCount(3);
     await expect(page.locator('.video-editor-time-tick.is-minor').first()).toBeVisible();
-    await expect(page.locator('.video-editor-time-tick.is-major').nth(1)).toHaveText('00:01');
-    const tickText = await page.locator('.video-editor-time-tick.is-major').allTextContents();
-    expect(tickText).toEqual(['00:00', '00:01', '00:02']);
+    await expect(majorTicks.first().locator('.video-editor-time-label')).toBeVisible();
+    await expect(majorTicks.nth(1).locator('.video-editor-time-label')).toBeHidden();
+    await expect(majorTicks).toHaveText(['00:00', '00:01', '00:02.0']);
+    await expect(endTick).toBeVisible();
+    const endTickPosition = await endTick.evaluate((tick) => (tick as HTMLElement).style.left);
+    await expect(page.locator(`.video-editor-time-tick[style="left: ${endTickPosition};"]`)).toHaveCount(1);
     const snapBounds = await page.getByRole('button', { name: '时间线吸附' }).boundingBox();
     const fitBounds = await page.getByRole('button', { name: '适配整段时间线' }).boundingBox();
     expect(snapBounds!.x).toBeGreaterThan(fitBounds!.x);
@@ -144,6 +149,7 @@ test('opens the video editor from the viewer and lays out appended clips on the 
     await page.locator('.video-editor-ruler').evaluate((ruler) => ruler.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, ctrlKey: true, deltaY: -60, clientX: ruler.getBoundingClientRect().left + 100, clientY: ruler.getBoundingClientRect().top + 50 })));
     await expect.poll(() => page.locator('.video-editor-clip').first().evaluate((item) => item.getBoundingClientRect().width)).toBeGreaterThan(keyboardZoomWidth);
     await page.getByRole('button', { name: '适配整段时间线' }).click();
+    await expect(page.locator('.video-editor-time-scale').getByText('00:01.0', { exact: true })).toBeVisible();
     await expect(page.getByRole('button', { name: '时间线吸附' })).toHaveAttribute('aria-pressed', 'true');
     const mediaControlOrder = await page.evaluate(() => {
       const snap = document.querySelector('[aria-label="时间线吸附"]')!;
@@ -394,7 +400,7 @@ test('keeps ruler ticks visible after scrolling through a long video', async () 
     const page = await app.firstWindow();
     await page.getByRole('radio', { name: '视频', exact: true }).click();
     await page.locator('.catalog-card').filter({ hasText: 'long.mp4' }).dblclick();
-    await page.keyboard.press('D');
+    await page.getByRole('button', { name: '编辑视频', exact: true }).click();
     await expect(page.getByRole('main', { name: '视频编辑' })).toBeVisible();
     await expect.poll(() => page.locator('.video-editor-clip').evaluate((clip) => clip.getBoundingClientRect().width)).toBeGreaterThan(200_000);
     await page.locator('.video-editor-ruler').evaluate((ruler) => { ruler.scrollLeft = 72 * 3000; });
