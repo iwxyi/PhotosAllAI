@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
+import { setTimeout as delay } from 'node:timers/promises';
 
 import {
   workspaceSessionV1Schema,
@@ -35,6 +36,8 @@ function migrateWorkspaceTabs(session: WorkspaceSession): WorkspaceSession {
 
 export class WorkspaceService {
   readonly #database: DatabaseSync;
+  #saveTail: Promise<unknown> = Promise.resolve();
+  #pendingSession: WorkspaceSession | null = null;
 
   constructor(databasePath: string) {
     this.#database = new DatabaseSync(databasePath);
@@ -54,6 +57,7 @@ export class WorkspaceService {
   }
 
   get(): WorkspaceSession {
+    if (this.#pendingSession) return structuredClone(this.#pendingSession);
     const row = this.#database.prepare(`
       SELECT schema_version, payload_json FROM application_state WHERE key = 'workspace_session'
     `).get() as { schema_version: number; payload_json: string } | undefined;
@@ -77,6 +81,39 @@ export class WorkspaceService {
 
   save(rawSession: WorkspaceSession): WorkspaceSession {
     const session = migrateWorkspaceTabs(workspaceSessionSchema.parse(rawSession));
+    this.#write(session);
+    return session;
+  }
+
+  saveInBackground(rawSession: WorkspaceSession, importInProgress: boolean): Promise<WorkspaceSession> {
+    const session = migrateWorkspaceTabs(workspaceSessionSchema.parse(rawSession));
+    this.#pendingSession = session;
+    const pending = this.#saveTail.then(async () => {
+      const deadline = performance.now() + 5_000;
+      for (;;) {
+        try {
+          // Retry writer contention asynchronously so the main thread can keep serving the UI.
+          this.#database.exec('PRAGMA busy_timeout = 0');
+          if (importInProgress) this.#database.exec('PRAGMA wal_autocheckpoint = 0');
+          this.#write(session);
+          return session;
+        } catch (error) {
+          const code = (error as { errcode?: number }).errcode;
+          if (code === undefined || ((code & 0xff) !== 5 && (code & 0xff) !== 6) || performance.now() >= deadline) throw error;
+        } finally {
+          this.#database.exec('PRAGMA busy_timeout = 5000');
+          if (importInProgress) this.#database.exec('PRAGMA wal_autocheckpoint = 1000');
+        }
+        await delay(40);
+      }
+    }).finally(() => { if (this.#pendingSession === session) this.#pendingSession = null; });
+    this.#saveTail = pending.catch(() => undefined);
+    return pending;
+  }
+
+  async flush(): Promise<void> { await this.#saveTail; }
+
+  #write(session: WorkspaceSession): void {
     this.#database.prepare(`
       INSERT INTO application_state (key, schema_version, payload_json, updated_at)
       VALUES ('workspace_session', ?, ?, ?)
@@ -85,6 +122,5 @@ export class WorkspaceService {
         payload_json = excluded.payload_json,
         updated_at = excluded.updated_at
     `).run(session.version, JSON.stringify(session), Date.now());
-    return session;
   }
 }

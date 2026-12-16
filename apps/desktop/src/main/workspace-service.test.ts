@@ -2,6 +2,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { setTimeout as delay } from 'node:timers/promises';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
@@ -20,6 +21,28 @@ afterEach(async () => {
 });
 
 describe('workspace session service', () => {
+  it('lets the import release its write lock and persists queued saves in order', async () => {
+    const file = await databasePath();
+    const service = new WorkspaceService(file);
+    const writer = new DatabaseSync(file);
+    writer.exec('BEGIN IMMEDIATE');
+    const first = { ...defaultWorkspaceSession, library: { ...defaultWorkspaceSession.library, searchQuery: 'first' } };
+    const second = { ...first, library: { ...first.library, searchQuery: 'second' } };
+    try {
+      const pending = Promise.all([service.saveInBackground(first, true), service.saveInBackground(second, true)]);
+      await delay(20);
+      expect(service.get()).toEqual(second);
+      expect(writer.prepare('SELECT 1 FROM application_state').get()).toBeUndefined();
+      writer.exec('COMMIT');
+      await expect(pending).resolves.toEqual([first, second]);
+      expect(service.get()).toEqual(second);
+    } finally {
+      writer.close();
+      await service.flush();
+      service.close();
+    }
+  });
+
   it('removes legacy viewer tabs and restores the library when the viewer was active', async () => {
     const file = await databasePath();
     const service = new WorkspaceService(file);

@@ -14,10 +14,13 @@ import { publishTemporaryFileSafely } from './safe-file-write';
 import { PreviewWorkQueue, type PreviewPriority } from './preview-work-queue';
 import { identifyMediaFormat } from './media-format-registry';
 import { exifOrientation } from './exif-orientation';
+import { bundledVideoBinary } from './video-binaries';
 
 export type ImageVariant = 'thumbnail' | 'medium' | 'preview';
 type DecoderCapabilities = { imageMagick: boolean; sips: boolean };
 type DecoderProbe = () => Promise<DecoderCapabilities>;
+type VideoSource = { path: string; sizeBytes: number; modifiedAt: number };
+type VideoMetadata = { duration: number | null; transfer?: string };
 
 const variants: Record<ImageVariant, { width: number; height: number; quality: number; resizeQuality: 'good' | 'best' }> = {
   thumbnail: { width: 384, height: 384, quality: 82, resizeQuality: 'good' },
@@ -31,6 +34,7 @@ export class ImageCacheService {
   readonly #inFlightConsumers = new Map<string, number>();
   readonly #eventLoopDelay = monitorEventLoopDelay({ resolution: 20 });
   readonly #decodeQueue = new PreviewWorkQueue(Math.min(4, Math.max(2, Math.floor(availableParallelism() / 2))), 128, 64);
+  readonly #videoMetadata = new Map<string, Promise<VideoMetadata | null>>();
   readonly #cacheDirectory: string;
   readonly #catalog: CatalogService;
   readonly #decoderProbe: DecoderProbe;
@@ -80,6 +84,59 @@ export class ImageCacheService {
     let bytes = 0;
     for (const file of files) bytes += file.size;
     return { files: files.length, bytes };
+  }
+
+  async getVideoDuration(assetId: string): Promise<number | null> {
+    if (this.#closed) return null;
+    const source = this.#catalog.resolveAssetFile(assetId);
+    if (!source || identifyMediaFormat(source.path)?.kind !== 'video') return null;
+    const cached = this.#videoMetadata.get(this.#videoMetadataKey(source));
+    const metadata = await (cached ?? this.#decodeQueue.enqueue(() => this.#probeVideo(source), 'background')).catch(() => null);
+    return metadata?.duration ?? null;
+  }
+
+  #videoMetadataKey(source: VideoSource): string {
+    return JSON.stringify([source.path, source.sizeBytes, Math.trunc(source.modifiedAt)]);
+  }
+
+  #probeVideo(source: VideoSource): Promise<VideoMetadata | null> {
+    const key = this.#videoMetadataKey(source);
+    const cached = this.#videoMetadata.get(key);
+    if (cached) return cached;
+    const probe = this.#readVideoMetadata(source.path).then((metadata) => {
+      if (!metadata && this.#videoMetadata.get(key) === probe) this.#videoMetadata.delete(key);
+      return metadata;
+    });
+    this.#videoMetadata.set(key, probe);
+    if (this.#videoMetadata.size > 1024) this.#videoMetadata.delete(this.#videoMetadata.keys().next().value!);
+    return probe;
+  }
+
+  async #readVideoMetadata(sourcePath: string): Promise<VideoMetadata | null> {
+    const args = ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'format=duration:stream=duration,color_transfer', '-of', 'json', sourcePath];
+    const options = { timeout: 5_000, windowsHide: true };
+    try {
+      const result = await execFile('ffprobe', args, options).catch(() => execFile(bundledVideoBinary('ffprobe'), args, options));
+      const data = JSON.parse(result.stdout) as { format?: { duration?: string }; streams?: Array<{ duration?: string; color_transfer?: string }> };
+      const video = data.streams?.[0];
+      if (!video) return null;
+      const duration = [data.format?.duration, video.duration].map(Number).find((value) => Number.isFinite(value) && value > 0);
+      return { duration: duration ?? null, ...(video.color_transfer ? { transfer: video.color_transfer.toLowerCase() } : {}) };
+    } catch {
+      // ffprobe-static does not publish binaries for every Electron architecture.
+      // FFmpeg can read the container header without decoding or writing media.
+      try {
+        const { stderr } = await execFile(bundledVideoBinary('ffmpeg'), [
+          '-hide_banner', '-nostdin', '-i', sourcePath, '-map', '0:v:0', '-c', 'copy', '-frames:v', '0', '-f', 'null', '-'
+        ], options);
+        const duration = /Duration:\s*(\d+):(\d+):([\d.]+)/u.exec(stderr);
+        const video = stderr.split(/\r?\n/u).find((line) => line.includes('Video:'));
+        if (!video) return null;
+        const seconds = duration && Number(duration[1]) * 3600 + Number(duration[2]) * 60 + Number(duration[3]);
+        const transfer = /\b(arib-std-b67|smpte2084)\b/iu.exec(video)?.[1]?.toLowerCase();
+        return { duration: seconds && seconds > 0 ? seconds : null, ...(transfer ? { transfer } : {}) };
+      } catch { return null; }
+    }
   }
 
   async cleanupTemporaryFiles(): Promise<{ removedFiles: number; removedBytes: number }> {
@@ -371,6 +428,12 @@ export class ImageCacheService {
     let image: Electron.NativeImage | null = null;
     let encoded: Buffer | null = null;
     const format = identifyMediaFormat(sourcePath);
+    if (format?.kind === 'video') {
+      const externalStartedAt = performance.now();
+      const source = { path: sourcePath, modifiedAt: sourceMetadata.mtimeMs, sizeBytes: sourceMetadata.size };
+      encoded = await this.#decodeVideoFrame(source, specification);
+      this.#externalDecodeMsTotal += performance.now() - externalStartedAt;
+    }
     if (format?.id === 'raw' && specification.width <= variants.medium.width) {
       const rawPreviewStartedAt = performance.now();
       encoded = await this.#decodeRawPreview(sourcePath, specification);
@@ -416,7 +479,7 @@ export class ImageCacheService {
       this.#nativeResizeMsTotal += performance.now() - resizeStartedAt;
     } else if (!encoded) {
       const externalStartedAt = performance.now();
-      encoded = await this.#decodeWithExternalTools(sourcePath, destination, specification);
+      if (format?.kind !== 'video') encoded = await this.#decodeWithExternalTools(sourcePath, destination, specification);
       this.#externalDecodeMsTotal += performance.now() - externalStartedAt;
       if (!encoded) {
         if (process.platform === 'darwin') {
@@ -474,7 +537,6 @@ export class ImageCacheService {
   }
 
   async #decodeWithExternalTools(sourcePath: string, destination: string, specification: { width: number; height: number; quality: number }): Promise<Buffer | null> {
-    if (identifyMediaFormat(sourcePath)?.kind === 'video') return this.#decodeVideoFrame(sourcePath, specification);
     const imageMagick = await this.#decodeWithImageMagick(sourcePath, specification);
     if (imageMagick) return imageMagick;
     return this.#decodeWithSips(sourcePath, destination, specification);
@@ -494,22 +556,20 @@ export class ImageCacheService {
     }
   }
 
-  async #decodeVideoFrame(sourcePath: string, specification: { width: number; height: number; quality: number }): Promise<Buffer | null> {
+  async #decodeVideoFrame(source: VideoSource, specification: { width: number; height: number; quality: number }): Promise<Buffer | null> {
     try {
-      const probe = await execFile('ffprobe', [
-        '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=color_transfer',
-        '-of', 'default=noprint_wrappers=1:nokey=1', sourcePath
-      ], { timeout: 5_000, windowsHide: true }).catch(() => null);
-      const transfer = probe?.stdout.trim().toLowerCase();
+      const transfer = (await this.#probeVideo(source))?.transfer;
       const scale = `scale=${specification.width}:${specification.height}:force_original_aspect_ratio=decrease`;
       const filter = transfer === 'arib-std-b67' || transfer === 'smpte2084'
         ? `zscale=t=linear:npl=100,format=gbrpf32le,tonemap=mobius:desat=0,zscale=t=bt709:m=bt709:p=bt709,format=yuv420p,${scale}`
         : scale;
-      const result = await execFile('ffmpeg', [
-        '-hide_banner', '-loglevel', 'error', '-nostdin', '-i', sourcePath,
+      const args = [
+        '-hide_banner', '-loglevel', 'error', '-nostdin', '-threads', '1', '-filter_threads', '1', '-i', source.path,
         '-frames:v', '1', '-vf', filter,
-        '-q:v', '3', '-f', 'image2pipe', '-vcodec', 'mjpeg', 'pipe:1'
-      ], { encoding: 'buffer', maxBuffer: 20 * 1024 * 1024, timeout: 15_000, windowsHide: true });
+        '-threads', '1', '-q:v', '3', '-f', 'image2pipe', '-vcodec', 'mjpeg', 'pipe:1'
+      ];
+      const options = { encoding: 'buffer' as const, maxBuffer: 20 * 1024 * 1024, timeout: 15_000, windowsHide: true };
+      const result = await execFile('ffmpeg', args, options).catch(() => execFile(bundledVideoBinary('ffmpeg'), args, options));
       const output = Buffer.from(result.stdout);
       return output.length > 0 && output.length <= 20 * 1024 * 1024 ? output : null;
     } catch {

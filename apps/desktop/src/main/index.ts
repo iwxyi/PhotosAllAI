@@ -662,6 +662,7 @@ function registerIpc(): void {
     }
     return fileDetailsPageSchema.parse(details);
   });
+  ipcMain.handle('catalog.assets.video-duration.v1', (_event, id: unknown) => imageCache.getVideoDuration(validateImageId(id)));
   ipcMain.handle('image.open-external.v1', async (_event, id: unknown) => {
     const source = imageFiles.resolve(validateImageId(id));
     if (!source || !existsSync(source)) throw new Error('图片文件已移动或不可访问');
@@ -811,9 +812,10 @@ function registerIpc(): void {
     return libraryRestoreResultSchema.parse({ canceled: false, ...result });
   });
   ipcMain.handle('workspace.session.get.v1', () => workspace.get());
-  ipcMain.handle('workspace.session.save.v1', (_event, input: unknown) =>
-    workspace.save(workspaceSessionSchema.parse(input))
-  );
+  ipcMain.handle('workspace.session.save.v1', (_event, input: unknown) => {
+    const session = workspaceSessionSchema.parse(input);
+    return shuttingDown ? session : workspace.saveInBackground(session, false);
+  });
 
   const videoEditBackups = new Map<string, { assetId: string; path: string; backupPath: string }>();
   ipcMain.handle('video.edit.export.v1', async (event, input: unknown) => {
@@ -2163,6 +2165,7 @@ app.on('before-quit', (event) => {
       catalogWatcher?.stop();
       traceCrash('watcher-stop-done');
       const result = await settleBeforeShutdown([
+        ...(workspace ? [workspace.flush()] : []),
         ...(imageCache ? [imageCache.stop().then(() => traceCrash('image-cache-stopped'))] : []),
         ...(imageFiles ? [imageFiles.close()] : []),
         ...(xmpMetadata ? [xmpMetadata.close()] : []),

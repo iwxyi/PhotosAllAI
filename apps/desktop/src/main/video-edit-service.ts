@@ -1,17 +1,15 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { createRequire } from 'node:module';
 import { copyFile, mkdir, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import sharp from 'sharp';
 import type { VideoEditInput } from '@photoallisai/contracts';
+import { bundledVideoBinary } from './video-binaries';
 
 type Source = { path: string; width: number; height: number; duration: number; hasAudio: boolean; pixelFormat: string | null; isImage: boolean };
-const runtimeRequire = createRequire(import.meta.url);
-const unpacked = (binary: string): string => binary.replace(`${path.sep}app.asar${path.sep}`, `${path.sep}app.asar.unpacked${path.sep}`);
-const ffmpeg = unpacked((runtimeRequire('@ffmpeg-installer/ffmpeg') as { path: string }).path);
-const ffprobe = unpacked((runtimeRequire('ffprobe-static') as { path: string }).path);
+const ffmpeg = bundledVideoBinary('ffmpeg');
+const ffprobe = bundledVideoBinary('ffprobe');
 
 function run(binary: string, args: string[]): Promise<string> {
   return new Promise((resolve, reject) => {

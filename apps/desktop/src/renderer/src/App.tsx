@@ -567,45 +567,51 @@ function catalogScrollIdleDelay(grid: Element | null | undefined, visible = fals
   if (!motion || visible && !motion.fast) return 0;
   return Math.max(0, CATALOG_THUMBNAIL_SCROLL_IDLE_MS - (performance.now() - motion.at));
 }
-const videoDurationCache = new Map<string, number>();
-
-function VideoDurationBadge({ assetId }: { assetId: string }): React.JSX.Element {
+function VideoDurationBadge({ assetId, modifiedAt, sizeBytes }: { assetId: string; modifiedAt?: number | undefined; sizeBytes?: number | undefined }): React.JSX.Element {
   const ref = useRef<HTMLSpanElement>(null);
-  const [duration, setDuration] = useState(() => videoDurationCache.get(assetId));
+  const [duration, setDuration] = useState<number | null>();
   useEffect(() => {
     const element = ref.current;
-    if (!element || videoDurationCache.has(assetId)) return;
+    if (!element) return;
     let active = true;
-    let video: HTMLVideoElement | undefined;
+    let requested = false;
+    let thumbnail: HTMLImageElement | undefined;
+    let timer: number | undefined;
+    setDuration(undefined);
     const load = () => {
-      if (!active || video) return;
-      const cached = videoDurationCache.get(assetId);
-      if (cached !== undefined) { setDuration(cached); return; }
-      video = document.createElement('video');
-      video.preload = 'metadata';
-      video.onloadedmetadata = () => {
-        const seconds = video?.duration;
-        if (!Number.isFinite(seconds) || !seconds) return;
-        videoDurationCache.set(assetId, seconds);
+      if (requested) return;
+      requested = true;
+      window.clearTimeout(timer);
+      void window.desktopApi.getCatalogVideoDuration(assetId).then((seconds) => {
         if (active) setDuration(seconds);
-        video?.removeAttribute('src');
-        video?.load();
-      };
-      video.onerror = () => { video?.removeAttribute('src'); };
-      video.src = `photovideo://asset/${assetId}`;
+      }).catch(() => { if (active) setDuration(null); });
+    };
+    const loadAfterThumbnail = () => {
+      thumbnail = element.parentElement?.querySelector('img') ?? undefined;
+      if (!thumbnail || thumbnail.complete && thumbnail.naturalWidth > 0) { load(); return; }
+      // A cold thumbnail usually probes the same file first. Let it keep priority.
+      thumbnail.addEventListener('load', load, { once: true });
+      thumbnail.addEventListener('error', load, { once: true });
+      timer = window.setTimeout(load, 1_500);
     };
     const root = element.closest('.catalog-grid, .catalog-list-view');
-    if (!('IntersectionObserver' in window)) load();
-    else {
-      const observer = new IntersectionObserver((entries) => {
-        if (entries.some((entry) => entry.isIntersecting)) { observer.disconnect(); load(); }
-      }, { root, rootMargin: '150px' });
-      observer.observe(element);
-      return () => { active = false; observer.disconnect(); video?.removeAttribute('src'); video?.load(); };
-    }
-    return () => { active = false; video?.removeAttribute('src'); video?.load(); };
-  }, [assetId]);
-  return <span ref={ref} className="catalog-video-duration" aria-label={duration === undefined ? '视频时长读取中' : `视频时长 ${formatMediaTime(duration)}`}>{duration === undefined ? '' : formatMediaTime(duration)}</span>;
+    const observer = 'IntersectionObserver' in window ? new IntersectionObserver((entries) => {
+      if (!entries.some((entry) => entry.isIntersecting)) return;
+      observer?.disconnect();
+      loadAfterThumbnail();
+    }, { root, rootMargin: '150px' }) : undefined;
+    if (observer) observer.observe(element);
+    else loadAfterThumbnail();
+    return () => {
+      active = false;
+      observer?.disconnect();
+      window.clearTimeout(timer);
+      thumbnail?.removeEventListener('load', load);
+      thumbnail?.removeEventListener('error', load);
+    };
+  }, [assetId, modifiedAt, sizeBytes]);
+  const label = duration === undefined ? '视频时长读取中' : duration === null ? '视频时长不可用' : `视频时长 ${formatMediaTime(duration)}`;
+  return <span ref={ref} className="catalog-video-duration" aria-label={label}>{duration != null ? formatMediaTime(duration) : ''}</span>;
 }
 
 function VideoHoverPreview({ assetId }: { assetId: string }): React.JSX.Element {
@@ -4468,7 +4474,7 @@ function CatalogWorkspace(props: LibraryWorkspaceProps & { onOpenPhotoContextMen
   const selectButton = (photo: Photo) => <input className="catalog-list-select" type="checkbox" aria-label={`选择 ${photo.fileName}`} checked={selection.selectedIds.has(photo.id)} onClick={(event) => event.stopPropagation()} onChange={() => selectPhoto(photo, 'toggle')} />;
   const photoImage = (photo: Photo) => {
     const preview = previewPhoto(photo);
-    return <span className="catalog-list-thumb">{preview.thumbnailSrc || preview.src ? <CatalogImage src={preview.thumbnailSrc ?? preview.src} alt="" eager={eagerCatalogIds.has(photo.id)} /> : <Image size={18} />}{mediaTypeForFormat(photo.format) === 'video' && <VideoHoverPreview assetId={photo.id} />}{photo.liveMotionUrl && <span className="catalog-media-badge is-live" title="实况照片" aria-label="实况照片"><Sparkles size={11} /></span>}{mediaTypeForFormat(photo.format) === 'video' && <VideoDurationBadge assetId={photo.id} />}{generatedCount(photo.id) > 0 && <span className="catalog-generation-count" title={`${generatedCount(photo.id)} 张 AI 生成图`} aria-label={`${generatedCount(photo.id)} 张 AI 生成图`}><Sparkles size={9} />{generatedCount(photo.id)}</span>}</span>;
+    return <span className="catalog-list-thumb">{preview.thumbnailSrc || preview.src ? <CatalogImage src={preview.thumbnailSrc ?? preview.src} alt="" eager={eagerCatalogIds.has(photo.id)} /> : <Image size={18} />}{mediaTypeForFormat(photo.format) === 'video' && <VideoHoverPreview assetId={photo.id} />}{photo.liveMotionUrl && <span className="catalog-media-badge is-live" title="实况照片" aria-label="实况照片"><Sparkles size={11} /></span>}{mediaTypeForFormat(photo.format) === 'video' && <VideoDurationBadge assetId={photo.id} modifiedAt={photo.modifiedAt} sizeBytes={photo.sizeBytes} />}{generatedCount(photo.id) > 0 && <span className="catalog-generation-count" title={`${generatedCount(photo.id)} 张 AI 生成图`} aria-label={`${generatedCount(photo.id)} 张 AI 生成图`}><Sparkles size={9} />{generatedCount(photo.id)}</span>}</span>;
   };
   const columns = catalogColumns.filter((column) => visibleColumns.includes(column.id));
   const listStyle = { gridTemplateColumns: `24px ${columns.map((column) => column.width).join(' ')}` };
@@ -4763,7 +4769,7 @@ function CatalogWorkspace(props: LibraryWorkspaceProps & { onOpenPhotoContextMen
                 const preview = previewPhoto(photo);
                 const justifiedSize = justifiedSizes[photo.id];
                 return <button className={`catalog-card${selection.selectedIds.has(photo.id) ? ' is-selected' : ''}${selection.selectedIds.size > 1 && selection.selectedIds.has(photo.id) ? ' is-multi-selected' : ''}${selection.focusId === photo.id ? ' is-focused' : ''}${photo.offline ? ' is-offline' : ''}`} style={masonryWindow ? masonryLayout!.positions.get(photo.id) : viewMode === 'justified' && justifiedSize ? { width: justifiedSize.width, '--thumbnail-height': `${justifiedSize.height}px` } as React.CSSProperties : undefined} type="button" role="option" aria-selected={selection.selectedIds.has(photo.id)} aria-grabbed={selection.selectedIds.has(photo.id)} data-asset-id={photo.id} data-index-width={preview.width ?? undefined} data-index-height={preview.height ?? undefined} data-label-color={photo.labelColor ?? undefined} aria-description={photo.labelColor ? `${photoColorName(photo.labelColor)}标签` : undefined} draggable key={photo.id} onDragStart={(event) => dragDisplayed(event, photo)} onDragEnd={finishPhotoDrag} onContextMenu={(event) => props.onOpenPhotoContextMenu?.(event, photo)} onClick={(event) => selectPhoto(photo, event.shiftKey ? 'range' : event.metaKey || event.ctrlKey ? 'toggle' : 'replace')} onDoubleClick={() => { if (!selection.selectedIds.has(photo.id)) selectPhoto(photo, 'replace'); props.onOpenViewer(photo.id, grouped ? orderedIds : undefined); }}>
-              <span className="catalog-card-image"><span className="raw-placeholder"><Image size={25} /><small>{photo.format}</small></span>{preview.thumbnailSrc || preview.src ? <GalleryThumbnail key={preview.thumbnailSrc ?? preview.src} src={preview.thumbnailSrc ?? preview.src} previewSrc={preview.src} eager={eagerCatalogIds.has(photo.id)} /> : null}{mediaTypeForFormat(photo.format) === 'video' && <VideoHoverPreview assetId={photo.id} />}{photo.liveMotionUrl && <span className="catalog-media-badge is-live" title="实况照片" aria-label="实况照片"><Sparkles size={12} /></span>}{mediaTypeForFormat(photo.format) === 'video' && <VideoDurationBadge assetId={photo.id} />}{generatedCount(photo.id) > 0 && <span className="catalog-generation-count" title={`${generatedCount(photo.id)} 张 AI 生成图`} aria-label={`${generatedCount(photo.id)} 张 AI 生成图`}><Sparkles size={11} />{generatedCount(photo.id)}</span>}{selection.selectedIds.size > 1 && selection.selectedIds.has(photo.id) && <span className="selection-check"><Check size={12} /></span>}{photo.offline && <i className="offline-badge">离线</i>}</span>
+              <span className="catalog-card-image"><span className="raw-placeholder"><Image size={25} /><small>{photo.format}</small></span>{preview.thumbnailSrc || preview.src ? <GalleryThumbnail key={preview.thumbnailSrc ?? preview.src} src={preview.thumbnailSrc ?? preview.src} previewSrc={preview.src} eager={eagerCatalogIds.has(photo.id)} /> : null}{mediaTypeForFormat(photo.format) === 'video' && <VideoHoverPreview assetId={photo.id} />}{photo.liveMotionUrl && <span className="catalog-media-badge is-live" title="实况照片" aria-label="实况照片"><Sparkles size={12} /></span>}{mediaTypeForFormat(photo.format) === 'video' && <VideoDurationBadge assetId={photo.id} modifiedAt={photo.modifiedAt} sizeBytes={photo.sizeBytes} />}{generatedCount(photo.id) > 0 && <span className="catalog-generation-count" title={`${generatedCount(photo.id)} 张 AI 生成图`} aria-label={`${generatedCount(photo.id)} 张 AI 生成图`}><Sparkles size={11} />{generatedCount(photo.id)}</span>}{selection.selectedIds.size > 1 && selection.selectedIds.has(photo.id) && <span className="selection-check"><Check size={12} /></span>}{photo.offline && <i className="offline-badge">离线</i>}</span>
               <span className="catalog-photo-badges"><PhotoFlag photo={photo} /></span>
               <span className="catalog-card-meta"><strong title={photo.fileName}>{photo.fileName}</strong>{photo.rating > 0 && <span className="catalog-card-rating" aria-label={`${photo.rating} 星`}>{Array.from({ length: photo.rating }, (_, index) => <Star key={index} size={10} fill="currentColor" />)}</span>}{photo.workflow && <small title={`${photo.workflow.name} · 按规则关联`}>{photo.workflow.members.length} 版本</small>}{photo.workflowConflict && <small title="多条流程规则同时匹配，已保留独立显示">规则冲突</small>}</span>
             </button>;
@@ -8721,8 +8727,6 @@ export function App(): React.JSX.Element {
 
   useEffect(() => window.desktopApi.onCatalogChanged((updatedAssets) => {
     const patches = updatedAssets?.length ? new Map(mapCatalogAssets(updatedAssets).map((photo) => [photo.id, photo])) : null;
-    if (patches) for (const id of patches.keys()) videoDurationCache.delete(id);
-    else videoDurationCache.clear();
     if (patches) startTransition(() => {
       for (const [id, photo] of patches) viewerMetadataPatches.current.set(id, photo);
       setViewerPhoto((current) => current && patches.has(current.id) ? { ...current, ...patches.get(current.id)! } : current);

@@ -1435,6 +1435,7 @@ export interface DesktopApi {
   trashCatalogFolder(folderId: string): Promise<void>;
   revealCatalogAsset(assetId: string): Promise<boolean>;
   getFileDetails(assetId: string): Promise<FileDetails>;
+  getCatalogVideoDuration(assetId: string): Promise<number | null>;
   getGenerationResultDetails(resultId: string): Promise<FileDetails>;
   getFileDetailsPage(assetIds: string[]): Promise<Record<string, FileDetails | null>>;
   openAssetExternally(assetId: string): Promise<void>;
