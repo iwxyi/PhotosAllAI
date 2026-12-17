@@ -15,7 +15,7 @@ import type { CatalogImportProgress } from '@photoallisai/contracts';
 import { imageSizeFromFile } from 'image-size/fromFile';
 import { z } from 'zod';
 
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, net, protocol, safeStorage, shell, type MenuItemConstructorOptions } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, net, protocol, safeStorage, shell, type IpcMainInvokeEvent, type MenuItemConstructorOptions } from 'electron';
 import {
   appInfoSchema,
   backgroundFileTaskSchema,
@@ -231,6 +231,18 @@ let contentHashProcessed = 0;
 let shuttingDown = false;
 let shutdownStarted = false;
 let shutdownFinished = false;
+const videoExportWindows = new Set<number>();
+let videoExportCloseNoticeOpen = false;
+
+function showVideoExportCloseNotice(): void {
+  if (videoExportCloseNoticeOpen) return;
+  videoExportCloseNoticeOpen = true;
+  void dialog.showMessageBox({
+    type: 'info', title: '正在导出视频', message: '请等视频导出完成后再关闭。',
+    detail: '正在写入视频。导出完成或失败后，可以正常关闭窗口或退出应用。',
+    buttons: ['继续导出'], noLink: true,
+  }).catch((error) => console.error('[video export] close notice failed', error)).finally(() => { videoExportCloseNoticeOpen = false; });
+}
 let mainWindow: BrowserWindow | null = null;
 let startupReady = false;
 let menuState: MenuState = {
@@ -874,7 +886,7 @@ function registerIpc(databasePath: string): void {
   });
 
   const videoEditBackups = new Map<string, { assetId: string; path: string; backupPath: string }>();
-  ipcMain.handle('video.edit.export.v1', async (event, input: unknown) => {
+  const runVideoExport = async (event: IpcMainInvokeEvent, input: unknown) => {
     const edit = videoEditInputSchema.parse(input);
     const first = catalog.resolveAssetFile(edit.segments[0]!.assetId);
     if (!first || identifyMediaFormat(first.path)?.kind !== (edit.segments[0]!.kind === 'image' ? 'image' : 'video')) throw new Error('首段素材不可用');
@@ -889,7 +901,7 @@ function registerIpc(databasePath: string): void {
     if (edit.mode === 'replace') {
       const confirmation = await dialog.showMessageBox(BrowserWindow.fromWebContents(event.sender)!, {
         type: 'warning', title: '替换原视频', message: `将替换 ${basename(first.path)}`,
-        detail: `原文件会保存在同目录的 .photoallisai-backups 文件夹中，导出后可在视频编辑页撤销替换。此操作会重编码视频。`,
+        detail: `原文件会保存在同目录的 .photoallisai-backups 文件夹中，导出后可在视频编辑页撤销替换。符合条件的剪切会直接复制码流。`,
         buttons: ['取消', '确认替换'], defaultId: 0, cancelId: 0, noLink: true
       });
       if (confirmation.response !== 1) return null;
@@ -906,7 +918,7 @@ function registerIpc(databasePath: string): void {
       if (edit.segments.some((segment) => catalog.resolveAssetFile(segment.assetId)?.path === destination)) throw new Error('导出位置不能覆盖来源视频');
     }
     const exportResult = await exportVideoEdit(edit, (id) => catalog.resolveAssetFile(id)?.path ?? null, destination);
-    await catalog.synchronizeExportedFile(destination);
+    await catalog.synchronizeExportedFiles([destination], (file, info) => catalogWatcher.noteIndexedExport(file, info));
     if (edit.mode === 'replace') await imageCache.clearAssets([edit.segments[0]!.assetId]);
     const updated = edit.mode === 'replace' ? catalog.listAssetPage({ assetIds: [edit.segments[0]!.assetId], limit: 1 }).items : undefined;
     for (const window of BrowserWindow.getAllWindows()) window.webContents.send('catalog.changed.v1', updated);
@@ -914,6 +926,13 @@ function registerIpc(databasePath: string): void {
     const backupToken = assetId && exportResult.backupPath ? randomUUID() : null;
     if (backupToken && assetId && exportResult.backupPath) videoEditBackups.set(backupToken, { assetId, path: destination, backupPath: exportResult.backupPath });
     return { path: destination, assetId, backupToken };
+  };
+  ipcMain.handle('video.edit.export.v1', async (event, input: unknown) => {
+    const senderId = event.sender.id;
+    if (shuttingDown || videoExportWindows.has(senderId)) throw new Error('当前无法开始新的视频导出');
+    videoExportWindows.add(senderId);
+    try { return await runVideoExport(event, input); }
+    finally { videoExportWindows.delete(senderId); }
   });
   ipcMain.handle('video.edit.restore.v1', async (_event, input: unknown) => {
     const parsed = videoEditRestoreInputSchema.parse(input);
@@ -921,7 +940,7 @@ function registerIpc(databasePath: string): void {
     if (!backup || backup.assetId !== parsed.assetId || catalog.resolveAssetFile(backup.assetId)?.path !== backup.path) throw new Error('VIDEO_BACKUP_EXPIRED');
     await restoreVideoBackup(backup.path, backup.backupPath);
     videoEditBackups.delete(parsed.backupToken);
-    await catalog.synchronizeExportedFile(backup.path);
+    await catalog.synchronizeExportedFiles([backup.path], (file, info) => catalogWatcher.noteIndexedExport(file, info));
     await imageCache.clearAssets([backup.assetId]);
     const updated = catalog.listAssetPage({ assetIds: [backup.assetId], limit: 1 }).items;
     for (const window of BrowserWindow.getAllWindows()) window.webContents.send('catalog.changed.v1', updated);
@@ -1889,7 +1908,12 @@ function createWindow(): BrowserWindow {
       window.focus();
     }
   });
-  window.on('close', () => {
+  window.on('close', (event) => {
+    if (videoExportWindows.has(window.webContents.id)) {
+      event.preventDefault();
+      showVideoExportCloseNotice();
+      return;
+    }
     closing = true;
   });
   window.on('closed', () => {
@@ -2391,6 +2415,10 @@ app.on('before-quit', (event) => {
   if (shutdownFinished || !hasLock) return;
   event.preventDefault();
   if (shutdownStarted) return;
+  if (videoExportWindows.size) {
+    showVideoExportCloseNotice();
+    return;
+  }
   shutdownStarted = true;
   shuttingDown = true;
   traceCrash('shutdown-start');

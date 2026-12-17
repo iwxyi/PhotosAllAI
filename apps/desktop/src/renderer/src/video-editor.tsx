@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDownToLine, ArrowLeft, ArrowLeftToLine, ArrowRight, ArrowRightToLine, ArrowUpToLine, Check, ChevronDown, Copy, Crop, Film, Magnet, Move, Pause, Play, Redo2, Scan, Scissors, Trash2, Undo2, Volume2, VolumeX } from 'lucide-react';
+import { ArrowDownToLine, ArrowLeft, ArrowLeftToLine, ArrowRight, ArrowRightToLine, ArrowUpToLine, Check, ChevronDown, Copy, Crop, Film, LoaderCircle, Magnet, Move, Pause, Play, Redo2, Scan, Scissors, Trash2, Undo2, Volume2, VolumeX } from 'lucide-react';
 import type { CatalogAssetCursor, VideoEditInput } from '@photoallisai/contracts';
 import { mediaTypeForFormat, videoEditInputSchema } from '@photoallisai/contracts';
 import { ASSET_DRAG_TYPE, droppedAssetIds, hasAssetDrag } from './asset-drag-session';
@@ -79,7 +79,9 @@ function nearestSnap(value: number, candidates: number[], threshold: number): nu
   return closest?.value ?? value;
 }
 
-export function VideoEditor({ initialAsset, onClose }: { initialAsset: VideoAsset | null; onClose: () => void }): React.JSX.Element {
+export function VideoEditor({ initialAsset, onClose, onExportStateChange }: {
+  initialAsset: VideoAsset | null; onClose: () => void; onExportStateChange: (busy: boolean) => void;
+}): React.JSX.Element {
   const [assets, setAssets] = useState<VideoAsset[]>(() => initialAsset ? [initialAsset] : []);
   const [showMediaBin, setShowMediaBin] = useState(false);
   const [mediaQuery, setMediaQuery] = useState('');
@@ -112,6 +114,7 @@ export function VideoEditor({ initialAsset, onClose }: { initialAsset: VideoAsse
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const [contextMenu, setContextMenu] = useState<{ kind: 'clip'; id: string; x: number; y: number } | { kind: 'asset'; id: string; x: number; y: number } | null>(null);
   const [busy, setBusy] = useState(false);
+  const exporting = useRef(false);
   const [message, setMessage] = useState('');
   const [playhead, setPlayhead] = useState(0);
   const [playing, setPlaying] = useState(false);
@@ -875,7 +878,7 @@ export function VideoEditor({ initialAsset, onClose }: { initialAsset: VideoAsse
   }, [clips.map((clip) => clip.key).join('|')]);
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.repeat || event.target instanceof Element && event.target.closest('input, textarea, select, [contenteditable="true"], [role="menu"], [role="dialog"]')) return;
+      if (exporting.current || event.defaultPrevented || event.repeat || event.target instanceof Element && event.target.closest('input, textarea, select, [contenteditable="true"], [role="menu"], [role="dialog"]')) return;
       let shortcuts: Record<string, string> = {};
       try { shortcuts = JSON.parse(localStorage.getItem('photoallisai.shortcuts.v1') ?? '{}') as Record<string, string>; } catch { /* Use defaults. */ }
       const defaults: Record<string, string> = { videoPlayPause: 'Space', videoSplit: 'S', videoKeepLeft: 'Q', videoKeepRight: 'W', videoDeleteClip: 'Delete', videoUndo: 'Mod+Z', videoRedo: 'Mod+Shift+Z', videoCrop: 'C', videoFrameBack: 'ArrowLeft', videoFrameForward: 'ArrowRight', videoZoomIn: 'Shift++', videoZoomOut: '-', videoFitTimeline: 'Shift+Z', videoToggleSnap: 'N' };
@@ -905,12 +908,20 @@ export function VideoEditor({ initialAsset, onClose }: { initialAsset: VideoAsse
     return () => window.removeEventListener('keydown', onKeyDown);
   });
   const exportVideo = async () => {
-    if (busy) return;
+    if (exporting.current) return;
     const parsed = videoEditInputSchema.safeParse({ mode, ...(ratio !== 'original' ? { canvasAspect: projectAspect } : {}), ...(automaticNoCanvas && mode === 'new' ? {} : { encoding }), segments: clips.map(({ assetId, kind, start, end, crop, transform }) => ({ assetId, kind, start, end, crop, transform })) });
     if (!parsed.success) { setMessage('请检查每段视频的起止时间和裁剪区域'); return; }
-    setBusy(true); setMessage('正在导出视频…');
-    videoRef.current?.pause();
-    if (mode === 'replace') { videoRef.current?.removeAttribute('src'); videoRef.current?.load(); }
+    exporting.current = true;
+    onExportStateChange(true);
+    setBusy(true); setMessage('');
+    setExportMenuOpen(false);
+    setContextMenu(null);
+    if (mode === 'replace') {
+      setPlaying(false);
+      videoRef.current?.pause();
+      videoRef.current?.removeAttribute('src');
+      videoRef.current?.load();
+    }
     try {
       const result = await window.desktopApi.exportVideoEdit(parsed.data);
       setMessage(result ? `导出完成：${result.path}` : '已取消导出');
@@ -925,7 +936,12 @@ export function VideoEditor({ initialAsset, onClose }: { initialAsset: VideoAsse
         if (initialAsset) try { localStorage.removeItem(draftKey(initialAsset.id)); } catch { /* Keep current editor state. */ }
       }
     } catch (error) { setMessage(error instanceof Error ? error.message : '导出失败'); }
-    finally { setBusy(false); if (mode === 'replace' && videoRef.current && selectedAsset) videoRef.current.src = sourceUrl(selectedAsset) + `&reload=${Date.now()}`; }
+    finally {
+      exporting.current = false;
+      onExportStateChange(false);
+      setBusy(false);
+      if (mode === 'replace' && videoRef.current && selectedAsset) videoRef.current.src = sourceUrl(selectedAsset) + `&reload=${Date.now()}`;
+    }
   };
   const totalDuration = useMemo(() => clips.reduce((sum, clip) => sum + Math.max(0, clip.end - clip.start), 0), [clips]);
   const timelineGeometry = useMemo(() => {
@@ -997,7 +1013,7 @@ export function VideoEditor({ initialAsset, onClose }: { initialAsset: VideoAsse
   };
 
   if (!initialAsset) return <main className="video-editor-empty"><Film size={26} /><h2>没有正在编辑的视频</h2><button className="secondary-action" type="button" onClick={onClose}>返回图库</button></main>;
-  return <main className={`video-editor${showMediaBin ? ' has-media-bin' : ''}`} aria-label="视频编辑" style={{ '--video-editor-timeline-height': `${timelineHeight * 100}%` } as React.CSSProperties} onPointerUpCapture={(event) => {
+  return <main className="video-editor-shell" aria-label="视频编辑"><div className={`video-editor${showMediaBin ? ' has-media-bin' : ''}`} inert={busy} style={{ '--video-editor-timeline-height': `${timelineHeight * 100}%` } as React.CSSProperties} onPointerUpCapture={(event) => {
     const button = event.target instanceof Element ? event.target.closest<HTMLButtonElement>('button') : null;
     if (button?.closest('.video-editor-timeline-toolbar, .video-editor-header, .video-editor-preview-controls')) button.blur();
   }}>
@@ -1014,7 +1030,7 @@ export function VideoEditor({ initialAsset, onClose }: { initialAsset: VideoAsse
         <button className="primary-action compact video-editor-export-menu-trigger" type="button" aria-label="导出选项" aria-expanded={exportMenuOpen} title="导出选项" onClick={() => setExportMenuOpen((open) => !open)}><ChevronDown size={15} /></button>
         {exportMenuOpen && <div className="video-editor-export-menu" role="menu" aria-label="导出选项">
           <button type="button" role="menuitemradio" aria-checked={mode === 'new'} onClick={() => { setMode('new'); setExportMenuOpen(false); }}><Check size={14} aria-hidden="true" className={mode === 'new' ? '' : 'is-hidden'} />新增视频</button>
-          <button type="button" role="menuitemradio" aria-checked={mode === 'replace'} disabled={!canReplace} title={!canReplace ? '仅单一 MP4、MOV 或 M4V 来源可替换' : '替换会使用兼容 MP4 重新编码，原文件会备份'} onClick={() => { setEncoding('h264'); setMode('replace'); setExportMenuOpen(false); }}><Check size={14} aria-hidden="true" className={mode === 'replace' ? '' : 'is-hidden'} />替换原视频</button>
+          <button type="button" role="menuitemradio" aria-checked={mode === 'replace'} disabled={!canReplace} title={!canReplace ? '仅单一 MP4、MOV 或 M4V 来源可替换' : '符合条件时直接复制码流，原文件会备份'} onClick={() => { setEncoding('h264'); setMode('replace'); setExportMenuOpen(false); }}><Check size={14} aria-hidden="true" className={mode === 'replace' ? '' : 'is-hidden'} />替换原视频</button>
           <div className="video-editor-export-menu-divider" />
           {!automaticNoCanvas && <><button type="button" role="menuitemradio" aria-checked={encoding === 'h264'} onClick={() => { setEncoding('h264'); setExportMenuOpen(false); }}><Check size={14} aria-hidden="true" className={encoding === 'h264' ? '' : 'is-hidden'} />兼容模式 · MP4</button>
           <button type="button" role="menuitemradio" aria-checked={encoding === 'ffv1'} onClick={() => { setEncoding('ffv1'); setMode('new'); setExportMenuOpen(false); }}><Check size={14} aria-hidden="true" className={encoding === 'ffv1' ? '' : 'is-hidden'} />无损导出 · MKV</button></>}
@@ -1147,5 +1163,5 @@ export function VideoEditor({ initialAsset, onClose }: { initialAsset: VideoAsse
         <button type="button" role="menuitem" onClick={() => { void navigator.clipboard.writeText(asset.fileName).then(() => setMessage('已复制文件名')).catch(() => setMessage('无法访问剪贴板')); setContextMenu(null); }}><Copy size={14} />复制文件名</button>
       </div>;
     })()}
-  </main>;
+  </div>{busy && <div className="video-editor-export-status" role="status"><LoaderCircle aria-hidden="true" size={15} className="loading-spinner" /><span>正在导出视频…</span></div>}</main>;
 }

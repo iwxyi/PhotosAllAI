@@ -585,7 +585,10 @@ kbd { padding: 1px 5px; color: var(--dim); background: var(--surface-3); border:
 .video-volume { width: 82px; height: 16px; accent-color: #fff; }
 .video-canvas-wrap:fullscreen .video-controls { padding-bottom: max(14px, env(safe-area-inset-bottom)); }
 
+.video-editor-shell { position: relative; height: 100%; min-height: 0; }
 .video-editor { height: 100%; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(180px, 1fr) 7px minmax(160px, var(--video-editor-timeline-height, 34%)); background: var(--bg); color: var(--text); }
+.video-editor[inert] { opacity: .7; }
+.video-editor-export-status { position: absolute; z-index: 10; top: 6px; right: 14px; min-height: 32px; padding: 0 10px; display: flex; align-items: center; gap: 7px; border: 1px solid var(--line-strong); border-radius: 4px; background: var(--surface-2); color: var(--text); font-size: 12px; }
 .video-editor.has-media-bin { grid-template-columns: 220px minmax(0, 1fr); }
 .video-editor-header { grid-row: 1; grid-column: -2 / -1; z-index: 5; align-self: start; min-width: 0; min-height: 44px; padding: 5px 14px; display: flex; align-items: center; gap: 10px; background: transparent; }
 .video-editor-toolbar { min-width: 0; display: flex; align-items: center; gap: 3px; }

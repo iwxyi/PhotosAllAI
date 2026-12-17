@@ -61,6 +61,7 @@ const IMPORT_BATCH_SIZE = 64;
 const IMPORT_BACKGROUND_BATCH_SIZE = 2048;
 const IMPORT_STAT_CONCURRENCY = 16;
 const RECONCILE_BATCH_SIZE = 256;
+const OFFLINE_RECONCILE_BATCH_SIZE = 128;
 const COUNT_CACHE_LIMIT = 64;
 const EXIF_FIELDS = new Set(['width', 'height', 'cameraMake', 'cameraModel', 'lensMake', 'lensModel', 'city', 'country', 'takenAt', 'exposureSeconds', 'aperture', 'focalLength', 'iso']);
 const RAW_EXTENSIONS_SQL = "'.dng', '.cr2', '.cr3', '.nef', '.nrw', '.arw', '.raf', '.rw2', '.orf', '.pef'";
@@ -969,6 +970,30 @@ export class CatalogService {
       if (current === previous) return;
       const after = read();
       const roots = database.prepare('SELECT id, path FROM folders WHERE removed_at IS NULL').all() as { id: string; path: string }[];
+      const rootIdsByPath = new Map(roots.map(({ id, path: rootPath }) => [rootPath, id]));
+      const scopesByParent = new Map<string, Array<{ id: string; directory: FolderDirectory }>>();
+      const scopesFor = (parent: string) => {
+        const cached = scopesByParent.get(parent);
+        if (cached) return cached;
+        const scopes: Array<{ id: string; directory: FolderDirectory }> = [];
+        // Multiple associated roots can contain the same asset. Resolve their
+        // ancestors once per directory for both versions of every RAW/JPEG group.
+        for (let rootPath = parent; ; rootPath = path.dirname(rootPath)) {
+          const rootId = rootIdsByPath.get(rootPath);
+          if (rootId) {
+            for (let relativePath = path.relative(rootPath, parent); ; ) {
+              const id = relativePath ? stableDirectoryId(rootId, relativePath) : rootId;
+              scopes.push({ id, directory: { rootId, rootPath, relativePath } });
+              if (!relativePath) break;
+              const next = path.dirname(relativePath);
+              relativePath = next === '.' ? '' : next;
+            }
+          }
+          if (path.dirname(rootPath) === rootPath) break;
+        }
+        scopesByParent.set(parent, scopes);
+        return scopes;
+      };
       const find = database.prepare('SELECT relative_path, asset_count, offline_count FROM folder_tree_snapshot WHERE mode = ? AND id = ?');
       const update = database.prepare('UPDATE folder_tree_snapshot SET asset_count = ?, offline_count = ? WHERE mode = ? AND id = ?');
       const insert = database.prepare(`INSERT INTO folder_tree_snapshot
@@ -985,21 +1010,13 @@ export class CatalogService {
           for (const row of rows.values()) {
             if ((mode >= 4 && row.rejected) || (mode >= 2 && mode < 4 && !row.indexed)) continue;
             const visible = mode % 2 === 0 || !row.paired ? direction : 0;
-            const parent = path.dirname(row.path);
-            for (const root of roots) {
-              if (parent !== root.path && !parent.startsWith(root.path + path.sep)) continue;
-              for (let relative = path.relative(root.path, parent); ; ) {
-                const id = relative ? stableDirectoryId(root.id, relative) : root.id;
-                const delta = deltas.get(id) ?? { directory: { rootId: root.id, rootPath: root.path, relativePath: relative }, total: 0, visible: 0, offline: 0 };
-                if (delta.directory.relativePath !== relative) ambiguous = true;
-                delta.total += direction;
-                delta.visible += visible;
-                if (row.offline_at !== null) delta.offline += visible;
-                deltas.set(id, delta);
-                if (!relative) break;
-                const next = path.dirname(relative);
-                relative = next === '.' ? '' : next;
-              }
+            for (const { id, directory } of scopesFor(path.dirname(row.path))) {
+              const delta = deltas.get(id) ?? { directory, total: 0, visible: 0, offline: 0 };
+              if (delta.directory.relativePath !== directory.relativePath) ambiguous = true;
+              delta.total += direction;
+              delta.visible += visible;
+              if (row.offline_at !== null) delta.offline += visible;
+              deltas.set(id, delta);
             }
           }
         };
@@ -3453,11 +3470,6 @@ export class CatalogService {
     }
   }
 
-  async synchronizeExportedFile(filePath: string): Promise<void> {
-    const root = this.#owningRoot(filePath);
-    if (root) await this.synchronizeImportedFile(root.path, path.relative(root.path, filePath));
-  }
-
   async synchronizeExportedFiles(filePaths: readonly string[], onIndexed: (filePath: string, metadata: Stats) => void): Promise<string[]> {
     const pathsByRoot = new Map<string, string[]>();
     const rootsByDirectory = new Map<string, { id: string; path: string } | undefined>();
@@ -3857,7 +3869,7 @@ export class CatalogService {
     const absentDirectories = new Set<string>();
     while (true) {
       signal?.throwIfAborted();
-      const rows = select.all(start, end, cursor, RECONCILE_BATCH_SIZE) as Array<{ id: string; path: string; folder_id: string; offline_at: number | null }>;
+      const rows = select.all(start, end, cursor, OFFLINE_RECONCILE_BATCH_SIZE) as Array<{ id: string; path: string; folder_id: string; offline_at: number | null }>;
       if (!rows.length) break;
       const unseen = rows.filter((row) => !seenPaths.has(row.path));
       if (observedDirectories) {
@@ -3870,6 +3882,7 @@ export class CatalogService {
       }
       const missing = unseen.filter((row) => row.offline_at === null);
       if (missing.length) {
+        const finishBatch = measureCatalogSync('offline-index-batch');
         this.#database.exec('BEGIN IMMEDIATE');
         try {
           const update = this.prepareFolderAssetChanges(this.#database, missing.map((row) => ({ folderId: row.folder_id, filePath: row.path })));
@@ -3880,7 +3893,7 @@ export class CatalogService {
         } catch (error) {
           this.#database.exec('ROLLBACK');
           throw error;
-        }
+        } finally { finishBatch(); }
       }
       cursor = rows[rows.length - 1]!.path;
       await new Promise<void>((resolve) => setImmediate(resolve));

@@ -1155,6 +1155,7 @@ function IconButton({
 function AppTabs({
   active,
   openTabs,
+  locked,
   onChange,
   onClose,
   onOpen,
@@ -1162,6 +1163,7 @@ function AppTabs({
 }: {
   active: WorkspaceTab;
   openTabs: WorkspaceTab[];
+  locked: boolean;
   onChange: (id: WorkspaceTab) => void;
   onClose: (id: WorkspaceTab) => void;
   onOpen: (id: WorkspaceTab) => void;
@@ -1207,7 +1209,7 @@ function AppTabs({
           <div
             key={tab.id}
             className={`workspace-tab${active === tab.id ? ' is-active' : ''}${tab.id !== 'library' ? ' has-close' : ''}${draggedTab === tab.id ? ' is-dragging' : ''}${dropIndex === index && draggedTab !== tab.id ? ' is-drop-before' : ''}`}
-            draggable
+            draggable={!locked}
             onDragStart={(event) => {
               setDraggedTab(tab.id);
               event.dataTransfer.effectAllowed = 'move';
@@ -1234,20 +1236,20 @@ function AppTabs({
               setDropIndex(null);
             }}
           >
-            <button className="tab-main" role="tab" aria-selected={active === tab.id} type="button" tabIndex={active === tab.id ? 0 : -1} onClick={() => onChange(tab.id)}><Icon size={14} /><span>{tab.label}</span></button>
-            {tab.id !== 'library' && <button className="tab-close" type="button" aria-label={`关闭${tab.label}标签页`} onClick={(event) => { event.stopPropagation(); onClose(tab.id); }}><X size={12} /></button>}
+            <button className="tab-main" role="tab" aria-selected={active === tab.id} type="button" disabled={locked && active !== tab.id} tabIndex={active === tab.id ? 0 : -1} onClick={() => onChange(tab.id)}><Icon size={14} /><span>{tab.label}</span></button>
+            {tab.id !== 'library' && <button className="tab-close" type="button" aria-label={`关闭${tab.label}标签页`} disabled={locked} title={locked ? '视频导出完成后可关闭标签页' : undefined} onClick={(event) => { event.stopPropagation(); onClose(tab.id); }}><X size={12} /></button>}
           </div>
         );
       })}
       <div className={`new-tab-control${dropIndex === openTabs.length && draggedTab ? ' is-drop-after' : ''}`}>
-        <IconButton label="打开工作区" disabled={closedTabs.length === 0} onClick={() => setMenuOpen((value) => !value)}><Plus size={15} /></IconButton>
-        {menuOpen && <div className="new-tab-menu" role="menu">{closedTabs.map((tab) => { const Icon = tab.icon; return <button key={tab.id} type="button" role="menuitem" onClick={() => { onOpen(tab.id); setMenuOpen(false); }}><Icon size={14} /><span>{tab.label}</span></button>; })}</div>}
+        <IconButton label="打开工作区" disabled={locked || closedTabs.length === 0} onClick={() => setMenuOpen((value) => !value)}><Plus size={15} /></IconButton>
+        {menuOpen && !locked && <div className="new-tab-menu" role="menu">{closedTabs.map((tab) => { const Icon = tab.icon; return <button key={tab.id} type="button" role="menuitem" onClick={() => { onOpen(tab.id); setMenuOpen(false); }}><Icon size={14} /><span>{tab.label}</span></button>; })}</div>}
       </div>
     </div>
   );
 }
 
-function AppHeader({ active, openTabs, onChange, onClose, onOpen, onReorder, onImport, search, onSearchChange }: { active: WorkspaceTab; openTabs: WorkspaceTab[]; onChange: (id: WorkspaceTab) => void; onClose: (id: WorkspaceTab) => void; onOpen: (id: WorkspaceTab) => void; onReorder: (source: WorkspaceTab, index: number) => void; onImport: () => void; search: string; onSearchChange: (value: string) => void }) {
+function AppHeader({ active, openTabs, tabsLocked, onChange, onClose, onOpen, onReorder, onImport, search, onSearchChange }: { active: WorkspaceTab; openTabs: WorkspaceTab[]; tabsLocked: boolean; onChange: (id: WorkspaceTab) => void; onClose: (id: WorkspaceTab) => void; onOpen: (id: WorkspaceTab) => void; onReorder: (source: WorkspaceTab, index: number) => void; onImport: () => void; search: string; onSearchChange: (value: string) => void }) {
   const searchRef = useRef<HTMLInputElement>(null);
   useEffect(() => {
     const focusSearch = (event: KeyboardEvent) => {
@@ -1266,7 +1268,7 @@ function AppHeader({ active, openTabs, onChange, onClose, onOpen, onReorder, onI
         <Aperture size={18} strokeWidth={1.7} />
         <span>PhotoAllIsAI</span>
       </div>
-      <AppTabs active={active} openTabs={openTabs} onChange={onChange} onClose={onClose} onOpen={onOpen} onReorder={onReorder} />
+      <AppTabs active={active} openTabs={openTabs} locked={tabsLocked} onChange={onChange} onClose={onClose} onOpen={onOpen} onReorder={onReorder} />
       <div className="header-actions">
         <label className="search-trigger">
           <Search size={14} />
@@ -8357,7 +8359,16 @@ export function App(): React.JSX.Element {
     const other = side === 'left' ? 'right' : 'left';
     return { ...current, [other]: current[other].filter((item) => item !== panel), [side]: [...current[side].filter((item) => item !== panel), panel], [side === 'left' ? 'activeLeft' : 'activeRight']: panel };
   });
-  const [activeTab, setActiveTab] = useState<WorkspaceTab>('library');
+  const [activeTab, updateActiveTab] = useState<WorkspaceTab>('library');
+  const [videoExportBusy, setVideoExportBusy] = useState(false);
+  const videoExportBusyRef = useRef(false);
+  const setVideoExportState = useCallback((busy: boolean) => {
+    videoExportBusyRef.current = busy;
+    setVideoExportBusy(busy);
+  }, []);
+  const setActiveTab = useCallback((tab: React.SetStateAction<WorkspaceTab>) => {
+    if (!videoExportBusyRef.current) updateActiveTab(tab);
+  }, []);
   const [openTabs, setOpenTabs] = useState<WorkspaceTab[]>(['library']);
   const [workspaceLayout, setWorkspaceLayout] = useState<WorkspaceLayoutNode>(() => {
     try {
@@ -9201,13 +9212,14 @@ export function App(): React.JSX.Element {
   };
 
   const openWorkspaceTab = useCallback((tab: WorkspaceTab) => {
-    if (tab === 'viewer') return;
+    if (tab === 'viewer' || videoExportBusyRef.current) return;
     setOpenTabs((current) => current.includes(tab) ? current : [...current, tab]);
     setActiveTab(tab);
-  }, []);
+  }, [setActiveTab]);
 
   useEffect(() => {
     const openEditor = (event: Event) => {
+      if (videoExportBusyRef.current) return;
       const photo = viewerPhotoRef.current;
       if (!photo || photo.id !== (event as CustomEvent<string>).detail || photo.temporary) return;
       setEditorAsset(photo);
@@ -9220,6 +9232,7 @@ export function App(): React.JSX.Element {
   }, [openWorkspaceTab]);
 
   const reorderWorkspaceTabs = useCallback((source: WorkspaceTab, targetIndex: number) => {
+    if (videoExportBusyRef.current) return;
     setOpenTabs((current) => {
       const from = current.indexOf(source);
       if (from < 0) return current;
@@ -9233,7 +9246,7 @@ export function App(): React.JSX.Element {
   }, []);
 
   const closeWorkspaceTab = useCallback((tab: WorkspaceTab) => {
-    if (tab === 'library') return;
+    if (tab === 'library' || videoExportBusyRef.current) return;
     setOpenTabs((current) => current.filter((item) => item !== tab));
     setActiveTab((current) => current === tab ? 'library' : current);
     setWorkspaceLayout((current) => {
@@ -9242,7 +9255,7 @@ export function App(): React.JSX.Element {
     });
     if (tab === 'settings') setSettingsSection('models');
     if (tab === 'video-editor') { setEditorAsset(null); window.localStorage.removeItem('photoallisai.video-editor.active-asset'); }
-  }, []);
+  }, [setActiveTab]);
 
   useEffect(() => {
     const unsubscribe = window.desktopApi.onMenuCommand((command) => {
@@ -9303,7 +9316,7 @@ export function App(): React.JSX.Element {
     };
     window.addEventListener('keydown', handleWorkspaceShortcut);
     return () => window.removeEventListener('keydown', handleWorkspaceShortcut);
-  }, [activeTab, closeViewer, closeWorkspaceTab, openTabs, viewerPhoto, viewerPreloading, quickPhoto]);
+  }, [activeTab, closeViewer, closeWorkspaceTab, openTabs, setActiveTab, viewerPhoto, viewerPreloading, quickPhoto]);
 
   const loadMoreCatalog = useCallback(async () => {
     if (!nextCursor || loadingMore || catalogRefreshInFlight.current || catalogPagePending.current) return;
@@ -9818,7 +9831,7 @@ export function App(): React.JSX.Element {
     return <GlobalAiPanel onOpenBatch={() => openWorkspaceTab('batch')} photo={globalFocusPhoto} selectedIds={contextSelectedIds} isDemo={isDemo} workspaceTab={activeTab} onOpenTemplates={() => openWorkspaceTab('templates')} onAddAssetsToWorkflow={addAssetsToWorkflow} onAddAssetsAsReferences={addAssetsAsReferences} currentWorkflowItemId={currentWorkflowItemId && (workflowAssetIds.includes(currentWorkflowItemId) || workflowPromptItems.some((item) => item.id === currentWorkflowItemId)) ? currentWorkflowItemId : null} referenceNotice={referenceNotice} workflowAssetIds={workflowAssetIds} tasks={globalTasks} workflowRules={workflowRules} onWorkflowRulesChange={setWorkflowRules} workflowTemplateId={workflowTemplateId} onWorkflowTemplateChange={setWorkflowTemplateId} />;
   };
   const renderWorkspaceTab = (tab: WorkspaceTab): React.ReactNode => {
-    if (tab === 'video-editor') return <VideoEditor key={editorAsset?.id ?? 'empty'} initialAsset={editorAsset} onClose={() => setActiveTab('library')} />;
+    if (tab === 'video-editor') return <VideoEditor key={editorAsset?.id ?? 'empty'} initialAsset={editorAsset} onClose={() => setActiveTab('library')} onExportStateChange={setVideoExportState} />;
     if (tab === 'library') return !catalogReady
       ? <main className="workspace-loading" role="status"><LoaderCircle size={14} className="loading-spinner" /><span>正在读取图库</span></main>
       : catalogLoadError ? <main className="workspace-loading" role="alert"><span>图库读取失败：{catalogLoadError}</span><button type="button" className="primary-action compact" onClick={() => void refreshCatalog()}>重试</button></main>
@@ -9870,7 +9883,7 @@ export function App(): React.JSX.Element {
   };
   const handleWorkspaceTabDrop = (event: React.DragEvent<HTMLElement>, targetTab: WorkspaceTab) => {
     const tab = event.dataTransfer.getData('application/x-photoallisai-workspace-tab') as WorkspaceTab;
-    if (!tab || !openTabs.includes(tab)) { setWorkspaceDropTarget(null); return; }
+    if (!tab || !openTabs.includes(tab) || videoExportBusyRef.current) { setWorkspaceDropTarget(null); return; }
     event.preventDefault();
     const bounds = event.currentTarget.getBoundingClientRect();
     const x = (event.clientX - bounds.left) / Math.max(1, bounds.width);
@@ -9897,7 +9910,7 @@ export function App(): React.JSX.Element {
     });
   };
   const handleWorkspaceTabDragOver = (event: React.DragEvent<HTMLElement>, targetTab: WorkspaceTab) => {
-    if (!event.dataTransfer.types.includes('application/x-photoallisai-workspace-tab')) return;
+    if (videoExportBusyRef.current || !event.dataTransfer.types.includes('application/x-photoallisai-workspace-tab')) return;
     event.preventDefault();
     const bounds = event.currentTarget.getBoundingClientRect();
     const x = (event.clientX - bounds.left) / Math.max(1, bounds.width);
@@ -9923,7 +9936,7 @@ export function App(): React.JSX.Element {
       const target = event.target instanceof Element ? event.target.closest<HTMLElement>('[data-folder-id]')?.dataset.folderId ?? null : null;
       if (paths.length) void importExternalMedia(paths, target ?? selectedFolderId);
     }}>
-      <AppHeader active={activeTab} openTabs={openTabs} onChange={setActiveTab} onClose={closeWorkspaceTab} onOpen={openWorkspaceTab} onReorder={reorderWorkspaceTabs} onImport={() => void importFolders()} search={searchDraft} onSearchChange={setSearchDraft} />
+      <AppHeader active={activeTab} openTabs={openTabs} tabsLocked={videoExportBusy} onChange={setActiveTab} onClose={closeWorkspaceTab} onOpen={openWorkspaceTab} onReorder={reorderWorkspaceTabs} onImport={() => void importFolders()} search={searchDraft} onSearchChange={setSearchDraft} />
       {!sessionReady ? <main className="workspace-loading" role="status"><LoaderCircle size={14} className="loading-spinner" /><span>正在恢复工作区</span></main>
         : <div className="global-workspace-shell" style={{ gridTemplateColumns: `${panelVisibility.left ? globalLayout.leftWidth : 0}px ${panelVisibility.left ? 5 : 0}px minmax(0, 1fr) ${panelVisibility.right ? 5 : 0}px ${panelVisibility.right ? globalLayout.rightWidth : 0}px` }}>
               <div className="workspace-side-panel dock-panel-shell" hidden={!panelVisibility.left}>

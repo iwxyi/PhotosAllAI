@@ -1,14 +1,15 @@
-type Measurement = { calls: number; elapsedMs: number; cpuMs: number };
+type Measurement = { calls: number; elapsedMs: number; cpuMs: number; maxMs: number };
 
 const enabled = process.env.PHOTOALLISAI_WATCH_PROFILE === '1';
 const measurements = new Map<string, Measurement>();
 
 export function recordCatalogSync(label: string, elapsedMs: number, cpuMs = 0): void {
   if (!enabled) return;
-  const entry = measurements.get(label) ?? { calls: 0, elapsedMs: 0, cpuMs: 0 };
+  const entry = measurements.get(label) ?? { calls: 0, elapsedMs: 0, cpuMs: 0, maxMs: 0 };
   entry.calls += 1;
   entry.elapsedMs += elapsedMs;
   entry.cpuMs += cpuMs;
+  entry.maxMs = Math.max(entry.maxMs, elapsedMs);
   measurements.set(label, entry);
 }
 

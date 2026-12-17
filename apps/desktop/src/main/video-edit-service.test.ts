@@ -29,8 +29,8 @@ async function videoPacketHashes(filePath: string): Promise<string[]> {
   return (JSON.parse(stdout) as { packets: Array<{ data_hash: string }> }).packets.map((packet) => packet.data_hash);
 }
 
-async function videoFrameHashes(filePath: string): Promise<string[]> {
-  const { stdout } = await run(ffmpeg, ['-v', 'error', '-i', filePath, '-t', '1', '-map', '0:v:0', '-f', 'framemd5', '-']);
+async function videoFrameHashes(filePath: string, start = 0): Promise<string[]> {
+  const { stdout } = await run(ffmpeg, ['-v', 'error', '-ss', String(start), '-i', filePath, '-t', '1', '-map', '0:v:0', '-f', 'framemd5', '-']);
   return stdout.split('\n').filter((line) => line && !line.startsWith('#')).map((line) => line.split(',').at(-1)!.trim());
 }
 
@@ -171,6 +171,10 @@ describe('video edit export', () => {
     const before = await digest(first);
     const result = await exportVideoEdit({ mode: 'replace', segments: [{ assetId: 'first', start: .5, end: 1.5, crop: fullCrop }] }, () => first, first);
     expect(await digest(first)).not.toBe(before);
+    const { stdout } = await run(ffprobe, ['-v', 'error', '-show_entries', 'format=format_name:stream=codec_name', '-of', 'json', first]);
+    const metadata = JSON.parse(stdout) as { format: { format_name: string }; streams: Array<{ codec_name: string }> };
+    expect(metadata.format.format_name.split(',')).toContain('mp4');
+    expect(metadata.streams.map((stream) => stream.codec_name)).toEqual(['h264', 'aac']);
     expect((await inspect(first)).duration).toBeGreaterThan(.9);
     expect((await stat(first)).size).toBeGreaterThan(0);
     expect(result.backupPath).toContain('.photoallisai-backups');
@@ -179,14 +183,58 @@ describe('video edit export', () => {
     expect(await digest(first)).toBe(before);
   }, 60_000);
 
-  it('replaces a single cropped MP4 at the cropped dimensions', async () => {
-    const result = path.join(directory, 'replace-crop.mp4');
+  it.each(['mp4', 'mov', 'm4v'])('replaces a single cropped %s at the cropped dimensions', async (extension) => {
+    const result = path.join(directory, `replace-crop.${extension}`);
     await copyFile(first, result);
     const exported = await exportVideoEdit({ mode: 'replace', encoding: 'h264', segments: [
       { assetId: 'result', start: 0, end: 1, crop: { x: .25, y: .25, width: .5, height: .5 } }
     ] }, () => result, result);
     expect(await inspect(result)).toMatchObject({ width: 160, height: 90 });
     expect(exported.backupPath).toBeTruthy();
+  }, 60_000);
+
+  it('copies a compatible time trim for both new output and replacement', async () => {
+    const source = path.join(directory, 'no-reordered-frames.mp4');
+    await run(ffmpeg, ['-v', 'error', '-i', first, '-c:v', 'libx264', '-bf', '0', '-c:a', 'copy', source]);
+    const sourcePackets = await videoPacketHashes(source);
+    const sourceHash = await digest(source);
+    // The interior cut is not a keyframe, but the two ranges form one continuous trim.
+    const segments = [
+      { assetId: 'source', start: 0, end: .4, crop: fullCrop },
+      { assetId: 'source', start: .4, end: 1, crop: fullCrop },
+    ];
+    const output = path.join(directory, 'direct-trim.mp4');
+    await exportVideoEdit({ mode: 'new', encoding: 'h264', canvasAspect: 16 / 9, segments }, () => source, output);
+    const replacement = await exportVideoEdit({ mode: 'replace', segments }, () => source, source);
+    const expectedPackets = sourcePackets.slice(0, 15);
+    expect(expectedPackets).toHaveLength(15);
+    expect(await videoPacketHashes(output)).toEqual(expectedPackets);
+    expect(await videoPacketHashes(source)).toEqual(expectedPackets);
+    expect(await digest(replacement.backupPath!)).toBe(sourceHash);
+  }, 60_000);
+
+  it('copies compatible clips from different sources when joining them', async () => {
+    const files = new Map<string, string>();
+    for (const color of ['red', 'blue']) {
+      const source = path.join(directory, `${color}.mp4`);
+      await run(ffmpeg, ['-v', 'error', '-f', 'lavfi', '-i', `color=${color}:size=320x180:rate=15:duration=2`,
+        '-c:v', 'libx264', '-bf', '0', '-g', '15', '-sc_threshold', '0', source]);
+      files.set(color, source);
+    }
+    const result = path.join(directory, 'joined-compatible.mp4');
+    await exportVideoEdit({ mode: 'new', encoding: 'h264', segments: [
+      { assetId: 'red', start: 0, end: 1, crop: fullCrop },
+      { assetId: 'blue', start: 1, end: 2, crop: fullCrop },
+    ] }, (id) => files.get(id) ?? null, result);
+    const red = await videoPacketHashes(files.get('red')!);
+    const blue = await videoPacketHashes(files.get('blue')!);
+    const packets = await videoPacketHashes(result);
+    expect(packets).toHaveLength(30);
+    // FFmpeg may add codec parameter sets to the first packet of each part during remuxing.
+    expect(packets.slice(1, 15)).toEqual(red.slice(1, 15));
+    expect(packets.slice(16)).toEqual(blue.slice(16, 30));
+    expect(await videoFrameHashes(result)).toEqual(await videoFrameHashes(files.get('red')!));
+    expect(await videoFrameHashes(result, 1)).toEqual(await videoFrameHashes(files.get('blue')!, 1));
   }, 60_000);
 
   it('exports a still image at its chosen duration', async () => {

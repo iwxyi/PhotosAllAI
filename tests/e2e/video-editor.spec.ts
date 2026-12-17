@@ -36,6 +36,62 @@ test('opens the video editor from the viewer and lays out appended clips on the 
     await expect(page.getByRole('main', { name: '视频编辑' })).toBeVisible();
     await expect(page.locator('.video-editor-clip')).toHaveCount(1);
     await expect(page.locator('.video-editor-frame video')).toHaveJSProperty('readyState', 4);
+    await test.step('keeps playback running during new export while protecting edits and closing', async () => {
+      const releaseDialog = 'releaseVideoEditorTestDialog';
+      const started = app.waitForEvent('console', { predicate: (message) => message.text() === 'video-editor test export is pending' });
+      await app.evaluate(({ dialog }, releaseEvent) => {
+        const original = dialog.showSaveDialog;
+        dialog.showSaveDialog = () => new Promise<Electron.SaveDialogReturnValue>((resolve) => {
+          process.once(releaseEvent, (filePath: string) => {
+            dialog.showSaveDialog = original;
+            resolve({ canceled: false, filePath });
+          });
+          console.log('video-editor test export is pending');
+        });
+      }, releaseDialog);
+      const video = page.locator('.video-editor-frame video');
+      await video.evaluate((element) => { (element as HTMLVideoElement).playbackRate = .25; });
+      await page.getByRole('button', { name: '播放', exact: true }).click();
+      await page.getByRole('button', { name: '导出', exact: true }).click();
+      await started;
+      const closeTab = page.getByRole('button', { name: '关闭视频编辑标签页' });
+      const destination = path.join(directory, 'editor-export.mkv');
+      try {
+        await expect(page.locator('.video-editor-export-status')).toHaveText('正在导出视频…');
+        await expect(page.locator('.video-editor')).toHaveAttribute('inert', '');
+        await expect(closeTab).toBeDisabled();
+        const readTime = () => video.evaluate((element) => (element as HTMLVideoElement).currentTime);
+        const currentTime = await readTime();
+        await expect.poll(readTime).toBeGreaterThan(currentTime);
+        await page.keyboard.press('Delete');
+        await page.keyboard.press('ControlOrMeta+W');
+        await expect(page.locator('.video-editor-clip')).toHaveCount(1);
+        const closeNotices = await app.evaluate(({ app, BrowserWindow, dialog }) => {
+          let shown = 0;
+          const original = dialog.showMessageBox;
+          dialog.showMessageBox = async () => { shown += 1; return { response: 0, checkboxChecked: false }; };
+          try {
+            BrowserWindow.getAllWindows()[0]!.close();
+            app.quit();
+            return shown;
+          } finally {
+            dialog.showMessageBox = original;
+          }
+        });
+        expect(closeNotices).toBe(1);
+      } finally {
+        await app.evaluate((_electron, { event, file }) => { process.emit(event, file); }, { event: releaseDialog, file: destination });
+        await video.evaluate((element) => {
+          const player = element as HTMLVideoElement;
+          player.pause();
+          player.currentTime = 0;
+          player.playbackRate = 1;
+        });
+      }
+      await expect(page.locator('.video-editor-status')).toHaveText(`导出完成：${destination}`);
+      await expect(closeTab).toBeEnabled();
+      await expect(page.locator('.video-editor-export-status')).toHaveCount(0);
+    });
     await page.getByRole('button', { name: '导出选项' }).click();
     await expect(page.getByRole('menuitemradio', { name: '新增视频' })).toHaveAttribute('aria-checked', 'true');
     await expect(page.getByRole('menuitemradio', { name: '替换原视频' })).toBeEnabled();

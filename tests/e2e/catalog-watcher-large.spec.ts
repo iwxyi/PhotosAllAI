@@ -1094,30 +1094,47 @@ async function benchmarkColdMixed(temporary: string, matureLibrary: string, root
       deletionCold = noSnapshot();
     })();
     const gray = expect(row(deleted.id)).toHaveClass(/is-missing/, { timeout: 95_000 }).then(() => { grayAt = performance.now(); });
-    const switches: { folder: string; inputToCardMs: number | null; elapsedMs: number; written: number; cold: boolean }[] = [];
+    void gray.catch(() => undefined);
+    type Timing = { folder: string; atMs: number; scrollMs: number; inputDelayMs: number | null; inputToCardMs: number | null; elapsedMs: number; written: number; cold: boolean };
+    const switches: Timing[] = [];
     const progress: { atMs: number; written: number; sidebar: number }[] = [];
-    await page.evaluate(() => document.addEventListener('click', (event) => {
-      if (event.target instanceof Element && event.target.closest('.folder-row[data-folder-id]')) {
-        (window as Window & { coldMixedClickAt?: number }).coldMixedClickAt = performance.timeOrigin + event.timeStamp;
-      }
-    }, true));
+    await page.evaluate(() => {
+      type Probe = { input?: { id: string; time: number; handlerAt: number }; rendererStalls: { at: number; elapsed: number }[] };
+      const clock = { rendererStalls: [] } as Probe;
+      (window as Window & { mixedTiming?: Probe }).mixedTiming = clock;
+      document.addEventListener('click', (event) => {
+        const id = event.target instanceof Element && event.target.closest<HTMLElement>('.folder-row[data-folder-id]')?.dataset.folderId;
+        if (id) clock.input = { id, time: performance.timeOrigin + event.timeStamp, handlerAt: performance.timeOrigin + performance.now() };
+      }, true);
+      const watch = new PerformanceObserver((entries) => {
+        for (const entry of entries.getEntries()) clock.rendererStalls.push({ at: performance.timeOrigin + entry.startTime, elapsed: entry.duration });
+      });
+      if (PerformanceObserver.supportedEntryTypes.includes('longtask')) watch.observe({ type: 'longtask' });
+    });
+    const splitActions = process.env.PHOTOALLISAI_WATCH_SPLIT_CLICK !== '0';
     const pick = async (index: number) => {
       const node = browse[index]!;
       const sample = samples[index]!;
       const before = performance.now();
       const cold = noSnapshot();
       const diskCount = written;
-      await row(node.id).click();
+      const target = row(node.id);
+      if (splitActions) await target.scrollIntoViewIfNeeded();
+      const scrolled = performance.now();
+      await target.click();
       await page.waitForFunction(({ sample, prefix }) => [...document.querySelectorAll<HTMLElement>('.catalog-card')].some((card) =>
         card.getClientRects().length && (card.dataset.assetId === sample || prefix && card.querySelector('strong')?.textContent?.startsWith(prefix))),
       { sample, prefix: index === 1 ? prefix : '' }, { timeout: 15_000 });
       const after = performance.now();
-      const input = await page.evaluate(() => (window as Window & { coldMixedClickAt?: number }).coldMixedClickAt);
+      const input = await page.evaluate(() => (window as Window & { mixedTiming?: { input?: { id: string; time: number; handlerAt: number } } }).mixedTiming?.input);
+      const delivered = input?.id === node.id && input.time >= performance.timeOrigin + before;
       switches.push({ folder: path.basename(nodePath(node)), written: diskCount, cold,
-        elapsedMs: Math.round(after - before), inputToCardMs: input && input >= performance.timeOrigin + before ? Math.round(performance.timeOrigin + after - input) : null });
+        atMs: Math.round(before - started), elapsedMs: Math.round(after - before), scrollMs: Math.round(scrolled - before),
+        inputDelayMs: delivered ? Math.round(input.handlerAt - performance.timeOrigin - scrolled) : null,
+        inputToCardMs: delivered ? Math.round(performance.timeOrigin + after - input.handlerAt) : null });
     };
     const browsing = (async () => {
-      for (let step = 0; step < 18 && !writeEnd; step++) {
+      for (let step = 0; !writeEnd; step++) {
         if (step) await delay(1100);
         if (!writeEnd) await pick(step % browse.length);
       }
@@ -1159,12 +1176,22 @@ async function benchmarkColdMixed(temporary: string, matureLibrary: string, root
     await expect.poll(() => probe.prepare(nodesSql).all(), { timeout: 90_000 }).toEqual(after);
     await page.waitForFunction((expected) => expected.every(({ id, count }) =>
       document.querySelector(`[data-folder-id="${id}"] .row-count`)?.textContent === String(count)), viewCounts, { timeout: 90_000 });
+    await sidebar.getByRole('button', { name: `展开 ${removedName}`, exact: true }).click();
+    await page.waitForFunction((children) => children.every((id) => {
+      const entry = document.querySelector(`[data-folder-id="${id}"].is-missing`);
+      return entry?.querySelector('.row-count')?.textContent === '0';
+    }), deletedChildren.map(({ id }) => id), { timeout: 30_000 });
     const online = probe.prepare('SELECT count(*) AS count FROM assets WHERE removed_at IS NULL AND offline_at IS NULL');
     const exportRows = probe.prepare("SELECT count(*) AS count, count(DISTINCT path) AS distinct_paths FROM assets WHERE file_name LIKE '000-cold-mixed-%'");
     expect(online.get()!.count).toBe(originalCount - deleted.asset_count + total);
     expect(exportRows.get()).toMatchObject({ count: total, distinct_paths: total });
     expect((await Promise.all(outputs.map(({ file, image }) => stat(file).then(({ size }) => size === image.byteLength)))).every(Boolean)).toBe(true);
     expect(progress.filter(({ written }) => written < total).length).toBeGreaterThan(2);
+    const rendererStalls = await page.evaluate(() => (window as Window & { mixedTiming?: { rendererStalls: { at: number; elapsed: number }[] } }).mixedTiming?.rendererStalls ?? []);
+    const measurements = await app.evaluate(() => (globalThis as { readCatalogSyncMeasurements?: () => unknown }).readCatalogSyncMeasurements?.());
+    console.log(JSON.stringify({ mixedTiming: true, splitActions, measurements, rendererStalls: rendererStalls.map(({ at, elapsed }) => ({
+      atMs: Math.round(at - performance.timeOrigin - started), elapsedMs: Math.round(elapsed)
+    })) }));
     console.log(JSON.stringify({ coldMixed: true, trashMode, roots: rootCount, originalCount, destinations: destinations.length,
       deletedFolders: deletedChildren.length, deletedPhotos: deleted.asset_count, online: online.get()!.count,
       verifiedNodes: after.length, verifiedRootCounts: viewCounts.length, exported: total, indexed: matches(), firstWriteCold,
