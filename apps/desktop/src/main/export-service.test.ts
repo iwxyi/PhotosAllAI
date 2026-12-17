@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { ExportService, type ImageEncoder } from './export-service';
 
@@ -58,8 +58,10 @@ describe('generation result export', () => {
     const { service, destination } = await fixture();
     await writeFile(path.join(destination, 'PORTRAIT__ai__v0001__A1B2C3D4.jpg'), 'existing');
     const progress: { succeeded: number; failed: number; total: number }[] = [];
+    const published = vi.fn().mockResolvedValue(undefined);
     const report = await service.exportToDirectory([firstId, missingId, firstId], destination, undefined, undefined, undefined,
-      (snapshot) => progress.push(snapshot));
+      (snapshot) => progress.push(snapshot), published);
+    expect(published).toHaveBeenCalledExactlyOnceWith([path.join(await realpath(destination), 'PORTRAIT__ai__v0001__A1B2C3D4 (1).jpg')]);
     expect(progress.map((item) => [item.succeeded, item.failed, item.total])).toEqual([[0, 0, 2], [1, 0, 2], [1, 1, 2]]);
     expect(report).toMatchObject({ total: 2, succeeded: 1, failed: 1 });
     expect(report.files[0]?.fileName).toBe('PORTRAIT__ai__v0001__A1B2C3D4 (1).jpg');
@@ -191,7 +193,9 @@ describe('generation result export', () => {
       namingPattern: '{name}', createdAt: 0, updatedAt: 0
     };
 
-    const report = await service.exportToDirectory([firstId, secondId], destination, preset, controller.signal);
+    const published = vi.fn().mockResolvedValue(undefined);
+    const report = await service.exportToDirectory([firstId, secondId], destination, preset, controller.signal, undefined, undefined, published);
+    expect(published).toHaveBeenCalledExactlyOnceWith([path.join(await realpath(destination), 'PORTRAIT__ai__v0001__A1B2C3D4.png')]);
 
     expect(report).toMatchObject({ canceled: true, total: 2, succeeded: 1, failed: 0 });
     expect(invocation).toBe(2);

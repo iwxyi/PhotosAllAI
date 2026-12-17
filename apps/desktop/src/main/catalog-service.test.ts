@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { CatalogService, isSupportedImage } from './catalog-service';
+import { defaultWorkspaceSession } from './workspace-service';
 
 const temporaryDirectories: string[] = [];
 
@@ -20,6 +21,62 @@ afterEach(async () => {
 });
 
 describe('catalog image discovery', () => {
+  it('restores the last branch and opens it before folder counts are rebuilt', async () => {
+    const temporary = await createTemporaryDirectory();
+    const root = await realpath(temporary);
+    const tree = path.join(root, 'Library');
+    const nested = path.join(tree, '2026', 'December');
+    const other = path.join(root, 'Other');
+    await mkdir(nested, { recursive: true });
+    await mkdir(other);
+    await writeFile(path.join(nested, 'restored.jpg'), 'fixture');
+    await writeFile(path.join(other, 'another.jpg'), 'fixture');
+    const database = path.join(root, 'catalog.sqlite');
+    const previous = new CatalogService(database);
+    let selection: { id: string; albumRoot: string; asset: string };
+    let locations: ReturnType<CatalogService['folderLocationsForWorkspace']>;
+    try {
+      await previous.importFolders([tree, other]);
+      const leaf = previous.listFolders().find(({ name }) => name === 'December')!;
+      const photo = previous.listAssetPage({ folderId: leaf.id }).items[0]!;
+      selection = { id: leaf.id, albumRoot: leaf.rootId, asset: photo.id };
+      locations = previous.folderLocationsForWorkspace([leaf.id]);
+      expect(locations).toEqual([{ id: leaf.id, rootId: leaf.rootId, relativePath: path.join('2026', 'December') }]);
+    } finally { previous.close(); }
+    const writer = new DatabaseSync(database);
+    writer.exec('DELETE FROM folder_tree_snapshot; DELETE FROM folder_tree_snapshot_state;');
+    writer.close();
+
+    const catalog = new CatalogService(database);
+    try {
+      const { id, albumRoot, asset } = selection;
+      const selected = { ...defaultWorkspaceSession.library, selectedFolderId: id };
+      // Older sessions can initially lack both the path and a selected photo.
+      catalog.prepareFolderNavigation(selected);
+      expect(catalog.needsFolderNavigationForSelection([id])).toBe(true);
+      catalog.prepareFolderNavigation({ ...selected, selectedAssetId: asset });
+      expect(catalog.resolveFolderPath(id)).toBe(nested);
+      catalog.prepareFolderNavigation({ ...selected, folderLocations: locations });
+      const early = catalog.listFolderNavigation([], [id], false, false);
+      expect(early.stale).toBe(true);
+      expect(early.folders.map(({ name }) => name)).toEqual(['Library', 'Other', '2026', 'December']);
+      expect(early.folders.every(({ countsPending }) => countsPending)).toBe(true);
+      expect(catalog.needsFolderNavigationForSelection([id])).toBe(false);
+      expect(catalog.listAssetPage({ folderId: id }).items.map(({ fileName }) => fileName)).toEqual(['restored.jpg']);
+      const parent = early.folders.find(({ name }) => name === '2026')!;
+      expect(catalog.resolveFolderPath(parent.id)).toBe(path.dirname(nested));
+      const unchanged = new DatabaseSync(database, { readOnly: true });
+      try { expect(unchanged.prepare('SELECT count(*) AS count FROM folder_tree_snapshot').get()?.count).toBe(0); }
+      finally { unchanged.close(); }
+      await catalog.listFoldersInBackground();
+      const complete = catalog.listFolderNavigation([], [id], false, false);
+      expect(complete.stale).toBe(false);
+      expect(complete.folders.find((folder) => folder.id === albumRoot)).toMatchObject({ assetCount: 1, offlineCount: 0 });
+      expect(complete.folders.find((folder) => folder.id === id)).toMatchObject({ assetCount: 1 });
+      expect(complete.folders.some(({ countsPending }) => countsPending)).toBe(false);
+    } finally { catalog.close(); }
+  });
+
   it('reports background folder changes without refreshing the catalog for unchanged scans', async () => {
     const temporary = await createTemporaryDirectory();
     const directory = path.join(temporary, 'photos');
@@ -105,6 +162,40 @@ describe('catalog image discovery', () => {
       expect(catalog.listAssetPage({ assetIds: [rawId], mergeRawPairs: true }).items[0]?.id).toBe(rawId);
     } finally { catalog.close(); }
   });
+  it('retains RAW-only matches in old albums and does not merge ambiguous filenames', async () => {
+    const root = await createTemporaryDirectory();
+    const photos = path.join(root, 'photos');
+    await mkdir(photos);
+    for (const name of ['capture.JPG', 'capture.NEF', 'ambiguous.JPG', 'ambiguous.HEIC', 'ambiguous.CR3']) {
+      await writeFile(path.join(photos, name), 'fixture');
+    }
+    const catalog = new CatalogService(path.join(root, 'catalog.sqlite'));
+    try {
+      await catalog.importFolders([photos]);
+      const { items } = catalog.listAssetPage({ mergeRawPairs: true });
+      expect(items.map((item) => item.fileName).sort()).toEqual(['ambiguous.CR3', 'ambiguous.HEIC', 'ambiguous.JPG', 'capture.JPG']);
+      const jpeg = items.find((item) => item.fileName === 'capture.JPG')!;
+      const ambiguous = items.find((item) => item.fileName === 'ambiguous.JPG')!;
+      expect(catalog.listRawPairIds([ambiguous.id])).toEqual([ambiguous.id]);
+      const [raw] = catalog.listRawSourceIds([jpeg.id]);
+      const { id: albumId } = catalog.saveAlbum({ name: '成交' });
+      catalog.updateAlbumAssets({ albumId, assetIds: [raw!], mode: 'add' });
+      expect(catalog.listAssetPage({ albumId, mergeRawPairs: true }).items.map((asset) => asset.id)).toEqual([raw]);
+      catalog.updateTags({ assetIds: [raw!], addTags: ['交付'], removeTagIds: [] });
+      const tagId = catalog.listTags()[0]!.id;
+      expect(catalog.listAssetPage({ tagId, mergeRawPairs: true }).items.map((asset) => asset.id)).toEqual([raw]);
+      expect(catalog.listAssetPage({ formats: ['NEF'], mergeRawPairs: true }).items.map((asset) => asset.id)).toEqual([raw]);
+      expect(catalog.listAssetPage({ query: 'capture.NEF', mergeRawPairs: true }).items.map((asset) => asset.id)).toEqual([raw]);
+      expect(catalog.updateAlbumAssets({ albumId, assetIds: [jpeg.id], mode: 'add' }, true).assetCount).toBe(1);
+      expect(catalog.listAlbums(true)[0]?.assetCount).toBe(1);
+      expect(catalog.listAssetPage({ albumId, mergeRawPairs: true }).items.map((asset) => asset.id)).toEqual([jpeg.id]);
+      expect(catalog.updateMetadata({ assetIds: [jpeg.id], favorite: true, rating: 5 }, true)).toHaveLength(2);
+      expect(catalog.listSmartCollections(undefined, true).find((item) => item.id === 'favorites')?.assetCount).toBe(1);
+      expect(catalog.updateTags({ assetIds: [jpeg.id], addTags: ['交付'], removeTagIds: [] }, true)[0]?.assetCount).toBe(1);
+      expect(catalog.updateAlbumAssets({ albumId, assetIds: [jpeg.id], mode: 'remove' }, true).assetCount).toBe(0);
+    } finally { catalog.close(); }
+  });
+
   it('identifies same-directory HEIC/JPEG and MOV pairs as Live Photos', async () => {
     const root = await createTemporaryDirectory();
     const photos = path.join(root, 'photos');
@@ -1042,6 +1133,31 @@ describe('catalog image discovery', () => {
     } finally { catalog.close(); }
   });
 
+  it('browses committed files before metadata indexing and removes known unreadable images from the same folder', async () => {
+    const root = await createTemporaryDirectory();
+    const photos = path.join(root, '新相册');
+    await mkdir(photos);
+    await writeFile(path.join(photos, '普通照片.jpg'), 'file');
+    await writeFile(path.join(photos, '无法预览.jpg'), 'file');
+    const databasePath = path.join(root, 'catalog.sqlite');
+    const first = new CatalogService(databasePath, true);
+    await first.importFolders([photos]);
+    first.close();
+    const catalog = new CatalogService(databasePath, 'pending');
+    try {
+      const folder = (await catalog.listFoldersInBackground())[0]!;
+      expect(folder.assetCount).toBe(2);
+      expect(catalog.listFolderNavigation([], [folder.id], false, false).stale).toBe(false);
+      const rejected = catalog.listAssetPage({ folderId: folder.id }).items.find((asset) => asset.fileName === '无法预览.jpg')!;
+      catalog.saveExifDetails(rejected.id, { path: path.join(photos, rejected.fileName), sizeBytes: rejected.sizeBytes, modifiedAt: rejected.modifiedAt });
+      expect(catalog.listAssetPage({ folderId: folder.id }).items.map((asset) => asset.fileName)).toEqual(['普通照片.jpg']);
+      expect(catalog.listFolderNavigation([], [folder.id]).folders[0]?.assetCount).toBe(1);
+      catalog.saveDimensions(rejected.id, 20, 30);
+      expect(catalog.listAssetPage({ folderId: folder.id }).totalCount).toBe(2);
+      expect(catalog.listFolderNavigation([], [folder.id]).folders[0]?.assetCount).toBe(2);
+    } finally { catalog.close(); }
+  });
+
   it('reindexes a previously sized file after its source changes', async () => {
     const root = await createTemporaryDirectory();
     const photos = path.join(root, 'photos');
@@ -1209,6 +1325,59 @@ describe('catalog image discovery', () => {
       expect(catalog.listAssetPage({ folderId: folder!.id }).items[0]?.id).toBe(asset.id);
       expect(catalog.countUnindexedDimensions(folder!.id)).toBe(0);
       await expect(catalog.countUnindexedDimensionsInBackground(folder!.id)).resolves.toBe(0);
+    } finally { catalog.close(); }
+  });
+
+  it('discovers empty nested folders and retains their offline entries during fallback scans', async () => {
+    const root = await createTemporaryDirectory();
+    const original = path.join(root, 'photos');
+    await mkdir(original);
+    const pathOnDisk = await realpath(original);
+    const catalog = new CatalogService(path.join(root, 'catalog.sqlite'));
+    try {
+      await catalog.importFolders([pathOnDisk]);
+      const parent = catalog.listFolders().find((folder) => folder.isRoot)!;
+      const nested = path.join(pathOnDisk, 'new-parent', 'empty');
+      await mkdir(nested, { recursive: true });
+      await expect(catalog.synchronizeFolderInBackground(parent.id, {
+        signal: new AbortController().signal, checkpoint: async () => undefined
+      })).resolves.toBe(true);
+      expect(catalog.listFolders().map(({ name }) => name)).toEqual(['photos', 'new-parent', 'empty']);
+
+      const moved = path.join(pathOnDisk, 'new-parent', 'renamed');
+      await rename(nested, moved);
+      expect(catalog.prioritizeExternalFolderRenames(pathOnDisk, ['new-parent/renamed', 'new-parent/empty']))
+        .toEqual(['new-parent/empty', 'new-parent/renamed']);
+      await catalog.synchronizeImportedRoot(pathOnDisk);
+      expect(catalog.listFolders().map(({ name }) => name)).toEqual(['photos', 'new-parent', 'empty', 'renamed']);
+      const parentDirectory = catalog.listFolders().find(({ name }) => name === 'new-parent')!;
+      expect(catalog.listFolderNavigation([parent.id, parentDirectory.id], []).folders.find(({ name }) => name === 'empty')?.missing).toBe(true);
+      await mkdir(nested);
+      await catalog.synchronizeImportedRoot(pathOnDisk);
+      expect(catalog.listFolderNavigation([parent.id, parentDirectory.id], []).folders.find(({ name }) => name === 'empty')?.missing).toBeUndefined();
+    } finally { catalog.close(); }
+  });
+
+  it('marks a missing subtree during a repair scan even after its files were individually taken offline', async () => {
+    const root = await createTemporaryDirectory();
+    const photos = path.join(root, 'photos');
+    const branch = path.join(photos, 'branch');
+    const leaf = path.join(branch, 'leaf');
+    await mkdir(leaf, { recursive: true });
+    const file = path.join(leaf, 'photo.jpg');
+    await writeFile(file, 'image');
+    const realPhotos = await realpath(photos);
+    const catalog = new CatalogService(path.join(root, 'catalog.sqlite'));
+    try {
+      await catalog.importFolders([realPhotos]);
+      const parent = catalog.listFolders().find((folder) => folder.isRoot)!;
+      await rm(file);
+      await catalog.synchronizeImportedFile(realPhotos, 'branch/leaf/photo.jpg');
+      expect(catalog.listFolderNavigation([parent.id], []).folders.find(({ name }) => name === 'branch')?.missing).toBeUndefined();
+      await rm(branch, { recursive: true });
+      await catalog.synchronizeImportedRoot(realPhotos);
+      const missing = catalog.listFolderNavigation([parent.id], []).folders.find(({ name }) => name === 'branch');
+      expect(missing).toMatchObject({ missing: true, offlineCount: 1 });
     } finally { catalog.close(); }
   });
 

@@ -8,7 +8,7 @@ const source = process.env.PHOTOALLISAI_RAW_PORTRAIT_TEST_FILE;
 
 test.skip(!source, 'Set PHOTOALLISAI_RAW_PORTRAIT_TEST_FILE to a portrait RAW file');
 
-test('RAW gallery frame uses indexed orientation before thumbnail decoding', async () => {
+test('RAW gallery uses portrait geometry after its dimensions are indexed', async () => {
   test.setTimeout(120_000);
   const root = await mkdtemp(path.join(tmpdir(), 'photoallisai-raw-layout-'));
   const userData = path.join(root, 'user-data');
@@ -25,14 +25,14 @@ test('RAW gallery frame uses indexed orientation before thumbnail decoding', asy
     const page = await app.firstWindow();
     const card = page.locator('.catalog-grid .catalog-card').first();
     await expect(card).toBeVisible();
-    const asset = await page.evaluate(async () => (await window.desktopApi.listCatalogAssetPage({ limit: 10 })).items[0]);
-    expect(asset?.width).toBeGreaterThan(0);
-    expect(asset?.height).toBeGreaterThan(asset!.width!);
-    const frameRatio = await card.locator('.catalog-card-image').evaluate((element) => {
+    await expect.poll(() => page.evaluate(async () => {
+      const asset = (await window.desktopApi.listCatalogAssetPage({ limit: 10 })).items[0];
+      return (asset?.width ?? 0) > 0 && (asset?.height ?? 0) > asset!.width!;
+    })).toBe(true);
+    await expect.poll(() => card.locator('.catalog-card-image').evaluate((element) => {
       const rect = element.getBoundingClientRect();
       return rect.width / rect.height;
-    });
-    expect(frameRatio).toBeLessThan(1);
+    })).toBeLessThan(1);
     const image = card.locator('img:not(.catalog-image-previous)');
     await expect(image).toHaveClass(/is-ready/);
     expect(await image.evaluate((element: HTMLImageElement) => element.naturalHeight)).toBeGreaterThan(await image.evaluate((element: HTMLImageElement) => element.naturalWidth));

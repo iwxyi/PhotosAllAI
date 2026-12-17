@@ -107,7 +107,7 @@ export class FileOperationService {
   readonly #fileSystem: FileSystemPort;
   readonly #systemTrash: SystemTrashPort | null;
   readonly #platform: NodeJS.Platform;
-  readonly #catalog: Pick<CatalogService, 'resolveFolderLocation' | 'prepareFolderAssetChanges'> | null;
+  readonly #catalog: Pick<CatalogService, 'resolveFolderLocation' | 'prepareFolderAssetChanges' | 'listRawPairIds'> | null;
   #pending: Promise<void> = Promise.resolve();
   #companionDirectoryCache: { directory: string; mtimeMs: number; ctimeMs: number; entries: Map<string, string[]> } | null = null;
 
@@ -116,7 +116,8 @@ export class FileOperationService {
     fileSystem: FileSystemPort = nodeFileSystem,
     systemTrash: SystemTrashPort | null = null,
     platform: NodeJS.Platform = process.platform,
-    catalog: Pick<CatalogService, 'resolveFolderLocation' | 'prepareFolderAssetChanges'> | null = null
+    catalog: Pick<CatalogService, 'resolveFolderLocation' | 'prepareFolderAssetChanges' | 'listRawPairIds'> | null = null,
+    private readonly beginEdit?: (paths: string[]) => () => void
   ) {
     this.#database = new DatabaseSync(databasePath);
     this.#database.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
@@ -132,14 +133,26 @@ export class FileOperationService {
     this.#database.close();
   }
 
+  async #withEdit<T>(assetIds: readonly string[], task: () => Promise<T>, targetFolderId?: string): Promise<T> {
+    if (!this.beginEdit) return task();
+    const lookup = this.#database.prepare('SELECT path FROM assets WHERE id = ? AND removed_at IS NULL');
+    const paths = assetIds.flatMap((id) => {
+      const row = lookup.get(id) as { path: string } | undefined;
+      return row ? [row.path] : [];
+    });
+    if (targetFolderId) paths.push(this.#resolveTargetFolder(targetFolderId).path);
+    const release = this.beginEdit(paths);
+    try { return await task(); } finally { release(); }
+  }
+
   async move(rawInput: MoveCatalogAssetsInput): Promise<MoveCatalogAssetsReport> {
     const input = moveCatalogAssetsInputSchema.parse(rawInput);
-    return this.#serialize(() => this.#executeMove(input));
+    return this.#serialize(() => this.#withEdit(input.assetIds, () => this.#executeMove(input), input.targetFolderId));
   }
 
   async copy(rawInput: CopyCatalogAssetsInput): Promise<CopyCatalogAssetsReport> {
     const input = copyCatalogAssetsInputSchema.parse(rawInput);
-    return this.#serialize(() => this.#executeCopy(input));
+    return this.#serialize(() => this.#withEdit(input.assetIds, () => this.#executeCopy(input), input.targetFolderId));
   }
 
   async previewCompanions(assetIds: string[]): Promise<CatalogCompanionPreview> {
@@ -152,12 +165,18 @@ export class FileOperationService {
 
   async rename(rawInput: RenameCatalogAssetInput): Promise<RenameCatalogAssetReport> {
     const input = renameCatalogAssetInputSchema.parse(rawInput);
-    return this.#serialize(() => this.#executeRename(input));
+    return this.#serialize(() => this.#withEdit([input.assetId], () => this.#executeRename(input)));
   }
 
   async renameMany(rawInput: RenameCatalogAssetsInput): Promise<RenameCatalogAssetsReport> {
     const input = renameCatalogAssetsInputSchema.parse(rawInput);
-    return this.#serialize(async () => {
+    return this.#serialize(() => this.#withEdit(input.items.map(({ assetId }) => assetId), async () => {
+      const claimed = new Map<string, string>();
+      for (const item of input.items) {
+        const ids = this.#operationAssetIds({ assetIds: [item.assetId], mergeRawPairs: item.mergeRawPairs });
+        if (ids.some((id) => claimed.has(id) && claimed.get(id) !== item.assetId)) throw new Error('DUPLICATE_ASSET_ID');
+        ids.forEach((id) => claimed.set(id, item.assetId));
+      }
       const reports: RenameCatalogAssetReport[] = [];
       for (const item of input.items) reports.push(await this.#executeRename(item));
       return renameCatalogAssetsReportSchema.parse({
@@ -166,22 +185,26 @@ export class FileOperationService {
         failed: reports.filter((report) => report.status !== 'completed').length,
         reports
       });
-    });
+    }));
   }
 
   async removeFromCatalog(rawInput: CatalogAssetRemovalInput): Promise<CatalogAssetRemovalReport> {
     const input = catalogAssetRemovalInputSchema.parse(rawInput);
-    return this.#serialize(() => this.#executeRemoval(input, 'remove'));
+    return this.#serialize(() => this.#withEdit(input.assetIds, () => this.#executeRemoval(input, 'remove')));
   }
 
   async moveToSystemTrash(rawInput: CatalogAssetRemovalInput): Promise<CatalogAssetRemovalReport> {
     const input = catalogAssetRemovalInputSchema.parse(rawInput);
-    return this.#serialize(() => this.#executeRemoval(input, 'trash'));
+    return this.#serialize(() => this.#withEdit(input.assetIds, () => this.#executeRemoval(input, 'trash')));
   }
 
   async undo(rawInput: UndoFileOperationInput): Promise<UndoFileOperationReport> {
     const input = undoFileOperationInputSchema.parse(rawInput);
-    return this.#serialize(() => this.#executeUndo(input.operationId));
+    return this.#serialize(async () => {
+      const paths = this.#readOperationItems(input.operationId).flatMap((item) => [item.sourcePath, item.destinationPath]);
+      const release = this.beginEdit?.(paths);
+      try { return await this.#executeUndo(input.operationId); } finally { release?.(); }
+    });
   }
 
   getUndoAssetIds(operationId: string): string[] {
@@ -618,8 +641,10 @@ export class FileOperationService {
     const operationId = randomUUID();
     let items: PlannedItem[] = [];
     const completed: PlannedItem[] = [];
+    let release: (() => void) | undefined;
     try {
       items = await this.#plan(operationId, input);
+      release = this.beginEdit?.(items.filter((item) => !item.skipped).flatMap((item) => [item.sourcePath, item.destinationPath]));
       this.#database.prepare('UPDATE file_operations SET status = ? WHERE id = ?').run('executing', operationId);
       for (const item of items) {
         if (item.skipped) continue;
@@ -651,15 +676,17 @@ export class FileOperationService {
         UPDATE file_operations SET status = ?, completed_at = ?, error_code = ? WHERE id = ?
       `).run(rolledBack ? 'failed' : 'compensation_failed', Date.now(), code, operationId);
       return this.#report(operationId, items, 'failed', rolledBack, code);
-    }
+    } finally { release?.(); }
   }
 
   async #executeCopy(input: CopyCatalogAssetsInput): Promise<CopyCatalogAssetsReport> {
     const operationId = randomUUID();
     let items: PlannedItem[] = [];
     const completed: PlannedItem[] = [];
+    let release: (() => void) | undefined;
     try {
       items = await this.#planCopy(operationId, input);
+      release = this.beginEdit?.(items.filter((item) => !item.skipped).flatMap((item) => [item.sourcePath, item.destinationPath]));
       this.#database.prepare('UPDATE file_operations SET status = ? WHERE id = ?').run('executing', operationId);
       for (const item of items) {
         this.#setItemStatus(item.id, 'copying', null);
@@ -693,52 +720,47 @@ export class FileOperationService {
         UPDATE file_operations SET status = ?, completed_at = ?, error_code = ? WHERE id = ?
       `).run(rolledBack ? 'failed' : 'compensation_failed', Date.now(), code, operationId);
       return this.#copyReport(operationId, items, 'failed', rolledBack, code);
-    }
+    } finally { release?.(); }
   }
 
   async #executeRename(input: RenameCatalogAssetInput): Promise<RenameCatalogAssetReport> {
     const operationId = randomUUID();
-    let item: PlannedItem | null = null;
-    let completed = false;
+    const { items, release } = await this.#planRename(operationId, input);
+    const primary = items[0]!;
+    const completed: PlannedItem[] = [];
+    let failure: string | null = null;
+    let rolledBack = false;
     try {
-      item = await this.#planRename(operationId, input);
       this.#database.prepare('UPDATE file_operations SET status = ? WHERE id = ?').run('executing', operationId);
-      this.#setItemStatus(item.id, 'moving', null);
-      await this.#moveRenameItem(item, false);
-      completed = true;
-      this.#setItemStatus(item.id, 'moved', null);
-      this.#commitCatalog(operationId, [item]);
-      return renameCatalogAssetReportSchema.parse({
-        operationId, status: 'completed', assetId: item.assetId,
-        previousFileName: item.previousFileName, fileName: item.fileName,
-        rolledBack: false, errorCode: null
-      });
-    } catch (error) {
-      const code = errorCode(error);
-      let rolledBack = true;
-      if (item) {
-        this.#database.prepare('UPDATE file_operations SET status = ?, error_code = ? WHERE id = ?')
-          .run('compensating', code, operationId);
-        if (completed) {
-          try {
-            await this.#moveRenameItem(item, true);
-            this.#setItemStatus(item.id, 'rolled_back', null);
-          } catch (compensationError) {
-            rolledBack = false;
-            this.#setItemStatus(item.id, 'compensation_failed', errorCode(compensationError));
-          }
-        }
-        this.#database.prepare(`
-          UPDATE file_operations SET status = ?, completed_at = ?, error_code = ? WHERE id = ?
-        `).run(rolledBack ? 'failed' : 'compensation_failed', Date.now(), code, operationId);
+      for (const item of items) {
+        this.#setItemStatus(item.id, 'moving', null);
+        await this.#moveRenameItem(item, false);
+        completed.push(item);
+        this.#setItemStatus(item.id, 'moved', null);
       }
-      if (!item) throw error;
-      return renameCatalogAssetReportSchema.parse({
-        operationId, status: 'failed', assetId: item.assetId,
-        previousFileName: item.previousFileName, fileName: item.fileName,
-        rolledBack, errorCode: code
-      });
-    }
+      this.#commitCatalog(operationId, items);
+    } catch (error) {
+      failure = errorCode(error);
+      rolledBack = true;
+      this.#database.prepare('UPDATE file_operations SET status = ?, error_code = ? WHERE id = ?')
+        .run('compensating', failure, operationId);
+      for (const item of completed.reverse()) {
+        try {
+          await this.#moveRenameItem(item, true);
+          this.#setItemStatus(item.id, 'rolled_back', null);
+        } catch (compensationError) {
+          rolledBack = false;
+          this.#setItemStatus(item.id, 'compensation_failed', errorCode(compensationError));
+        }
+      }
+      this.#database.prepare(`
+        UPDATE file_operations SET status = ?, completed_at = ?, error_code = ? WHERE id = ?
+      `).run(rolledBack ? 'failed' : 'compensation_failed', Date.now(), failure, operationId);
+    } finally { release?.(); }
+    return renameCatalogAssetReportSchema.parse({
+      operationId, status: failure ? 'failed' : 'completed', assetId: primary.assetId,
+      previousFileName: primary.previousFileName, fileName: primary.fileName, rolledBack, errorCode: failure
+    });
   }
 
   async #executeRemoval(
@@ -812,19 +834,32 @@ export class FileOperationService {
     });
   }
 
+  #operationAssetIds(input: { assetIds: string[]; mergeRawPairs?: boolean | undefined }): string[] {
+    if (new Set(input.assetIds).size !== input.assetIds.length) throw new Error('DUPLICATE_ASSET_ID');
+    return input.mergeRawPairs && this.#catalog ? this.#catalog.listRawPairIds(input.assetIds) : input.assetIds;
+  }
+
+  #operationAssets(assetIds: string[]): AssetLocationRow[] {
+    const rows: AssetLocationRow[] = [];
+    for (let offset = 0; offset < assetIds.length; offset += 500) {
+      const batch = assetIds.slice(offset, offset + 500);
+      const placeholders = batch.map(() => '?').join(', ');
+      rows.push(...this.#database.prepare(`
+        SELECT id, folder_id, path, file_name, size_bytes FROM assets
+        WHERE removed_at IS NULL AND id IN (${placeholders})
+      `).all(...batch) as AssetLocationRow[]);
+    }
+    if (rows.length !== assetIds.length) throw new Error('CATALOG_ASSET_SET_MISMATCH');
+    return rows;
+  }
+
   #planRemoval(
     operationId: string,
     input: CatalogAssetRemovalInput,
     kind: 'remove' | 'trash'
   ): PlannedItem[] {
-    const assetIds = [...new Set(input.assetIds)];
-    if (assetIds.length !== input.assetIds.length) throw new Error('DUPLICATE_ASSET_ID');
-    const placeholders = assetIds.map(() => '?').join(', ');
-    const rows = this.#database.prepare(`
-      SELECT id, folder_id, path, file_name, size_bytes FROM assets
-      WHERE removed_at IS NULL AND id IN (${placeholders})
-    `).all(...assetIds) as AssetLocationRow[];
-    if (rows.length !== assetIds.length) throw new Error('CATALOG_ASSET_SET_MISMATCH');
+    const assetIds = this.#operationAssetIds(input);
+    const rows = this.#operationAssets(assetIds);
     this.#assertNoActiveTasks(assetIds);
     const byId = new Map(rows.map((row) => [row.id, row]));
     const items = assetIds.map((assetId): PlannedItem => {
@@ -883,18 +918,13 @@ export class FileOperationService {
   }
 
   async #planCopy(operationId: string, input: CopyCatalogAssetsInput): Promise<PlannedItem[]> {
-    const assetIds = [...new Set(input.assetIds)];
-    if (assetIds.length !== input.assetIds.length) throw new Error('DUPLICATE_ASSET_ID');
+    const assetIds = this.#operationAssetIds(input);
     const target = this.#resolveTargetFolder(input.targetFolderId);
     const targetPath = await this.#fileSystem.realpath(target.path);
     if (!(await this.#fileSystem.stat(targetPath)).isDirectory()) throw new Error('TARGET_NOT_DIRECTORY');
-    const placeholders = assetIds.map(() => '?').join(', ');
-    const rows = this.#database.prepare(`
-      SELECT id, folder_id, path, file_name, size_bytes FROM assets
-      WHERE removed_at IS NULL AND id IN (${placeholders})
-    `).all(...assetIds) as AssetLocationRow[];
-    if (rows.length !== assetIds.length) throw new Error('CATALOG_ASSET_SET_MISMATCH');
-    const companions = input.includeCompanions ? await this.#findCompanions(assetIds) : [];
+    const rows = this.#operationAssets(assetIds);
+    const companions = input.includeCompanions
+      ? (await this.#findCompanions(assetIds)).filter((item) => !input.mergeRawPairs || item.kind === 'xmp') : [];
     const operationRows = [...rows, ...companions.flatMap((item) => item.asset ? [item.asset] : [])];
     const uniqueRows = [...new Map(operationRows.map((row) => [row.id, row])).values()];
     const reserved = new Set((await this.#fileSystem.readdir(targetPath)).map(normalizeFileName));
@@ -932,30 +962,65 @@ export class FileOperationService {
     return items;
   }
 
-  async #planRename(operationId: string, input: RenameCatalogAssetInput): Promise<PlannedItem> {
-    const asset = this.#database.prepare(`
-      SELECT id, folder_id, path, file_name, size_bytes FROM assets WHERE id = ? AND removed_at IS NULL
-    `).get(input.assetId) as AssetLocationRow | undefined;
-    if (!asset) throw new Error('CATALOG_ASSET_NOT_FOUND');
-    const fileName = validateRenamedFileName(input.fileName, asset.file_name);
-    if (fileName === asset.file_name) throw new Error('FILE_NAME_UNCHANGED');
-    const directory = await this.#fileSystem.realpath(path.dirname(asset.path));
+  async #planRename(operationId: string, input: RenameCatalogAssetInput): Promise<{ items: PlannedItem[]; release?: (() => void) | undefined }> {
+    const assetIds = this.#operationAssetIds({ assetIds: [input.assetId], mergeRawPairs: input.mergeRawPairs });
+    const lookup = this.#database.prepare('SELECT id, folder_id, path, file_name, size_bytes FROM assets WHERE id = ? AND removed_at IS NULL');
+    const assets = assetIds.map((id) => {
+      const asset = lookup.get(id) as AssetLocationRow | undefined;
+      if (!asset) throw new Error('CATALOG_ASSET_NOT_FOUND');
+      return asset;
+    });
+    const primary = assets[0]!;
+    const fileName = validateRenamedFileName(input.fileName, primary.file_name);
+    if (fileName === primary.file_name) throw new Error('FILE_NAME_UNCHANGED');
+    this.#assertNoActiveTasks(assetIds);
+    const directory = await this.#fileSystem.realpath(path.dirname(primary.path));
     const entries = await this.#fileSystem.readdir(directory);
-    if (entries.some((entry) => entry !== asset.file_name && normalizeFileName(entry) === normalizeFileName(fileName))) {
-      throw new Error('EEXIST');
+    const newStem = path.basename(fileName, path.extname(fileName));
+    const oldStem = normalizeFileName(path.basename(primary.file_name, path.extname(primary.file_name)));
+    const sidecars = assets.length > 1
+      ? entries.filter((name) => path.extname(name).toLowerCase() === '.xmp' && normalizeFileName(path.basename(name, path.extname(name))) === oldStem)
+      : [];
+    const sources = [
+      ...assets.map((asset) => ({ asset, catalogManaged: true })),
+      ...sidecars.map((name) => ({
+        asset: { id: primary.id, folder_id: primary.folder_id, path: path.join(directory, name), file_name: name, size_bytes: 0 },
+        catalogManaged: false
+      }))
+    ];
+    const occupied = new Map<string, string[]>();
+    for (const entry of entries) {
+      const key = normalizeFileName(entry);
+      const names = occupied.get(key) ?? [];
+      names.push(entry);
+      occupied.set(key, names);
     }
-    const itemId = randomUUID();
-    const item: PlannedItem = {
-      id: itemId, assetId: asset.id, sourcePath: asset.path,
-      destinationPath: path.join(directory, fileName),
-      temporaryPath: path.join(directory, `.photoallisai-${operationId}-${itemId}.tmp`),
-      sourceFolderId: asset.folder_id, destinationFolderId: asset.folder_id,
-      previousFileName: asset.file_name, fileName, sizeBytes: asset.size_bytes,
-      skipped: false, status: 'planned', resultAssetId: null
-    };
-    this.#assertDestinationPaths([item]);
-    this.#persistPlan(operationId, 'rename', asset.folder_id, [item]);
-    return item;
+    const destinations = new Set<string>();
+    const items = sources.flatMap(({ asset, catalogManaged }, index): PlannedItem[] => {
+      const nextName = index === 0 ? fileName : validateRenamedFileName(newStem + path.extname(asset.file_name), asset.file_name);
+      const key = normalizeFileName(nextName);
+      const occupants = occupied.get(key) ?? [];
+      if (destinations.has(key) || occupants.some((name) => name !== asset.file_name)) throw new Error('EEXIST');
+      destinations.add(key);
+      if (nextName === asset.file_name) return [];
+      const id = randomUUID();
+      return [{
+        id, assetId: asset.id, sourcePath: asset.path, destinationPath: path.join(directory, nextName),
+        temporaryPath: path.join(directory, `.photoallisai-${operationId}-${id}.tmp`),
+        sourceFolderId: asset.folder_id, destinationFolderId: asset.folder_id,
+        previousFileName: asset.file_name, fileName: nextName, sizeBytes: asset.size_bytes,
+        skipped: false, status: 'planned', resultAssetId: null, catalogManaged
+      } satisfies PlannedItem];
+    });
+    this.#assertDestinationPaths(items);
+    const release = this.beginEdit?.(items.flatMap((item) => [item.sourcePath, item.destinationPath]));
+    try {
+      this.#persistPlan(operationId, 'rename', primary.folder_id, items);
+      return { items, release };
+    } catch (error) {
+      release?.();
+      throw error;
+    }
   }
 
   #persistPlan(
@@ -990,20 +1055,15 @@ export class FileOperationService {
   }
 
   async #plan(operationId: string, input: MoveCatalogAssetsInput): Promise<PlannedItem[]> {
-    const assetIds = [...new Set(input.assetIds)];
-    if (assetIds.length !== input.assetIds.length) throw new Error('DUPLICATE_ASSET_ID');
+    const assetIds = this.#operationAssetIds(input);
     const target = this.#resolveTargetFolder(input.targetFolderId);
     const targetPath = await this.#fileSystem.realpath(target.path);
     const targetStats = await this.#fileSystem.stat(targetPath);
     if (!targetStats.isDirectory()) throw new Error('TARGET_NOT_DIRECTORY');
 
-    const placeholders = assetIds.map(() => '?').join(', ');
-    const rows = this.#database.prepare(`
-      SELECT id, folder_id, path, file_name, size_bytes FROM assets
-      WHERE removed_at IS NULL AND id IN (${placeholders})
-    `).all(...assetIds) as AssetLocationRow[];
-    if (rows.length !== assetIds.length) throw new Error('CATALOG_ASSET_SET_MISMATCH');
-    const companions = input.includeCompanions ? await this.#findCompanions(assetIds) : [];
+    const rows = this.#operationAssets(assetIds);
+    const companions = input.includeCompanions
+      ? (await this.#findCompanions(assetIds)).filter((item) => !input.mergeRawPairs || item.kind === 'xmp') : [];
     const operationRows = [...rows, ...companions.flatMap((item) => item.asset ? [item.asset] : [])];
     const uniqueRows = [...new Map(operationRows.map((row) => [row.id, row])).values()];
     const reserved = new Set((await this.#fileSystem.readdir(targetPath)).map(normalizeFileName));
@@ -1090,12 +1150,7 @@ export class FileOperationService {
 
   async #findCompanions(assetIds: string[]): Promise<CompanionFile[]> {
     if (assetIds.length === 0) return [];
-    const placeholders = assetIds.map(() => '?').join(', ');
-    const selected = this.#database.prepare(`
-      SELECT id, folder_id, path, file_name, size_bytes FROM assets
-      WHERE removed_at IS NULL AND id IN (${placeholders})
-    `).all(...assetIds) as AssetLocationRow[];
-    if (selected.length !== assetIds.length) throw new Error('CATALOG_ASSET_SET_MISMATCH');
+    const selected = this.#operationAssets(assetIds);
     const selectedPaths = new Set(selected.map((item) => item.path));
     const found = new Map<string, CompanionFile>();
     const entriesByDirectory = new Map<string, Map<string, string[]>>();

@@ -105,6 +105,27 @@ describe('safe catalog file moves', () => {
     });
   });
 
+  it('copies, moves and trashes a merged JPEG and RAW as one selection', async () => {
+    const context = await fixture(['capture.CR3', 'capture.JPG', 'capture.xmp', 'unrelated.NEF']);
+    const jpeg = context.catalog.listAssets().find((asset) => asset.fileName === 'capture.JPG')!;
+    const raw = context.catalog.listAssets().find((asset) => asset.fileName === 'capture.CR3')!;
+    const trashDirectory = path.join(context.root, 'trash');
+    await mkdir(trashDirectory);
+    const service = new FileOperationService(context.databasePath, undefined, {
+      trashItem: async (file) => rename(file, path.join(trashDirectory, path.basename(file)))
+    }, process.platform, context.catalog);
+    services.push(service);
+    expect(context.catalog.listRawSourceIds([jpeg.id, raw.id])).toEqual([raw.id, raw.id]);
+    const input = { assetIds: [jpeg.id], mergeRawPairs: true, targetFolderId: context.targetFolderId };
+    await expect(service.copy(input)).resolves.toMatchObject({ status: 'completed', copied: 2 });
+    expect((await readdir(context.target)).sort()).toEqual(['capture.CR3', 'capture.JPG']);
+    await expect(service.move(input)).resolves.toMatchObject({ status: 'completed', moved: 2 });
+    expect((await readdir(context.target)).sort()).toEqual(['capture (1).CR3', 'capture (1).JPG', 'capture.CR3', 'capture.JPG']);
+    await expect(service.moveToSystemTrash({ assetIds: [jpeg.id], mergeRawPairs: true })).resolves.toMatchObject({ status: 'completed', succeeded: 2 });
+    expect((await readdir(trashDirectory)).sort()).toEqual(['capture (1).CR3', 'capture (1).JPG']);
+    expect((await readdir(context.source)).sort()).toEqual(['capture.xmp', 'unrelated.NEF']);
+  });
+
   it('moves an opted-in RAW, JPEG, and XMP group in one recoverable operation', async () => {
     const context = await fixture(['capture.NEF', 'capture.jpg', 'capture.xmp']);
     const assets = context.catalog.listAssets();
@@ -767,6 +788,22 @@ describe('catalog copies and renames', () => {
     expect(report.status).toBe('completed');
     expect((await readdir(context.source)).filter((name) => normalizeForTest(name) === 'photo.jpg')).toEqual(['photo.jpg']);
     expect(context.catalog.resolveAssetFile(asset.id)?.fileName).toBe('photo.jpg');
+  });
+
+  it('renames a merged capture and its XMP together, then restores all names on undo', async () => {
+    const context = await fixture(['capture.NEF', 'capture.JPG', 'capture.xmp', 'taken.NEF']);
+    const service = new FileOperationService(context.databasePath, undefined, null, process.platform, context.catalog);
+    services.push(service);
+    const jpeg = context.catalog.listAssets().find((asset) => asset.fileName === 'capture.JPG')!;
+    const raw = context.catalog.listRawSourceIds([jpeg.id])[0]!;
+    await expect(service.rename({ assetId: jpeg.id, fileName: 'taken.JPG', mergeRawPairs: true })).rejects.toThrow('EEXIST');
+    expect(context.catalog.resolveAssetFile(jpeg.id)?.fileName).toBe('capture.JPG');
+    const result = await service.rename({ assetId: jpeg.id, fileName: 'renamed.JPG', mergeRawPairs: true });
+    expect(result.status).toBe('completed');
+    expect(context.catalog.resolveAssetFile(raw)?.fileName).toBe('renamed.NEF');
+    expect((await readdir(context.source)).sort()).toEqual(['renamed.JPG', 'renamed.NEF', 'renamed.xmp', 'taken.NEF']);
+    await expect(service.undo({ operationId: result.operationId })).resolves.toMatchObject({ status: 'completed', undone: 2 });
+    expect((await readdir(context.source)).sort()).toEqual(['capture.JPG', 'capture.NEF', 'capture.xmp', 'taken.NEF']);
   });
 
   it('supports a case-only rename while preserving the asset id', async () => {

@@ -1,3 +1,4 @@
+import { cameraPairCondition } from './catalog-service';
 import { recordPerformanceElapsed } from './performance-samples';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
@@ -108,7 +109,7 @@ const GENERATION_CARD_CACHE_LIMIT = 2_048;
 const generationFamilyResultFilter = `WHERE family.kind = 'result'
           AND NOT (family.root_id = generated.asset_id AND generated.output_folder_id IS NOT NULL)`;
 
-function generationFamilySql(rootValues: string): string {
+function generationFamilySql(rootValues: string, mergeRawPairs: boolean): string {
   return `
         WITH RECURSIVE roots(id) AS (VALUES ${rootValues}), family(root_id, kind, id) AS (
           SELECT roots.id, 'asset', roots.id FROM roots
@@ -119,6 +120,12 @@ function generationFamilySql(rootValues: string): string {
           WHERE original.content_hash IS NOT NULL
             AND duplicate.removed_at IS NULL AND duplicate.trashed_at IS NULL
           UNION
+          ${mergeRawPairs ? `
+            SELECT roots.id, 'asset', companion.id
+            FROM roots JOIN assets original ON original.id = roots.id
+            JOIN assets companion INDEXED BY assets_pair_lookup_idx ON ${cameraPairCondition('original', 'companion')}
+            UNION
+          ` : ''}
           SELECT family.root_id, 'result', generated.id
           FROM family JOIN generation_results generated ON generated.asset_id = family.id
           WHERE family.kind = 'asset' AND generated.trashed_at IS NULL
@@ -275,14 +282,14 @@ export class GenerationService {
     return result;
   }
 
-  listFamilyPage(assetIds: readonly string[]): Record<string, GenerationResult[]> {
+  listFamilyPage(assetIds: readonly string[], mergeRawPairs = false): Record<string, GenerationResult[]> {
     const result: Record<string, GenerationResult[]> = Object.fromEntries(assetIds.map((id) => [id, []]));
     for (let offset = 0; offset < assetIds.length; offset += 300) {
       const ids = [...new Set(assetIds.slice(offset, offset + 300))];
       if (!ids.length) continue;
       const roots = ids.map(() => '(?)').join(',');
       const rows = this.#database.prepare(`
-        ${generationFamilySql(roots)}
+        ${generationFamilySql(roots, mergeRawPairs)}
         SELECT family.root_id, generated.* FROM family
         JOIN generation_results generated ON generated.id = family.id
         ${generationFamilyResultFilter}
@@ -293,7 +300,7 @@ export class GenerationService {
     return result;
   }
 
-  listCardSummaries(assetIds: readonly string[]): Record<string, GenerationCardSummary> {
+  listCardSummaries(assetIds: readonly string[], mergeRawPairs = false): Record<string, GenerationCardSummary> {
     // Catalog writes through a separate connection can change duplicate
     // relationships. Generation writes invalidate via the change callback.
     const { data_version } = this.#database.prepare('PRAGMA data_version').get() as { data_version: number };
@@ -303,11 +310,12 @@ export class GenerationService {
     }
     const output: Record<string, GenerationCardSummary> = Object.create(null);
     const missing: string[] = [];
+    const cacheKey = (id: string) => mergeRawPairs ? `paired:${id}` : id;
     for (const id of new Set(assetIds)) {
-      const cached = this.#cardCache.get(id);
+      const cached = this.#cardCache.get(cacheKey(id));
       if (cached) {
-        this.#cardCache.delete(id);
-        this.#cardCache.set(id, cached);
+        this.#cardCache.delete(cacheKey(id));
+        this.#cardCache.set(cacheKey(id), cached);
         output[id] = cached;
       } else {
         output[id] = { count: 0, latest: null, preferred: null };
@@ -324,7 +332,7 @@ export class GenerationService {
       const ids = missing.slice(offset, offset + 300);
       const roots = ids.map(() => '(?)').join(',');
       const rows = this.#database.prepare(`
-        ${generationFamilySql(roots)}
+        ${generationFamilySql(roots, mergeRawPairs)}
         SELECT family.root_id, generated.id, generated.batch_id, generated.version,
                generated.review_state, generated.width, generated.height
         FROM family JOIN generation_results generated ON generated.id = family.id
@@ -349,7 +357,7 @@ export class GenerationService {
         card.count += 1;
       }
     }
-    for (const id of missing) this.#cardCache.set(id, output[id]!);
+    for (const id of missing) this.#cardCache.set(cacheKey(id), output[id]!);
     while (this.#cardCache.size > GENERATION_CARD_CACHE_LIMIT) this.#cardCache.delete(this.#cardCache.keys().next().value!);
     return output;
   }

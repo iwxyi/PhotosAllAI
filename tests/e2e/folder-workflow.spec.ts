@@ -3,12 +3,15 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { _electron as electron, expect, test, type Locator } from '@playwright/test';
 import { CatalogService } from '../../apps/desktop/src/main/catalog-service';
+import { DEFAULT_FILE_WORKFLOW, fileWorkflowConfigSchema, type CatalogAssetPage } from '../../packages/contracts/src/index';
 
 const sourceFor = (source: string) => new RegExp(`^${source.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:\\?v=[^#]+)?$`);
 
 const thumbnailSources = (images: Locator) => images.evaluateAll((elements) => elements.map((element) => {
   const url = new URL((element as HTMLImageElement).src);
   url.search = '';
+  // The image loader can reuse a larger cached rendition of the same asset.
+  if (url.protocol === 'photoasset:' && (url.hostname === 'medium' || url.hostname === 'preview')) url.hostname = 'thumbnail';
   return url.href;
 }));
 
@@ -37,12 +40,11 @@ test('configures dynamic workflows, browses stages, and refreshes external outpu
     await expect(dialog.getByRole('status')).toHaveText('已保存');
     await page.keyboard.press('Escape');
     await expect(page.locator('.catalog-card')).toHaveCount(2);
-    const versionDimensions = await page.evaluate(async () => {
-      const page = await window.desktopApi.listCatalogAssetPage({ limit: 10 });
-      return page.items.flatMap((item) => item.workflow?.members.map((member) => ({ fileName: member.asset.fileName, width: member.asset.width, height: member.asset.height })) ?? []);
-    });
-    expect(versionDimensions.length).toBeGreaterThanOrEqual(5);
-    expect(versionDimensions.every((item) => (item.width ?? 0) > 0 && (item.height ?? 0) > (item.width ?? 0))).toBe(true);
+    await expect.poll(() => page.evaluate(async () => {
+      const projected = await window.desktopApi.listCatalogAssetPage({ limit: 10 });
+      const versions = projected.items.flatMap((item) => item.workflow?.members.map((member) => member.asset) ?? []);
+      return versions.length >= 5 && versions.every((asset) => (asset.width ?? 0) > 0 && (asset.height ?? 0) > (asset.width ?? 0));
+    })).toBe(true);
     const group = page.locator('.catalog-card').filter({ hasText: '5 版本' });
     await group.dblclick();
     const viewer = page.getByRole('region', { name: '看图', exact: true });
@@ -178,4 +180,71 @@ test('shows a matching RAW in version controls and compares the JPEG original ag
     await page.getByRole('treeitem', { name: /photos/ }).click();
     expect(await page.locator('.catalog-card').count()).toBe(3);
   } finally { await app.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+
+test('shows ordinary pages during workflow matching and joins stages from different pages', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'photo-workflow-progressive-'));
+  const userData = path.join(root, 'user-data');
+  const source = path.join(root, 'Workflow photos');
+  const library = path.join(userData, 'library');
+  await Promise.all([mkdir(source), mkdir(library, { recursive: true }), mkdir(path.join(userData, 'settings'), { recursive: true })]);
+  const fixture = path.resolve('apps/desktop/src/renderer/public/demo/portrait.jpg');
+  const names = ['AAA-shared.jpg', ...Array.from({ length: 205 }, (_, index) => `M-${String(index).padStart(3, '0')}.jpg`), 'ZZZ-shared.jpg'];
+  for (const name of names) await copyFile(fixture, path.join(source, name));
+  const catalog = new CatalogService(path.join(library, 'catalog.sqlite'));
+  await catalog.importFolders([source]);
+  const folderId = catalog.listFolders().find((folder) => folder.isRoot)!.id;
+  for (const asset of catalog.listAssetPage({ limit: 500 }).items) catalog.saveDimensions(asset.id, 1800, 2251);
+  catalog.close();
+  const app = await electron.launch({ args: [path.resolve('apps/desktop/out/main/index.js')], env: { ...process.env, PHOTOALLISAI_USER_DATA: userData } });
+  try {
+    const page = await app.firstWindow();
+    const folder = page.getByRole('treeitem', { name: /Workflow photos/ });
+    await expect(folder).toBeVisible();
+    const preset = {
+      ...DEFAULT_FILE_WORKFLOW,
+      steps: [
+        { ...DEFAULT_FILE_WORKFLOW.steps[0]!, field: 'fileName', pattern: '^AAA-(?<key>.+)\\.jpg$' },
+        { ...DEFAULT_FILE_WORKFLOW.steps[1]!, field: 'fileName', pattern: '^ZZZ-(?<key>.+)\\.jpg$' }
+      ]
+    };
+    await writeFile(path.join(userData, 'settings', 'file-workflows.json'), JSON.stringify(fileWorkflowConfigSchema.parse({
+      presets: [preset], folders: { [folderId]: { mode: 'preset', presetId: preset.id } }
+    })));
+    await app.evaluate(({ ipcMain }, id) => {
+      type Handler = (...args: unknown[]) => Promise<CatalogAssetPage>;
+      const handlers = (ipcMain as unknown as { _invokeHandlers: Map<string, Handler> })._invokeHandlers;
+      const channel = 'catalog.assets.page.v1';
+      const original = handlers.get(channel)!;
+      const state = process as typeof process & { releaseWorkflow?: () => void };
+      const gate = new Promise<void>((resolve) => { state.releaseWorkflow = resolve; });
+      ipcMain.removeHandler(channel);
+      ipcMain.handle(channel, async (event, raw: unknown, diagnostic, preview) => {
+        const input = raw as { folderId?: string; workflow?: boolean; cursor?: unknown };
+        if (input.folderId === id && input.workflow !== false && !input.cursor && preview !== true) await gate;
+        return original(event, raw, diagnostic, preview);
+      });
+    }, folderId);
+    await folder.click();
+    await expect(page.getByText('正在匹配流程', { exact: true })).toBeVisible();
+    await page.getByRole('option', { name: 'AAA-shared.jpg' }).click();
+    await page.locator('.catalog-grid').evaluate((grid) => { grid.scrollTop = grid.scrollHeight; });
+    await expect(page.locator('.catalog-main')).toHaveAttribute('data-loaded-count', '207');
+    await expect(page.getByText('正在匹配流程', { exact: true })).toBeVisible();
+    await app.evaluate(() => (process as typeof process & { releaseWorkflow?: () => void }).releaseWorkflow?.());
+    await expect(page.getByText('正在匹配流程', { exact: true })).toHaveCount(0);
+    await expect(page.locator('.catalog-main')).toHaveAttribute('data-loaded-count', '206');
+    await page.locator('.catalog-grid').evaluate((grid) => { grid.scrollTop = 0; });
+    const grouped = page.getByRole('option', { name: /ZZZ-shared.jpg/ });
+    await expect(grouped).toContainText('2 版本');
+    await expect(grouped).toHaveAttribute('aria-selected', 'true');
+    await grouped.dblclick();
+    const viewer = page.getByRole('region', { name: '看图', exact: true });
+    await expect(viewer.getByLabel('流程阶段').locator('option')).toHaveCount(2);
+  } finally {
+    await app.evaluate(() => (process as typeof process & { releaseWorkflow?: () => void }).releaseWorkflow?.()).catch(() => undefined);
+    await app.close();
+    await rm(root, { recursive: true, force: true });
+  }
 });

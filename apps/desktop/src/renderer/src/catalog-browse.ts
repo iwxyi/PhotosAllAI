@@ -1,4 +1,4 @@
-import { mediaTypeForFormat, type CatalogFolder, type FileDetails } from '@photoallisai/contracts';
+import { mediaTypeForFormat, type CatalogFolder, type CatalogGroupingMode, type FileDetails } from '@photoallisai/contracts';
 import type { Photo } from './mock-data';
 
 export const browseDimensions = {
@@ -32,6 +32,8 @@ export const browseDimensions = {
 export type BrowseDimension = keyof typeof browseDimensions;
 export type BrowseFilters = {
   groupBy: BrowseDimension[];
+  groupingMode?: CatalogGroupingMode | undefined;
+  burstGap?: number | undefined;
   groupOrder: Partial<Record<BrowseDimension, 'asc' | 'desc'>>;
 };
 export const emptyBrowseFilters: BrowseFilters = { groupBy: [], groupOrder: {} };

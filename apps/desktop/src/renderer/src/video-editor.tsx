@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { ArrowDownToLine, ArrowLeft, ArrowLeftToLine, ArrowRight, ArrowRightToLine, ArrowUpToLine, Check, ChevronDown, Copy, Crop, Film, Magnet, Move, Pause, Play, Redo2, Scan, Scissors, Trash2, Undo2, Volume2, VolumeX } from 'lucide-react';
 import type { CatalogAssetCursor, VideoEditInput } from '@photoallisai/contracts';
 import { mediaTypeForFormat, videoEditInputSchema } from '@photoallisai/contracts';
-import { activeAssetDragIds, setActiveAssetDragIds } from './asset-drag-session';
+import { ASSET_DRAG_TYPE, droppedAssetIds, hasAssetDrag } from './asset-drag-session';
 
 type VideoAsset = { id: string; fileName: string; format: string; modifiedAt?: number; sizeBytes?: number; thumbnailUrl?: string; previewUrl?: string };
 type CropArea = VideoEditInput['segments'][number]['crop'];
@@ -592,15 +592,12 @@ export function VideoEditor({ initialAsset, onClose }: { initialAsset: VideoAsse
     } catch { setMessage('无法添加图库媒体'); }
   };
   const dropGalleryAssets = (event: React.DragEvent<HTMLDivElement>) => {
-    if (!event.dataTransfer.types.includes('application/x-photoallisai-assets') && !activeAssetDragIds()) return;
-    event.preventDefault();
+    const ids = droppedAssetIds(event.dataTransfer);
     setDragOver(false);
-    const raw = event.dataTransfer.getData('application/x-photoallisai-assets');
-    try {
-      const ids: unknown = raw ? JSON.parse(raw) : activeAssetDragIds();
-      if (Array.isArray(ids) && ids.every((id) => typeof id === 'string')) void appendAssets(ids);
-    } catch { setMessage('无法读取拖入的图库媒体'); }
-    setActiveAssetDragIds(null);
+    if (!ids) return;
+    event.preventDefault();
+    event.stopPropagation();
+    void appendAssets(ids);
   };
   const splitClip = () => {
     if (!selected || !selectedGeometry || playhead <= selected.start + .05 || playhead >= selected.end - .05) return;
@@ -1025,7 +1022,7 @@ export function VideoEditor({ initialAsset, onClose }: { initialAsset: VideoAsse
         </div>}
       </div>
     </header>
-    {showMediaBin && <aside className="video-editor-media-bin" aria-label="图库素材"><div className="video-editor-media-search"><input aria-label="搜索图库素材" value={mediaQuery} onChange={(event) => setMediaQuery(event.target.value)} placeholder="搜索素材" /></div><div className="video-editor-media-list">{mediaAssets.map((asset) => <button key={asset.id} type="button" className="video-editor-media-item" draggable onDragStart={(event) => { setActiveAssetDragIds([asset.id]); event.dataTransfer.effectAllowed = 'copy'; event.dataTransfer.setData('application/x-photoallisai-assets', JSON.stringify([asset.id])); }} onDragEnd={() => setActiveAssetDragIds(null)} onDoubleClick={() => void appendAssets([asset.id])} onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); setContextMenu({ kind: 'asset', id: asset.id, x: Math.min(event.clientX, window.innerWidth - 210), y: Math.min(event.clientY, window.innerHeight - 130) }); }} title={`拖入时间轴或双击添加 ${asset.fileName}`}><span className="video-editor-media-image">{asset.thumbnailUrl && <img src={`${asset.thumbnailUrl}?v=${asset.modifiedAt ?? 0}-${asset.sizeBytes ?? 0}`} alt="" />}</span><span>{asset.fileName}</span></button>)}{!loadingMedia && mediaAssets.length === 0 && <span className="video-editor-media-empty">没有素材</span>}</div>{mediaCursor && <button type="button" className="quiet-button compact" disabled={loadingMedia} onClick={() => void loadMedia(mediaCursor)}>更多</button>}</aside>}
+    {showMediaBin && <aside className="video-editor-media-bin" aria-label="图库素材"><div className="video-editor-media-search"><input aria-label="搜索图库素材" value={mediaQuery} onChange={(event) => setMediaQuery(event.target.value)} placeholder="搜索素材" /></div><div className="video-editor-media-list">{mediaAssets.map((asset) => <button key={asset.id} type="button" className="video-editor-media-item" draggable onDragStart={(event) => { event.dataTransfer.effectAllowed = 'copy'; event.dataTransfer.setData(ASSET_DRAG_TYPE, JSON.stringify([asset.id])); }} onDoubleClick={() => void appendAssets([asset.id])} onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); setContextMenu({ kind: 'asset', id: asset.id, x: Math.min(event.clientX, window.innerWidth - 210), y: Math.min(event.clientY, window.innerHeight - 130) }); }} title={`拖入时间轴或双击添加 ${asset.fileName}`}><span className="video-editor-media-image">{asset.thumbnailUrl && <img src={`${asset.thumbnailUrl}?v=${asset.modifiedAt ?? 0}-${asset.sizeBytes ?? 0}`} alt="" />}</span><span>{asset.fileName}</span></button>)}{!loadingMedia && mediaAssets.length === 0 && <span className="video-editor-media-empty">没有素材</span>}</div>{mediaCursor && <button type="button" className="quiet-button compact" disabled={loadingMedia} onClick={() => void loadMedia(mediaCursor)}>更多</button>}</aside>}
     <section className={`video-editor-preview${cropMode || transformMode ? ' is-crop-mode' : ''}`}><div className="video-editor-preview-stage" ref={previewStageRef}><div className="video-editor-frame" ref={frameRef} style={{ width: previewWidth, height: previewHeight, aspectRatio: previewRatio }}>
       {selectedAsset && <div className={`video-editor-content${transformMode && !cropMode ? ' is-transforming' : ''}`} style={{ left: `${cropBox.left * 100}%`, top: `${cropBox.top * 100}%`, width: `${cropBox.width * 100}%`, height: `${cropBox.height * 100}%` }} onPointerDown={(event) => { if (transformMode && !cropMode && !(event.target instanceof Element && event.target.closest('button'))) dragTransform(event, 'move'); }}>
         {selectedIsImage ? <img className="video-editor-still" src={selectedAsset.previewUrl ?? `photoasset://preview/${selectedAsset.id}`} alt={selectedAsset.fileName} style={previewVideoStyle} draggable={false} /> : <video ref={videoRef} key={selectedAsset.id} data-asset-id={selectedAsset.id} src={sourceUrl(selectedAsset)} style={{ visibility: selectedInfo ? 'visible' : 'hidden', ...previewVideoStyle }} playsInline preload="auto" onTimeUpdate={(event) => { if (event.currentTarget.dataset.assetId !== selected?.assetId || activeTrimClip.current === selected?.key) return; const value = event.currentTarget.currentTime; setPlayhead(value); if (selected?.end && value >= selected.end - .02) { const next = clips[clips.findIndex((clip) => clip.key === selected.key) + 1]; if (next && !event.currentTarget.paused) { pendingSeekRef.current = { clipKey: next.key, time: next.start }; setSelectedKey(next.key); if (next.kind === 'image') { setPlayhead(next.start); setPlaying(true); } else window.requestAnimationFrame(() => { if (videoRef.current) { videoRef.current.currentTime = next.start; void videoRef.current.play().catch(() => setPlaying(false)); } }); } else { event.currentTarget.pause(); setPlaying(false); } } }} onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} />}
@@ -1067,7 +1064,7 @@ export function VideoEditor({ initialAsset, onClose }: { initialAsset: VideoAsse
       event.preventDefault();
       setTimelineHeight((height) => clamp(height + (event.key === 'ArrowUp' ? .02 : -.02), .2, .62));
     }} />
-    <section className={`video-editor-timeline${dragOver ? ' is-drop-target' : ''}`} onDragOver={(event) => { if (event.dataTransfer.types.includes('application/x-photoallisai-assets') || activeAssetDragIds()) { event.preventDefault(); event.dataTransfer.dropEffect = 'copy'; setDragOver(true); } }} onDragLeave={(event) => { if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setDragOver(false); }} onDrop={dropGalleryAssets}>
+    <section className={`video-editor-timeline${dragOver ? ' is-drop-target' : ''}`} onDragOver={(event) => { if (hasAssetDrag(event.dataTransfer)) { event.preventDefault(); event.dataTransfer.dropEffect = 'copy'; setDragOver(true); } }} onDragLeave={(event) => { if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setDragOver(false); }} onDrop={dropGalleryAssets}>
       <div className="video-editor-timeline-toolbar">
         <div className="video-editor-timeline-edit-tools">
           <button className="video-editor-tool-button" type="button" title="移除播放头右侧 (Q)" aria-label="保留播放头左侧" disabled={!selected || !selectedGeometry || playhead <= selected.start + .05 || playhead >= selected.end - .05} onClick={keepLeftOfPlayhead}><ArrowLeftToLine size={15} /></button>

@@ -24,6 +24,33 @@ export class ImageFileService {
     return this.temporaryIndex?.resolve(id) ?? this.#temporary.get(id) ?? this.catalog.resolveAssetFile(id)?.path ?? null;
   }
 
+  async captureForGrouping(id: string): Promise<{ device: string; time: number } | null> {
+    const file = this.resolve(id);
+    if (!file) throw new Error('照片不可用');
+    const tags = await exifr.parse(file, {
+      translateValues: false,
+      pick: ['Make', 'Model', 'SerialNumber', 'BodySerialNumber', 'DateTimeOriginal', 'SubSecTimeOriginal']
+    }).catch(() => null);
+    const identity = (make: unknown, model: unknown, serial: unknown): string | null => {
+      const parts = [make, model, serial].map((value) => typeof value === 'string' || typeof value === 'number' ? String(value).trim().toLowerCase() : '');
+      return parts[0] && parts[1] && parts[2] && !/^0+$/u.test(parts[2]) && !['unknown', 'n/a'].includes(parts[2]) ? JSON.stringify(parts) : null;
+    };
+    const device = identity(tags?.Make, tags?.Model, tags?.BodySerialNumber ?? tags?.SerialNumber);
+    if (device && tags?.DateTimeOriginal instanceof Date && Number.isFinite(tags.DateTimeOriginal.getTime())) {
+      const time = tags.DateTimeOriginal.getTime();
+      const fraction = String(tags.SubSecTimeOriginal ?? '');
+      return { device, time: /^\d+$/u.test(fraction) ? Math.floor(time / 1000) * 1000 + Number(fraction.slice(0, 3).padEnd(3, '0')) : time };
+    }
+    // RAW containers can expose their capture data only through ExifTool.
+    if (identifyMediaFormat(file)?.id !== 'raw') return null;
+    this.#exiftool ??= new ExifTool({ maxProcs: 2 });
+    const raw = await this.#exiftool.read(file, { readArgs: ['-fast2'] });
+    const rawDevice = identity(raw.Make, raw.Model, raw.BodySerialNumber ?? raw.SerialNumber);
+    const date = raw.SubSecDateTimeOriginal ?? raw.DateTimeOriginal;
+    const time = typeof date === 'object' && date && 'toDate' in date && typeof date.toDate === 'function' ? date.toDate().getTime() : NaN;
+    return rawDevice && Number.isFinite(time) ? { device: rawDevice, time } : null;
+  }
+
   async close(): Promise<void> {
     await this.#exiftool?.end();
     this.#exiftool = null;

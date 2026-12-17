@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
-import type { CatalogAsset, DesktopApi, MenuCommand } from '@photoallisai/contracts';
+import type { CatalogAsset, CatalogImportProgress, DesktopApi, MenuCommand } from '@photoallisai/contracts';
 
 const api: DesktopApi = {
   exportVideoEdit: (input) => ipcRenderer.invoke('video.edit.export.v1', input) as ReturnType<DesktopApi['exportVideoEdit']>,
@@ -38,9 +38,19 @@ const api: DesktopApi = {
   saveFileWorkflowConfig: (input) => ipcRenderer.invoke('file-workflow.config.save.v1', input) as ReturnType<DesktopApi['saveFileWorkflowConfig']>,
   previewFileWorkflow: (input) => ipcRenderer.invoke('file-workflow.preview.v1', input) as ReturnType<DesktopApi['previewFileWorkflow']>,
   onCatalogChanged: (listener) => {
-    const handler = (_event: Electron.IpcRendererEvent, updatedAssets?: CatalogAsset[]) => listener(updatedAssets);
+    const handler = (_event: Electron.IpcRendererEvent, updatedAssets?: CatalogAsset[], affectedRootId?: string, source?: 'watcher') => listener(updatedAssets, affectedRootId, source);
     ipcRenderer.on('catalog.changed.v1', handler);
     return () => ipcRenderer.removeListener('catalog.changed.v1', handler);
+  },
+  isCatalogEditLocked: (ids) => ipcRenderer.invoke('catalog.import-lock.status.v1', ids),
+  onCatalogImportLockChanged: (listener) => {
+    ipcRenderer.on('catalog.import-lock.changed.v1', listener);
+    return () => ipcRenderer.removeListener('catalog.import-lock.changed.v1', listener);
+  },
+  onCatalogImportProgress: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, progress: CatalogImportProgress) => listener(progress);
+    ipcRenderer.on('catalog.import.progress.v1', handler);
+    return () => ipcRenderer.removeListener('catalog.import.progress.v1', handler);
   },
   onMenuCommand: (listener) => {
     const handler = (_event: Electron.IpcRendererEvent, command: MenuCommand) => listener(command);
@@ -72,12 +82,22 @@ const api: DesktopApi = {
   listCatalogAssets: () =>
     ipcRenderer.invoke('catalog.assets.list.v1') as ReturnType<DesktopApi['listCatalogAssets']>,
   reportCatalogTiming: (sample) => ipcRenderer.send('catalog.performance.v1', sample),
+  startCatalogGrouping: (id, input, mode, gap) => ipcRenderer.invoke('catalog.grouping.start.v1', id, input, mode, gap),
+  resolveCatalogRawSources: (assetIds) => ipcRenderer.invoke('catalog.raw-sources.v1', assetIds),
+  readCatalogGrouping: (id, offset) => ipcRenderer.invoke('catalog.grouping.page.v1', id, offset),
+  catalogGroupingProgress: (id) => ipcRenderer.invoke('catalog.grouping.progress.v1', id),
+  cancelCatalogGrouping: (id) => ipcRenderer.invoke('catalog.grouping.cancel.v1', id),
   resolveCatalogAssetCount: (token, diagnosticId) =>
     ipcRenderer.invoke('catalog.assets.count.v1', token, diagnosticId) as ReturnType<DesktopApi['resolveCatalogAssetCount']>,
-  listCatalogAssetPage: (input, diagnosticId) =>
-    ipcRenderer.invoke('catalog.assets.page.v1', input, diagnosticId) as ReturnType<DesktopApi['listCatalogAssetPage']>,
+  listCatalogAssetPage: (input, diagnosticId, previewWorkflow) =>
+    ipcRenderer.invoke('catalog.assets.page.v1', input, diagnosticId, previewWorkflow) as ReturnType<DesktopApi['listCatalogAssetPage']>,
   listCatalogFolders: (input) =>
     ipcRenderer.invoke('catalog.folders.list.v1', input) as ReturnType<DesktopApi['listCatalogFolders']>,
+  onCatalogFoldersRelocated: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, relocations: Array<[string, string]>) => listener(relocations);
+    ipcRenderer.on('catalog.folders.relocated.v1', handler);
+    return () => ipcRenderer.removeListener('catalog.folders.relocated.v1', handler);
+  },
   onCatalogFolderNavigationChanged: (listener) => {
     const handler = () => listener();
     ipcRenderer.on('catalog.folders.navigation.changed.v1', handler);
@@ -119,6 +139,7 @@ const api: DesktopApi = {
     ipcRenderer.invoke('catalog.assets.move.v1', input) as ReturnType<DesktopApi['moveCatalogAssets']>,
   copyCatalogAssets: (input) =>
     ipcRenderer.invoke('catalog.assets.copy.v1', input) as ReturnType<DesktopApi['copyCatalogAssets']>,
+  actOnDisplayedFile: (item, action) => ipcRenderer.invoke('catalog.files.displayed-action.v1', item, action),
   copyDisplayedFiles: (input) =>
     ipcRenderer.invoke('catalog.files.clipboard.v1', input) as ReturnType<DesktopApi['copyDisplayedFiles']>,
   copyDisplayedImage: (input) =>
@@ -127,7 +148,12 @@ const api: DesktopApi = {
     ipcRenderer.invoke('catalog.media.import.v1', input) as ReturnType<DesktopApi['importExternalMedia']>,
   pasteExternalMedia: (input) =>
     ipcRenderer.invoke('catalog.media.paste.v1', input) as ReturnType<DesktopApi['pasteExternalMedia']>,
-  startDisplayedFilesDrag: (input) => ipcRenderer.send('catalog.files.drag.v1', input),
+  startDisplayedFilesDrag: (input, requestId) => ipcRenderer.send('catalog.files.drag.v1', input, requestId),
+  onDisplayedFilesDrag: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, requestId: string, paths: string[]) => listener(requestId, paths);
+    ipcRenderer.on('catalog.files.drag.ready.v1', handler);
+    return () => ipcRenderer.removeListener('catalog.files.drag.ready.v1', handler);
+  },
   previewCatalogCompanions: (assetIds) =>
     ipcRenderer.invoke('catalog.assets.companions.v1', assetIds) as ReturnType<DesktopApi['previewCatalogCompanions']>,
   renameCatalogAsset: (input) =>

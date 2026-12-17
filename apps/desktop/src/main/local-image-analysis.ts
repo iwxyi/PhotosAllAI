@@ -73,10 +73,17 @@ export function hashDistance(first: string, second: string): number {
 
 export class LocalImageAnalysis {
   private readonly cache = new Map<string, LocalImageFeatures>();
+  private cacheVersion = 0;
   private readonly scans = new Map<string, { groups: string[][]; unavailable: string[]; processed: number }>();
   constructor(private readonly images: Pick<ImageCacheService, 'getOrCreate'>) {}
 
+  clearFeatureCache(): void {
+    this.cacheVersion += 1;
+    this.cache.clear();
+  }
+
   async inspect(assetIds: string[], signal?: AbortSignal): Promise<{ items: LocalImageFeatures[]; unavailable: string[] }> {
+    const version = this.cacheVersion;
     const items: LocalImageFeatures[] = [];
     const unavailable: string[] = [];
     for (const assetId of [...new Set(assetIds)]) {
@@ -88,7 +95,7 @@ export class LocalImageAnalysis {
         if (!item) {
           const { data } = await sharp(path).rotate().resize(72, 64, { fit: 'fill' }).removeAlpha().toColourspace('srgb').raw().toBuffer({ resolveWithObject: true });
           item = features(assetId, data);
-          this.cache.set(path, item);
+          if (version === this.cacheVersion) this.cache.set(path, item);
           if (this.cache.size > 10_000) this.cache.delete(this.cache.keys().next().value!);
         }
         items.push({ ...item, assetId });

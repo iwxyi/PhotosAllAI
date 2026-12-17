@@ -1,4 +1,5 @@
 import { lstat, mkdir, mkdtemp, readFile, readdir, rm, stat, unlink, utimes, writeFile } from 'node:fs/promises';
+import { measureCatalogSync } from './catalog-sync-measurement';
 import { createHash, randomUUID } from 'node:crypto';
 import { execFile as nodeExecFile } from 'node:child_process';
 import { availableParallelism, tmpdir } from 'node:os';
@@ -333,8 +334,9 @@ export class ImageCacheService {
       }
       this.#misses += 1;
       createStartedAt = performance.now();
+      const finishDecode = measureCatalogSync('preview-decode', false);
       try { return await this.#create(source.path, destination, specification); }
-      finally { this.#createMsTotal += performance.now() - createStartedAt; }
+      finally { finishDecode(); this.#createMsTotal += performance.now() - createStartedAt; }
     }, priority, cacheKey)
       .then((result) => {
         if (variant === 'thumbnail') this.#thumbnailCompleted += 1;

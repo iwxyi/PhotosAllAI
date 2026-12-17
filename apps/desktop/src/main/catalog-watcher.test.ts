@@ -1,4 +1,7 @@
 import { EventEmitter } from 'node:events';
+import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -15,6 +18,44 @@ afterEach(() => {
 });
 
 describe('catalog watcher', () => {
+  it('coalesces watcher events for an indexed export and preserves later edits and deletes', async () => {
+    vi.useFakeTimers();
+    const root = mkdtempSync(path.join(tmpdir(), 'photoallisai-watch-export-'));
+    const name = 'output.jpg';
+    const file = path.join(root, name);
+    let emit: (eventType?: string, filename?: string | Buffer | null) => void = () => undefined;
+    const changes = vi.fn().mockResolvedValue(true);
+    const renames = vi.fn().mockResolvedValue(true);
+    const watcher = new CatalogWatcher({
+      synchronizeImportedRoot: vi.fn(), synchronizeImportedFile, synchronizeImportedDirectory,
+      synchronizeImportedFiles: changes, synchronizeImportedRenameBatch: renames
+    }, { debounceMs: 10, watchFactory: (_root, onChange) => { emit = onChange; return new FakeWatcher(); } });
+    try {
+      watcher.watchFolders([root]);
+      writeFileSync(file, 'exported');
+      emit('rename', name);
+      watcher.noteIndexedExport(file, statSync(file));
+      emit('change', name);
+      await vi.advanceTimersByTimeAsync(20);
+      expect(changes).not.toHaveBeenCalled();
+      expect(renames).not.toHaveBeenCalled();
+
+      writeFileSync(file, 'changed externally');
+      emit('change', name);
+      await vi.advanceTimersByTimeAsync(20);
+      expect(changes).toHaveBeenCalledExactlyOnceWith(root, [name]);
+
+      watcher.noteIndexedExport(file, statSync(file));
+      rmSync(file);
+      emit('rename', name);
+      await vi.advanceTimersByTimeAsync(20);
+      expect(renames).toHaveBeenCalledExactlyOnceWith(root, [name]);
+    } finally {
+      watcher.stop();
+      rmSync(root, { force: true, recursive: true });
+    }
+  });
+
   it('checks the restored active folder after the initial display delay', async () => {
     vi.useFakeTimers();
     const synchronizeFolder = vi.fn().mockResolvedValue({ discovered: 0, offline: 0 });
@@ -54,7 +95,7 @@ describe('catalog watcher', () => {
     watcher.stop();
   });
 
-  it('only scans the active child folder after selection and watcher errors', async () => {
+  it('prioritizes the active child but also recovers the full root after watcher errors', async () => {
     vi.useFakeTimers();
     let notify: (eventType?: string, filename?: string | Buffer | null) => void = () => undefined;
     const handle = new FakeWatcher();
@@ -74,7 +115,58 @@ describe('catalog watcher', () => {
     handle.emit('error', new Error('offline'));
     await vi.advanceTimersByTimeAsync(30);
     expect(synchronizeFolder).toHaveBeenCalledExactlyOnceWith('child');
-    expect(synchronizeImportedRoot).not.toHaveBeenCalled();
+    expect(synchronizeImportedRoot).toHaveBeenCalledExactlyOnceWith('/photos');
+    watcher.stop();
+  });
+
+  it('defers precise updates for a folder switch and still drains them during repeated switches', async () => {
+    vi.useFakeTimers();
+    let notify: (eventType?: string, filename?: string | Buffer | null) => void = () => undefined;
+    const write = vi.fn().mockResolvedValue(undefined);
+    const watcher = new CatalogWatcher(
+      { synchronizeImportedRoot: vi.fn(), synchronizeImportedFile: write, synchronizeImportedDirectory },
+      { debounceMs: 10, watchFactory: (_folder, onChange) => { notify = onChange; return new FakeWatcher(); } }
+    );
+    watcher.watchFolders(['/photos']);
+    notify('change', 'export/new.jpg');
+    watcher.prioritizeBrowsing(650);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(write).not.toHaveBeenCalled();
+    for (let index = 0; index < 5; index++) {
+      watcher.prioritizeBrowsing(650);
+      await vi.advanceTimersByTimeAsync(200);
+    }
+    expect(write).toHaveBeenCalledExactlyOnceWith('/photos', 'export/new.jpg');
+    watcher.stop();
+  });
+
+  it('processes precise changes ahead of a running background scan and retries that scan', async () => {
+    vi.useFakeTimers();
+    let notify: (eventType?: string, filename?: string | Buffer | null) => void = () => undefined;
+    const synchronizeImportedRootInBackground = vi.fn()
+      .mockImplementationOnce(async (_root: string, { signal }: { signal: AbortSignal }) => {
+        await new Promise<never>((_resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+      })
+      .mockResolvedValue(false);
+    const synchronizeImportedRenameBatch = vi.fn().mockResolvedValue(true);
+    const watcher = new CatalogWatcher(
+      { synchronizeImportedRoot: vi.fn(), synchronizeImportedRootInBackground, synchronizeImportedFile,
+        synchronizeImportedDirectory, synchronizeImportedRenameBatch },
+      { debounceMs: 10, watchFactory: (_folder, onChange) => { notify = onChange; return new FakeWatcher(); } }
+    );
+    watcher.watchFolders(['/photos']);
+    watcher.setActiveFolders([]);
+    watcher.verifyNextRoot();
+    await vi.advanceTimersByTimeAsync(2010);
+    expect(synchronizeImportedRootInBackground).toHaveBeenCalledTimes(1);
+    notify('rename', 'album');
+    await vi.advanceTimersByTimeAsync(10);
+    expect(synchronizeImportedRenameBatch).toHaveBeenCalledExactlyOnceWith('/photos', ['album']);
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(synchronizeImportedRootInBackground).toHaveBeenCalledTimes(2);
+    expect(synchronizeImportedRootInBackground.mock.calls[1]?.[1].reconcileSince).toBe(
+      synchronizeImportedRootInBackground.mock.calls[0]?.[1].reconcileSince
+    );
     watcher.stop();
   });
 
@@ -218,6 +310,58 @@ describe('catalog watcher', () => {
     expect(synchronizeFolder).toHaveBeenCalledTimes(2);
     watcher.stop();
   });
+  it('recovers nameless events outside the selected root without losing them on selection change', async () => {
+    vi.useFakeTimers();
+    const notify = new Map<string, (eventType?: string, file?: string) => void>();
+    const reconcile = vi.fn().mockResolvedValue({ discovered: 0, offline: 0 });
+    const watcher = new CatalogWatcher(
+      { synchronizeImportedRoot: reconcile, synchronizeImportedFile, synchronizeImportedDirectory },
+      { debounceMs: 10, watchFactory: (root, onChange) => { notify.set(root, onChange); return new FakeWatcher(); } }
+    );
+    watcher.watchFolders(['/one', '/two']);
+    watcher.setActiveFolders([{ id: 'folder-one', path: '/one/visible', rootPath: '/one' }]);
+    notify.get('/two')!();
+    watcher.setActiveFolders([]);
+    await vi.advanceTimersByTimeAsync(20);
+    expect(reconcile).toHaveBeenCalledExactlyOnceWith('/two');
+    watcher.stop();
+  });
+
+  it('rotates one idle recovery scan across all roots with an active selection', async () => {
+    vi.useFakeTimers();
+    const reconcile = vi.fn().mockResolvedValue({ discovered: 0, offline: 0 });
+    const watcher = new CatalogWatcher(
+      { synchronizeImportedRoot: reconcile, synchronizeImportedFile, synchronizeImportedDirectory },
+      { debounceMs: 10, watchFactory: () => new FakeWatcher() }
+    );
+    watcher.watchFolders(['/one', '/two']);
+    watcher.setActiveFolders([{ id: 'folder-one', path: '/one/visible', rootPath: '/one' }]);
+    watcher.verifyNextRoot();
+    watcher.verifyNextRoot();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(reconcile.mock.calls).toEqual([['/one']]);
+    watcher.verifyNextRoot();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(reconcile.mock.calls).toEqual([['/one'], ['/two']]);
+    watcher.stop();
+  });
+
+  it('checks a renamed ancestor even when a child is selected', async () => {
+    vi.useFakeTimers();
+    let notify: (eventType?: string, file?: string) => void = () => undefined;
+    const scan = vi.fn().mockResolvedValue(true);
+    const watcher = new CatalogWatcher(
+      { synchronizeImportedRoot: vi.fn(), synchronizeImportedFile, synchronizeImportedDirectory: scan },
+      { debounceMs: 10, watchFactory: (_, onChange) => { notify = onChange; return new FakeWatcher(); } }
+    );
+    watcher.watchFolders(['/photos']);
+    watcher.setActiveFolders([{ id: 'child', path: '/photos/parent/child', rootPath: '/photos' }]);
+    notify('rename', 'parent');
+    await vi.advanceTimersByTimeAsync(10);
+    expect(scan).toHaveBeenCalledExactlyOnceWith('/photos', 'parent');
+    watcher.stop();
+  });
+
   it('does not start automatic reconciliation when disabled', () => {
     const synchronizeImportedRoot = vi.fn();
     const watchFactory = vi.fn(() => new FakeWatcher());

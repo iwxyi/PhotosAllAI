@@ -79,6 +79,11 @@ export class XmpMetadataService {
       const updates: Array<{ id: string; rating?: number; labelColor?: Color }> = [];
       for (const asset of assets) {
         const xmp = sidecarPath(asset.path);
+        if (input.direction === 'write' && !SIDECAR_RAW_EXTENSIONS.has(path.extname(asset.path).toLowerCase())) {
+          report.processed += 1;
+          report.skipped += 1;
+          continue;
+        }
         if (visited.has(xmp)) { report.skipped += 1; continue; }
         visited.add(xmp);
         report.processed += 1;
@@ -92,7 +97,6 @@ export class XmpMetadataService {
             if (metadata.rating === undefined && metadata.labelColor === undefined) report.skipped += 1;
             else for (const id of this.#catalog.findAssetsForXmpPath(xmp)) updates.push({ id, ...metadata });
           } else {
-            if (!SIDECAR_RAW_EXTENSIONS.has(path.extname(asset.path).toLowerCase())) { report.skipped += 1; continue; }
             await access(asset.path);
             await this.#writeSidecar(xmp, asset.rating, asset.labelColor);
             report.updated += 1;

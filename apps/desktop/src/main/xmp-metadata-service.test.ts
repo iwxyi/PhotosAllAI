@@ -64,6 +64,19 @@ describe('XMP metadata synchronization', () => {
     expect(await readFile(path.join(path.dirname(fixture.photo), 'preview.jpg'))).toEqual(before);
   });
 
+  it('writes a RAW sidecar even when its paired JPEG is encountered first', async () => {
+    const fixture = await setup();
+    await writeFile(path.join(path.dirname(fixture.photo), 'capture.JPG'), 'paired-preview');
+    await fixture.catalog.importFolders([path.dirname(fixture.photo)]);
+    const assets = fixture.catalog.listAssets();
+    const jpeg = assets.find((asset) => asset.fileName === 'capture.JPG')!;
+    const raw = assets.find((asset) => asset.fileName === 'capture.NEF')!;
+    fixture.catalog.updateMetadata({ assetIds: [jpeg.id], rating: 4 }, true);
+    const report = await fixture.xmp.sync({ direction: 'write', assetIds: [jpeg.id, raw.id] });
+    expect(report).toMatchObject({ updated: 1, skipped: 1, failed: 0 });
+    expect(await readFile(path.join(path.dirname(fixture.photo), 'capture.xmp'), 'utf8')).toContain('4');
+  });
+
   it('imports external sidecar updates into the catalog and supports folder subtrees', async () => {
     const fixture = await setup();
     const sidecar = path.join(path.dirname(fixture.photo), 'capture.xmp');

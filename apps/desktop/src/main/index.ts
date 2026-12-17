@@ -1,3 +1,5 @@
+import { CatalogImportLocks } from './catalog-import-locks';
+import { measureCatalogSync } from './catalog-sync-measurement';
 import { addPerformanceSample, recentPerformance, recordPerformanceElapsed } from './performance-samples';
 import { createHash, randomUUID } from 'node:crypto';
 import type { EventEmitter } from 'node:events';
@@ -7,6 +9,9 @@ import { copyFile, mkdir, realpath, stat, writeFile } from 'node:fs/promises';
 import { Readable } from 'node:stream';
 import { basename, dirname, extname, isAbsolute, join, relative, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { Worker } from 'node:worker_threads';
+import type { CatalogImportWorkerMessage } from './catalog-import-worker';
+import type { CatalogImportProgress } from '@photoallisai/contracts';
 import { imageSizeFromFile } from 'image-size/fromFile';
 import { z } from 'zod';
 
@@ -125,6 +130,8 @@ import { ProviderAgentModel } from './agent-model';
 import { planTextShots, TemplateCompilationQueue } from './template-rule-compiler';
 import { AgentVision } from './agent-vision';
 import { LocalImageAnalysis } from './local-image-analysis';
+import { CatalogGroupingService } from './catalog-grouping-service';
+import { catalogGroupingModeSchema } from '@photoallisai/contracts';
 import { createAgentTools } from './agent-tools';
 import { createAgentAppTools } from './agent-app-tools';
 import { createAgentProgramTools } from './agent-program-tools';
@@ -157,10 +164,40 @@ const APPLICATION_SCHEMA_VERSION = 4;
 const backgroundFileTasks = new BackgroundFileTasks();
 const watcherTaskIds = new Map<string, string>();
 let lastUserActivityAt = Date.now();
+let lastWatchedCatalogChangeAt = 0;
+let watchedDimensionIndexTimer: ReturnType<typeof setTimeout> | undefined;
+let watchedNavigationTimer: ReturnType<typeof setTimeout> | undefined;
+const watchedCatalogQuietMs = 2_500;
 const maintenanceIdle = () => Date.now() - lastUserActivityAt >= 30_000;
+let catalogImportLockNotification: ReturnType<typeof setTimeout> | undefined;
+const catalogImportLocks = new CatalogImportLocks(() => {
+  if (catalogImportLockNotification) return;
+  catalogImportLockNotification = setTimeout(() => {
+    catalogImportLockNotification = undefined;
+    if (shuttingDown) return;
+    for (const window of BrowserWindow.getAllWindows()) window.webContents.send('catalog.import-lock.changed.v1');
+  }, 40);
+});
+const catalogAssetPaths = (ids: readonly string[]) => ids.flatMap((id) => {
+  const asset = catalog.resolveAssetFile(id);
+  return asset ? [asset.path] : [];
+});
+const catalogFolderPaths = (ids: readonly string[]) => ids.flatMap((id) => {
+  const folder = catalog.resolveFolderLocation(id);
+  return folder ? [folder.path] : [];
+});
+async function withCatalogEdit<T>(paths: string[], execute: () => Promise<T>): Promise<T> {
+  const release = catalogImportLocks.beginEdit(paths);
+  try { return await execute(); } finally { release(); }
+}
 let catalog: CatalogService;
+let catalogImportWorker: Worker | null = null;
+let catalogGrouping: CatalogGroupingService;
+let localImages: LocalImageAnalysis;
+let mergeRawPairsSetting = true;
 let fileWorkflows: FileWorkflowService;
 let catalogWatcher: CatalogWatcher;
+let folderVerificationTimer: ReturnType<typeof setInterval> | undefined;
 let xmpMetadata: XmpMetadataService;
 let imageCache: ImageCacheService;
 let imageFiles: ImageFileService;
@@ -439,7 +476,7 @@ function scheduleCatalogDimensionIndex(priorityFolderId?: string | null, foregro
     dimensionIndexForegroundRemaining = Math.max(dimensionIndexForegroundRemaining, 128);
     lastDimensionIndexForegroundAt = Date.now();
   }
-  if (exifIndexRunning || shuttingDown || dimensionIndexPaused) return;
+  if (exifIndexRunning || shuttingDown || dimensionIndexPaused || catalogImportWorker) return;
   const now = Date.now();
   if (!priorityFolderId && !foreground && dimensionIndexForegroundRemaining === 0 && now - lastDimensionIndexStartAt < 15_000) return;
   exifIndexRunning = true;
@@ -498,7 +535,8 @@ function scheduleCatalogDimensionIndex(priorityFolderId?: string | null, foregro
             pendingIds = [];
           }
           const folderId = priorityFolderId ?? (dimensionIndexContinueGlobal ? null : dimensionIndexSelectedFolderId);
-          if (imageCache.getActivityStats().thumbnailPending > 0 || !folderId && dimensionIndexForegroundRemaining === 0 && !maintenanceIdle()) {
+          if (catalogImportWorker || Date.now() - lastWatchedCatalogChangeAt < watchedCatalogQuietMs
+            || imageCache.getActivityStats().thumbnailPending > 0 || !folderId && dimensionIndexForegroundRemaining === 0 && !maintenanceIdle()) {
             await new Promise((resolve) => setTimeout(resolve, 500));
             continue;
           }
@@ -585,7 +623,17 @@ function scheduleSmartCollectionExifIndex(): void {
   if (catalog.hasExifSmartCollections()) scheduleCatalogDimensionIndex();
 }
 
-function registerIpc(): void {
+function publishExternalFolderRelocations(): void {
+  const relocations = catalog.takeExternalFolderRelocations();
+  if (!relocations.length) return;
+  for (const window of BrowserWindow.getAllWindows()) window.webContents.send('catalog.folders.relocated.v1', relocations);
+}
+
+function registerIpc(databasePath: string): void {
+  ipcMain.handle('catalog.import-lock.status.v1', (_event, input: unknown) => {
+    const ids = z.array(z.string().min(1)).max(10_000).parse(input);
+    return catalogImportLocks.active && catalogImportLocks.blocks(catalogAssetPaths(ids));
+  });
   const importExternalMedia = async (input: unknown, fromClipboard: boolean): Promise<number> => {
     if (!input || typeof input !== 'object') throw new Error('INVALID_MEDIA_IMPORT');
     const { paths, targetFolderId } = input as { paths?: unknown; targetFolderId?: unknown };
@@ -597,33 +645,20 @@ function registerIpc(): void {
     const directory = folder?.path ?? join(app.getPath('userData'), 'Imported Media');
     await mkdir(directory, { recursive: true });
     const destination = await realpath(directory);
-    const copied: string[] = [];
-    const nameFor = (name: string, index: number) => {
-      const extension = extname(name);
-      return index === 1 ? name : `${name.slice(0, -extension.length || undefined)} (${index})${extension}`;
-    };
-    for (const requestedPath of [...new Set(sourcePaths)]) {
-      const source = await realpath(requestedPath).catch(() => null);
-      if (!source || !isSupportedBrowseMedia(source) || !(await stat(source)).isFile()) continue;
-      for (let index = 1; ; index += 1) {
-        const target = join(destination, nameFor(basename(source), index));
-        try {
-          await copyFile(source, target, fsConstants.COPYFILE_EXCL);
-          copied.push(target);
-          break;
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-        }
-      }
-    }
-    if (fromClipboard && sourcePaths.length === 0) {
-      const image = clipboard.readImage();
-      if (!image.isEmpty()) {
-        const name = `Clipboard image ${new Date().toISOString().replace(/[:.]/gu, '-')}.png`;
+    const release = catalogImportLocks.beginScan([destination]);
+    try {
+      const copied: string[] = [];
+      const nameFor = (name: string, index: number) => {
+        const extension = extname(name);
+        return index === 1 ? name : `${name.slice(0, -extension.length || undefined)} (${index})${extension}`;
+      };
+      for (const requestedPath of [...new Set(sourcePaths)]) {
+        const source = await realpath(requestedPath).catch(() => null);
+        if (!source || !isSupportedBrowseMedia(source) || !(await stat(source)).isFile()) continue;
         for (let index = 1; ; index += 1) {
-          const target = join(destination, nameFor(name, index));
+          const target = join(destination, nameFor(basename(source), index));
           try {
-            await writeFile(target, image.toPNG(), { flag: 'wx' });
+            await copyFile(source, target, fsConstants.COPYFILE_EXCL);
             copied.push(target);
             break;
           } catch (error) {
@@ -631,15 +666,31 @@ function registerIpc(): void {
           }
         }
       }
-    }
-    if (copied.length === 0) return 0;
-    if (!folder) await catalog.importFolders([destination]);
-    else {
-      const root = catalog.resolveFolderPath(folder.id)!;
-      for (const filePath of copied) await catalog.synchronizeImportedFile(root, relative(root, filePath));
-    }
-    catalogWatcher.watchFolders(catalog.listFolderPaths());
-    return copied.length;
+      if (fromClipboard && sourcePaths.length === 0) {
+        const image = clipboard.readImage();
+        if (!image.isEmpty()) {
+          const name = `Clipboard image ${new Date().toISOString().replace(/[:.]/gu, '-')}.png`;
+          for (let index = 1; ; index += 1) {
+            const target = join(destination, nameFor(name, index));
+            try {
+              await writeFile(target, image.toPNG(), { flag: 'wx' });
+              copied.push(target);
+              break;
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+            }
+          }
+        }
+      }
+      if (copied.length === 0) return 0;
+      if (!folder) await catalog.importFolders([destination]);
+      else {
+        const root = catalog.resolveFolderPath(folder.id)!;
+        for (const filePath of copied) await catalog.synchronizeImportedFile(root, relative(root, filePath));
+      }
+      catalogWatcher.watchFolders(catalog.listFolderPaths());
+      return copied.length;
+    } finally { release(); }
   };
   ipcMain.handle('catalog.media.import.v1', (_event, input: unknown) => importExternalMedia(input, false));
   ipcMain.handle('catalog.media.paste.v1', (_event, input: unknown) => importExternalMedia(input, true));
@@ -649,6 +700,7 @@ function registerIpc(): void {
     catalog.saveExifDetails(assetId, details);
     return details;
   });
+  ipcMain.handle('catalog.assets.video-duration.v1', (_event, id: unknown) => imageCache.getVideoDuration(validateImageId(id)));
   ipcMain.handle('image.details.page.v1', async (_event, rawIds: unknown) => {
     const ids = fileDetailsPageInputSchema.parse(rawIds);
     const cached = catalog.getCachedFileDetails(ids);
@@ -662,7 +714,6 @@ function registerIpc(): void {
     }
     return fileDetailsPageSchema.parse(details);
   });
-  ipcMain.handle('catalog.assets.video-duration.v1', (_event, id: unknown) => imageCache.getVideoDuration(validateImageId(id)));
   ipcMain.handle('image.open-external.v1', async (_event, id: unknown) => {
     const source = imageFiles.resolve(validateImageId(id));
     if (!source || !existsSync(source)) throw new Error('图片文件已移动或不可访问');
@@ -672,7 +723,8 @@ function registerIpc(): void {
   ipcMain.handle('image.link-directory.v1', async (_event, id: unknown) => {
     const source = imageFiles.resolve(validateImageId(id));
     if (!source || !existsSync(source)) throw new Error('图片文件已移动或不可访问');
-    await catalog.importFolders([dirname(source)]);
+    const release = catalogImportLocks.beginScan([dirname(source)]);
+    try { await catalog.importFolders([dirname(source)]); } finally { release(); }
     catalogWatcher.watchFolders(catalog.listFolderPaths());
     for (const window of BrowserWindow.getAllWindows()) window.webContents.send('catalog.changed.v1');
   });
@@ -717,6 +769,7 @@ function registerIpc(): void {
     const parsed = appSettingsSchema.parse({ ...previous, ...(input && typeof input === 'object' ? input : {}) });
     const saved = await appSettings.save(parsed);
     appLocale = saved.locale;
+    mergeRawPairsSetting = saved.mergeRawPairs;
     buildApplicationMenu();
     if (saved.cacheMaxBytes !== previous.cacheMaxBytes) await imageCache.setMaxBytes(saved.cacheMaxBytes);
     if (saved.mergeRawPairs !== previous.mergeRawPairs) for (const window of BrowserWindow.getAllWindows()) window.webContents.send('catalog.changed.v1');
@@ -814,7 +867,10 @@ function registerIpc(): void {
   ipcMain.handle('workspace.session.get.v1', () => workspace.get());
   ipcMain.handle('workspace.session.save.v1', (_event, input: unknown) => {
     const session = workspaceSessionSchema.parse(input);
-    return shuttingDown ? session : workspace.saveInBackground(session, false);
+    if (shuttingDown) return session;
+    const { selectedFolderId, selectedFolderIds } = session.library;
+    session.library.folderLocations = catalog.folderLocationsForWorkspace(selectedFolderId ? [selectedFolderId, ...selectedFolderIds] : selectedFolderIds);
+    return workspace.saveInBackground(session, catalogImportWorker !== null);
   });
 
   const videoEditBackups = new Map<string, { assetId: string; path: string; backupPath: string }>();
@@ -884,13 +940,17 @@ function registerIpc(): void {
     try { return await catalog.resolveDeferredAssetCount(z.string().uuid().parse(token)); }
     finally { if (id) recordPerformanceElapsed('catalog-count', started, id); }
   });
-  ipcMain.handle('catalog.assets.page.v1', async (_event, input: unknown, rawDiagnosticId: unknown) => {
+  ipcMain.handle('catalog.assets.page.v1', async (_event, input: unknown, rawDiagnosticId: unknown, previewWorkflow: unknown) => {
     if (shuttingDown) return { items: [], totalCount: 0, nextCursor: null };
     const settings = await appSettings.get();
     const parsed = listCatalogAssetsInputSchema.parse(input);
     const started = performance.now();
     const id = diagnosticId(rawDiagnosticId);
-    const page = await fileWorkflows.page({ ...parsed, mergeRawPairs: settings.mergeRawPairs && !parsed.assetIds })
+    if (catalog.needsFolderNavigationForSelection(parsed.folderId ? [parsed.folderId] : parsed.folderIds)) {
+      await catalog.listFoldersInBackground(settings.mergeRawPairs);
+      if (shuttingDown) return { items: [], totalCount: 0, nextCursor: null };
+    }
+    const page = await fileWorkflows.page({ ...parsed, mergeRawPairs: settings.mergeRawPairs && !parsed.assetIds }, undefined, previewWorkflow === true)
       .finally(() => { if (id) recordPerformanceElapsed('catalog-query', started, id); });
     if (shuttingDown) return page;
     if (parsed.folderId && dimensionIndexHasFolderSelection && parsed.folderId === dimensionIndexSelectedFolderId) {
@@ -900,6 +960,25 @@ function registerIpc(): void {
     }
     return page;
   });
+  const groupingOwners = new WeakSet<Electron.WebContents>();
+  const groupingId = z.string().uuid();
+  ipcMain.handle('catalog.grouping.start.v1', (event, rawId: unknown, input: unknown, mode: unknown, gap: unknown) => {
+    const owner = event.sender;
+    if (!groupingOwners.has(owner)) {
+      groupingOwners.add(owner);
+      const ownerId = owner.id;
+      owner.once('destroyed', () => catalogGrouping.cancel(ownerId));
+    }
+    if (shuttingDown) return null;
+    return catalogGrouping.start(owner.id, groupingId.parse(rawId), listCatalogAssetsInputSchema.parse(input),
+      catalogGroupingModeSchema.parse(mode), z.number().int().min(100).max(60_000).parse(gap));
+  });
+  ipcMain.handle('catalog.grouping.page.v1', (event, id: unknown, offset: unknown) =>
+    catalogGrouping.page(event.sender.id, groupingId.parse(id), z.number().int().nonnegative().parse(offset)));
+  ipcMain.handle('catalog.grouping.progress.v1', (event, id: unknown) =>
+    catalogGrouping.progress(event.sender.id, groupingId.parse(id)));
+  ipcMain.handle('catalog.grouping.cancel.v1', (event, id: unknown) =>
+    catalogGrouping.cancel(event.sender.id, groupingId.parse(id)));
   let backgroundFolderList: ReturnType<CatalogService['listFoldersInBackground']> | null = null;
   const refreshFolderTreeWhenIdle = () => {
     if (!backgroundFolderList) backgroundFolderList = (async () => {
@@ -926,58 +1005,64 @@ function registerIpc(): void {
     const settings = await appSettings.get();
     const expanded = ids(request.expandedIds);
     const selected = ids(request.selectedFolderIds);
-    let navigation = catalog.listFolderNavigation(expanded, selected, settings.mergeRawPairs, false);
-    if (navigation.stale && navigation.folders.length === 0) {
-      await catalog.listFoldersInBackground(settings.mergeRawPairs);
-      if (shuttingDown) return { folders: [], stale: false };
-      navigation = catalog.listFolderNavigation(expanded, selected, settings.mergeRawPairs, false);
-    }
+    const finish = measureCatalogSync('sidebar-response');
+    const navigation = catalog.listFolderNavigation(expanded, selected, settings.mergeRawPairs, false);
+    finish();
     if (navigation.stale && !notifyAfterFolderTreeRefresh) {
       notifyAfterFolderTreeRefresh = true;
-      void catalog.listFoldersInBackground(settings.mergeRawPairs).then(() => {
-        notifyAfterFolderTreeRefresh = false;
+      // Let the renderer paint the available rows and accept input before counting the tree.
+      void new Promise<void>((resolve) => setTimeout(resolve, 200)).then(async () => {
+        if (!shuttingDown) await catalog.listFoldersInBackground(settings.mergeRawPairs);
         if (!shuttingDown) for (const window of BrowserWindow.getAllWindows()) window.webContents.send('catalog.folders.navigation.changed.v1');
-      }).catch((error) => {
-        notifyAfterFolderTreeRefresh = false;
+      }).catch((error: unknown) => {
         console.error('Failed to refresh folder navigation', error);
-      });
+      }).finally(() => { notifyAfterFolderTreeRefresh = false; });
     }
     return navigation;
   });
-  ipcMain.handle('catalog.tags.list.v1', () => catalog.listTags());
+  const mergePhotoPairs = (requested?: boolean) => requested || mergeRawPairsSetting;
+  ipcMain.handle('catalog.tags.list.v1', async () => catalog.listTags(mergePhotoPairs()));
   ipcMain.handle('catalog.tags.delete.v1', (_event, input: unknown) => {
     catalog.deleteTag(deleteCatalogTagInputSchema.parse(input));
   });
-  ipcMain.handle('catalog.albums.list.v1', () => catalog.listAlbums());
-  ipcMain.handle('catalog.smart-collections.list.v1', () => { scheduleSmartCollectionExifIndex(); return catalog.listSmartCollectionsInBackground(); });
+  ipcMain.handle('catalog.albums.list.v1', async () => catalog.listAlbums(mergePhotoPairs()));
+  ipcMain.handle('catalog.smart-collections.list.v1', async () => { scheduleSmartCollectionExifIndex(); return catalog.listSmartCollectionsInBackground(undefined, mergePhotoPairs()); });
   ipcMain.handle('catalog.smart-collection.save.v1', async (_event, input: unknown) => {
-    const saved = catalogSmartCollectionSchema.parse(await catalog.saveSmartCollectionInBackground(saveSmartCollectionInputSchema.parse(input)));
+    const saved = catalogSmartCollectionSchema.parse(await catalog.saveSmartCollectionInBackground(saveSmartCollectionInputSchema.parse(input), mergePhotoPairs()));
     scheduleSmartCollectionExifIndex();
     return saved;
   });
   ipcMain.handle('catalog.smart-collection.delete.v1', (_event, input: unknown) => catalog.deleteSmartCollection(String(input)));
   ipcMain.handle('catalog.album.save.v1', (_event, input: unknown) =>
-    catalogAlbumSchema.parse(catalog.saveAlbum(saveCatalogAlbumInputSchema.parse(input)))
+    catalogAlbumSchema.parse(catalog.saveAlbum(saveCatalogAlbumInputSchema.parse(input), mergePhotoPairs()))
   );
   ipcMain.handle('catalog.album.delete.v1', (_event, input: unknown) => {
     const albumId = String(input);
     catalog.deleteAlbum(albumId);
   });
-  ipcMain.handle('catalog.album.assets.update.v1', (_event, input: unknown) =>
-    catalogAlbumSchema.parse(catalog.updateAlbumAssets(updateCatalogAlbumAssetsInputSchema.parse(input)))
-  );
-  ipcMain.handle('catalog.metadata.update.v1', (_event, input: unknown) => {
-    const updated = catalog.updateMetadata(updateCatalogMetadataInputSchema.parse(input));
+  ipcMain.handle('catalog.album.assets.update.v1', async (_event, input: unknown) => {
+    const parsed = updateCatalogAlbumAssetsInputSchema.parse(input);
+    if (catalogImportLocks.active) catalogImportLocks.assertEditable(catalogAssetPaths(parsed.assetIds));
+    return catalogAlbumSchema.parse(catalog.updateAlbumAssets(parsed, mergePhotoPairs(parsed.mergeRawPairs)));
+  });
+  ipcMain.handle('catalog.metadata.update.v1', async (_event, input: unknown) => {
+    const parsed = updateCatalogMetadataInputSchema.parse(input);
+    if (catalogImportLocks.active) catalogImportLocks.assertEditable(catalogAssetPaths(parsed.assetIds));
+    const updated = catalog.updateMetadata(parsed, mergePhotoPairs(parsed.mergeRawPairs));
     for (const window of BrowserWindow.getAllWindows()) window.webContents.send('catalog.changed.v1', updated);
     return updated;
   });
   ipcMain.handle('catalog.metadata.xmp.sync.v1', async (_event, input: unknown) => {
     const parsed = syncCatalogXmpInputSchema.parse(input);
+    const release = catalogImportLocks.beginEdit([
+      ...catalogAssetPaths(parsed.assetIds ?? []), ...catalogFolderPaths(parsed.folderIds ?? [])
+    ]);
     const backgroundTaskId = backgroundFileTasks.start(parsed.direction === 'read' ? '读取 XMP 元数据' : '保存 XMP 元数据');
     try {
       const report = syncCatalogXmpReportSchema.parse(await xmpMetadata.sync({
         direction: parsed.direction,
-        ...(parsed.assetIds ? { assetIds: parsed.assetIds } : {}),
+        ...(parsed.assetIds ? { assetIds: parsed.direction === 'write' && mergePhotoPairs(parsed.mergeRawPairs)
+          ? catalog.listRawSourceIds(parsed.assetIds) : parsed.assetIds } : {}),
         ...(parsed.folderIds ? { folderIds: parsed.folderIds } : {})
       }, (processed) => backgroundFileTasks.update(backgroundTaskId, processed)));
       if (report.updated > 0) for (const window of BrowserWindow.getAllWindows()) window.webContents.send('catalog.changed.v1');
@@ -986,17 +1071,21 @@ function registerIpc(): void {
     } catch (error) {
       backgroundFileTasks.finish(backgroundTaskId, error);
       throw error;
-    }
+    } finally { release(); }
   });
   ipcMain.handle('catalog.cache.refresh.v1', async (_event, input: unknown) => {
     const parsed = refreshCatalogCacheInputSchema.parse(input);
-    const assetIds = parsed.assetIds ?? [...new Set(parsed.folderIds!.flatMap((folderId) => catalog.listAssetIdsInFolder(folderId)))];
+    const assetIds = parsed.assetIds
+      ? mergePhotoPairs(parsed.mergeRawPairs) ? catalog.listRawPairIds(parsed.assetIds) : parsed.assetIds
+      : [...new Set(parsed.folderIds!.flatMap((folderId) => catalog.listAssetIdsInFolder(folderId)))];
+    localImages.clearFeatureCache();
     const taskId = backgroundFileTasks.start('更新缩略图与元数据缓存', assetIds.length);
     let processed = 0;
     let failed = 0;
     try {
       for (let offset = 0; offset < assetIds.length; offset += 64) {
         const batch = assetIds.slice(offset, offset + 64);
+        catalogGrouping.invalidate(batch);
         await imageCache.clearAssets(batch);
         let cursor = 0;
         const workers = Array.from({ length: Math.min(2, batch.length) }, async () => {
@@ -1054,32 +1143,48 @@ function registerIpc(): void {
     if (result.updated) for (const window of BrowserWindow.getAllWindows()) window.webContents.send('catalog.changed.v1');
     return result;
   });
-  ipcMain.handle('catalog.tags.update.v1', (_event, input: unknown) =>
-    catalog.updateTags(updateCatalogTagsInputSchema.parse(input))
-  );
+  ipcMain.handle('catalog.tags.update.v1', async (_event, input: unknown) => {
+    const parsed = updateCatalogTagsInputSchema.parse(input);
+    if (catalogImportLocks.active) catalogImportLocks.assertEditable(catalogAssetPaths(parsed.assetIds));
+    return catalog.updateTags(parsed, mergePhotoPairs(parsed.mergeRawPairs));
+  });
   ipcMain.handle('catalog.assets.companions.v1', async (_event, input: unknown) =>
     catalogCompanionPreviewSchema.parse(await fileOperations.previewCompanions(catalogCompanionPreviewInputSchema.parse(input)))
   );
+  ipcMain.handle('catalog.raw-sources.v1', (_event, input: unknown) => {
+    const ids = z.array(z.string().min(1)).min(1).max(500).parse(input);
+    const sources = catalog.listRawSourceIds(ids);
+    const page = catalog.listAssetPage({ assetIds: [...new Set(sources)], workflow: false, limit: sources.length });
+    const byId = new Map(page.items.map((asset) => [asset.id, asset]));
+    return sources.map((id) => byId.get(id) ?? null);
+  });
   ipcMain.handle('catalog.assets.move.v1', async (_event, input: unknown) => {
     const parsed = moveCatalogAssetsInputSchema.parse(input);
-    const companions = parsed.includeCompanions ? await fileOperations.previewCompanions(parsed.assetIds) : { files: [] };
-    const affectedIds = [...parsed.assetIds, ...companions.files.flatMap((file) => file.assetId ? [file.assetId] : [])];
+    const mergeRawPairs = parsed.mergeRawPairs || (await appSettings.get()).mergeRawPairs;
+    const sourceIds = mergeRawPairs ? catalog.listRawPairIds(parsed.assetIds) : parsed.assetIds;
+    const companions = parsed.includeCompanions ? await fileOperations.previewCompanions(sourceIds) : { files: [] };
+    const affectedIds = [...sourceIds, ...companions.files.flatMap((file) => file.assetId ? [file.assetId] : [])];
     const previous = new Map(affectedIds.map((assetId) => [assetId, catalog.resolveAssetFile(assetId)]));
-    const report = moveCatalogAssetsReportSchema.parse(await fileOperations.move(parsed));
+    const report = moveCatalogAssetsReportSchema.parse(await fileOperations.move({ ...parsed, mergeRawPairs }));
     if (report.status === 'completed') {
       await Promise.allSettled(report.files.map((file) => relocatePortableAfterFileOperation(file.assetId, previous.get(file.assetId) ?? null)));
     }
     return report;
   });
-  ipcMain.handle('catalog.assets.copy.v1', async (_event, input: unknown) =>
-    copyCatalogAssetsReportSchema.parse(
-      await fileOperations.copy(copyCatalogAssetsInputSchema.parse(input))
-    )
-  );
-  const resolveDisplayedPaths = (input: unknown): string[] => {
-    const { items } = copyDisplayedFilesInputSchema.parse(input);
+  ipcMain.handle('catalog.assets.copy.v1', async (_event, input: unknown) => {
+    const parsed = copyCatalogAssetsInputSchema.parse(input);
+    return copyCatalogAssetsReportSchema.parse(await fileOperations.copy({
+      ...parsed, mergeRawPairs: parsed.mergeRawPairs || (await appSettings.get()).mergeRawPairs
+    }));
+  });
+  const resolveDisplayedPaths = (input: unknown, mergeRawPairs: boolean): string[] => {
+    const request = copyDisplayedFilesInputSchema.parse(input);
+    const assetIds = new Set(request.items.flatMap((item) => item.kind === 'asset' ? [item.assetId] : []));
+    const items = request.includeRawPairs
+      ? [...request.items, ...catalog.listRawPairIds([...assetIds]).filter((id) => !assetIds.has(id)).map((assetId) => ({ kind: 'asset' as const, assetId }))]
+      : request.items;
     const missing = items.flatMap((item) => item.kind === 'generation-target' ? [item.assetId] : []);
-    const summaries = missing.length ? generation.listCardSummaries(missing) : {};
+    const summaries = missing.length ? generation.listCardSummaries(missing, mergeRawPairs) : {};
     const paths = items.map((item) => {
       if (item.kind === 'asset') return catalog.resolveAssetFile(item.assetId)?.path;
       if (item.kind === 'result') return generation.resolveResultFile(item.resultId);
@@ -1093,13 +1198,24 @@ function registerIpc(): void {
     }
     return [...new Set(paths as string[])];
   };
-  ipcMain.handle('catalog.files.clipboard.v1', (_event, input: unknown) => {
-    const paths = resolveDisplayedPaths(input);
+  ipcMain.handle('catalog.files.displayed-action.v1', async (_event, item: unknown, input: unknown) => {
+    const action = z.enum(['open', 'reveal', 'copy-path']).parse(input);
+    const [file] = resolveDisplayedPaths({ items: [item] }, mergePhotoPairs());
+    if (!file) throw new Error('FILE_NOT_FOUND');
+    if (action === 'copy-path') clipboard.writeText(file);
+    else if (action === 'reveal') shell.showItemInFolder(file);
+    else {
+      const reason = await shell.openPath(file);
+      if (reason) throw new Error(reason);
+    }
+  });
+  ipcMain.handle('catalog.files.clipboard.v1', async (_event, input: unknown) => {
+    const paths = resolveDisplayedPaths(input, mergePhotoPairs());
     writeFilesToClipboard(paths);
     return paths.length;
   });
-  ipcMain.handle('catalog.image.clipboard.v1', (_event, input: unknown) => {
-    const paths = resolveDisplayedPaths(input);
+  ipcMain.handle('catalog.image.clipboard.v1', async (_event, input: unknown) => {
+    const paths = resolveDisplayedPaths(input, mergePhotoPairs());
     if (paths.length !== 1) throw new Error('COPY_IMAGE_REQUIRES_ONE_FILE');
     const image = nativeImage.createFromPath(paths[0]!);
     if (image.isEmpty()) throw new Error('COPY_IMAGE_UNSUPPORTED_FORMAT');
@@ -1109,40 +1225,50 @@ function registerIpc(): void {
     'iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAA2ElEQVR4nO3aMQrCQAAFUQ9q7Qk8tGVqm9gqGBJlzROdgdQzfGS3WA+HiIiIiNjGNF1m/fEB/tnPA7SfB2g/D9B+HqD9DwH3J/M8X/nHB9jj6lv6BZABRID28wDt5wHazwO0f1OAOPkb4JsG+GX/ywHH82ke9b3jH04DNEBnQAPIAO3nAdrPA7S/W6ABGqAzoAFkgPbzAO3nAdq/6y0wwj+cBmiAzoAGkAHazwO0f/FfYp9+Hn/2VE4GWEIHaD8P0H4eoP08QPt5gPbv+iS+9lQeEREREbHODWzKz7f7aftrAAAAAElFTkSuQmCC',
     'base64'
   ));
-  ipcMain.on('catalog.files.drag.v1', (event, input: unknown) => {
+  ipcMain.on('catalog.files.drag.v1', (event, input: unknown, requestId: unknown) => {
+    if (typeof requestId !== 'string') return;
     try {
-      const paths = resolveDisplayedPaths(input);
+      const paths = resolveDisplayedPaths(input, mergePhotoPairs());
+      event.reply('catalog.files.drag.ready.v1', requestId, paths);
       // Keep the native drag badge small and avoid decoding a full resolution
       // source image on the main thread. The complete path list carries the files.
       event.sender.startDrag({ file: paths[0]!, files: paths, icon: fileDragIcon });
-    } catch { /* A missing file cannot be dragged. */ }
+    } catch {
+      event.reply('catalog.files.drag.ready.v1', requestId, []);
+    }
   });
+  const snapshotRenameSources = (assetIds: string[], merged: boolean) => new Map(
+    (merged ? catalog.listRawPairIds(assetIds) : assetIds).map((id) => [id, catalog.resolveAssetFile(id)])
+  );
+  const relocateRenamedSources = async (previous: ReturnType<typeof snapshotRenameSources>) => {
+    await Promise.allSettled([...previous].flatMap(([id, asset]) =>
+      asset && catalog.resolveAssetFile(id)?.path !== asset.path ? [relocatePortableAfterFileOperation(id, asset)] : []));
+  };
   ipcMain.handle('catalog.asset.rename.v1', async (_event, input: unknown) => {
     const parsed = renameCatalogAssetInputSchema.parse(input);
-    const previous = catalog.resolveAssetFile(parsed.assetId);
-    const report = renameCatalogAssetReportSchema.parse(await fileOperations.rename(parsed));
-    if (report.status === 'completed') await Promise.allSettled([relocatePortableAfterFileOperation(parsed.assetId, previous)]);
-    return report;
+    const mergeRawPairs = parsed.mergeRawPairs || (await appSettings.get()).mergeRawPairs;
+    const previous = snapshotRenameSources([parsed.assetId], mergeRawPairs);
+    try {
+      return renameCatalogAssetReportSchema.parse(await fileOperations.rename({ ...parsed, mergeRawPairs }));
+    } finally { await relocateRenamedSources(previous); }
   });
   ipcMain.handle('catalog.assets.rename.v1', async (_event, input: unknown) => {
     const parsed = renameCatalogAssetsInputSchema.parse(input);
-    const previous = new Map(parsed.items.map((item) => [item.assetId, catalog.resolveAssetFile(item.assetId)]));
-    const report = renameCatalogAssetsReportSchema.parse(await fileOperations.renameMany(parsed));
-    if (report.reports.length > 0) {
-      await Promise.allSettled(report.reports.filter((item) => item.status === 'completed').map((item) => relocatePortableAfterFileOperation(item.assetId, previous.get(item.assetId) ?? null)));
-    }
-    return report;
+    const mergeRawPairs = (await appSettings.get()).mergeRawPairs;
+    const items = parsed.items.map((item) => ({ ...item, mergeRawPairs: mergeRawPairs || item.mergeRawPairs }));
+    const previous = snapshotRenameSources(items.map(({ assetId }) => assetId), items.some((item) => item.mergeRawPairs));
+    try {
+      return renameCatalogAssetsReportSchema.parse(await fileOperations.renameMany({ items }));
+    } finally { await relocateRenamedSources(previous); }
   });
+  const removalInput = async (input: unknown) => {
+    const parsed = catalogAssetRemovalInputSchema.parse(input);
+    return { ...parsed, mergeRawPairs: parsed.mergeRawPairs || (await appSettings.get()).mergeRawPairs };
+  };
   ipcMain.handle('catalog.assets.remove.v1', async (_event, input: unknown) =>
-    catalogAssetRemovalReportSchema.parse(
-      await fileOperations.removeFromCatalog(catalogAssetRemovalInputSchema.parse(input))
-    )
-  );
+    catalogAssetRemovalReportSchema.parse(await fileOperations.removeFromCatalog(await removalInput(input))));
   ipcMain.handle('catalog.assets.trash.v1', async (_event, input: unknown) =>
-    catalogAssetRemovalReportSchema.parse(
-      await fileOperations.moveToSystemTrash(catalogAssetRemovalInputSchema.parse(input))
-    )
-  );
+    catalogAssetRemovalReportSchema.parse(await fileOperations.moveToSystemTrash(await removalInput(input))));
   ipcMain.handle('files.operations.list.v1', () => fileOperations.listHistory());
   ipcMain.handle('files.background.list.v1', () => backgroundFileTasks.list().map((item) => backgroundFileTaskSchema.parse(item)));
   ipcMain.handle('catalog.dimension-index.pause.v1', (_event, input: unknown) => {
@@ -1164,23 +1290,68 @@ function registerIpc(): void {
   });
 
   ipcMain.handle('catalog.folders.import.v1', async () => {
+    if (catalogImportWorker) throw new Error('已有文件夹正在索引');
     const result = await dialog.showOpenDialog({
       title: '添加照片文件夹',
       properties: ['openDirectory', 'multiSelections']
     });
-    if (result.canceled) return null;
+    if (result.canceled || shuttingDown) return null;
+    if (catalogImportWorker) throw new Error('已有文件夹正在索引');
 
-    const taskId = backgroundFileTasks.start(`关联文件夹：${result.filePaths.map((filePath) => basename(filePath)).join('、')}`);
-    let importedCount: number;
+    const roots = await Promise.all(result.filePaths.map((path) => realpath(path).catch(() => path)));
+    if (catalogImportWorker) throw new Error('已有文件夹正在索引');
+    const release = catalogImportLocks.beginScan(roots);
+    const taskId = backgroundFileTasks.start(`关联文件夹：${result.filePaths.map((filePath) => basename(filePath) || filePath).join('、')}`);
+    const folders = new Set<string>();
+    let processed = 0;
+    let lastPublished = -Infinity;
+    let changedSincePublish = false;
+    const publish = (complete: boolean, navigationChanged: boolean) => {
+      const progress: CatalogImportProgress = { folderIds: [...folders], processed, complete };
+      for (const window of BrowserWindow.getAllWindows()) {
+        window.webContents.send('catalog.import.progress.v1', progress);
+        if (navigationChanged) window.webContents.send('catalog.folders.navigation.changed.v1');
+      }
+    };
     try {
-      importedCount = await catalog.importFolders(result.filePaths, undefined, (processed) => backgroundFileTasks.update(taskId, processed));
+      const worker = new Worker(new URL('./catalog-import-worker.js', import.meta.url), {
+        workerData: { databasePath, paths: result.filePaths }
+      });
+      catalogImportWorker = worker;
+      const importedCount = await new Promise<number>((resolve, reject) => {
+        worker.on('message', (message: CatalogImportWorkerMessage) => {
+          if (message.type === 'done') {
+            resolve(message.importedCount);
+            return;
+          }
+          const firstForFolder = message.changed && !folders.has(message.folderId);
+          if (message.changed) folders.add(message.folderId);
+          processed = message.processed;
+          changedSincePublish ||= message.changed;
+          backgroundFileTasks.update(taskId, processed);
+          if (!shuttingDown && (firstForFolder || changedSincePublish && performance.now() - lastPublished >= 1_000)) {
+            publish(false, firstForFolder);
+            lastPublished = performance.now();
+            changedSincePublish = false;
+          }
+        });
+        worker.once('error', reject);
+        worker.once('exit', (code) => reject(new Error(`文件夹索引提前结束 (${code})`)));
+      });
       backgroundFileTasks.finish(taskId);
+      return catalogSnapshotSchema.parse({ importedCount });
     } catch (error) {
       backgroundFileTasks.finish(taskId, error);
       throw error;
+    } finally {
+      catalogImportWorker = null;
+      release();
+      if (!shuttingDown) {
+        catalogWatcher.watchFolders(catalog.listFolderPaths());
+        publish(true, true);
+        queueCatalogDimensionIndex(dimensionIndexSelectedFolderId, !dimensionIndexSelectedFolderId);
+      }
     }
-    catalogWatcher.watchFolders(catalog.listFolderPaths());
-    return catalogSnapshotSchema.parse({ importedCount });
   });
   ipcMain.handle('catalog.folder.relink.v1', async (_event, input: unknown) => {
     const folderId = String(input);
@@ -1193,7 +1364,8 @@ function registerIpc(): void {
       properties: ['openDirectory']
     });
     if (result.canceled || !result.filePaths[0]) return null;
-    const report = await catalog.relinkFolder(folderId, result.filePaths[0]);
+    const nextPath = result.filePaths[0];
+    const report = await withCatalogEdit([...catalogFolderPaths([folderId]), nextPath], () => catalog.relinkFolder(folderId, nextPath));
     await Promise.allSettled(report.relocations.map((item) => generation.relocatePortableResults(
       item.assetId,
       item.previousPath,
@@ -1207,14 +1379,19 @@ function registerIpc(): void {
   ipcMain.handle('catalog.folder.synchronize.v1', async (_event, input: unknown) => {
     const folderId = String(input);
     if (!/^[a-f0-9]{32}$/u.test(folderId)) throw new Error('INVALID_FOLDER_ID');
-    const report = await catalog.synchronizeFolder(folderId);
-    await Promise.allSettled(catalog.takeExternalRelocations().map((item) => generation.relocatePortableResults(
-      item.assetId, item.previousPath, item.nextPath, item.previousFileName, item.nextFileName
-    )));
-    return catalogFolderSyncReportSchema.parse(report);
+    const release = catalogImportLocks.beginScan(catalogFolderPaths([folderId]));
+    try {
+      const report = await catalog.synchronizeFolder(folderId);
+      publishExternalFolderRelocations();
+      await Promise.allSettled(catalog.takeExternalRelocations().map((item) => generation.relocatePortableResults(
+        item.assetId, item.previousPath, item.nextPath, item.previousFileName, item.nextFileName
+      )));
+      return catalogFolderSyncReportSchema.parse(report);
+    } finally { release(); }
   });
   ipcMain.on('catalog.folders.active.v1', (_event, input: unknown) => {
     if (!Array.isArray(input)) return;
+    catalogWatcher.prioritizeBrowsing(650);
     const selected = input.filter((id): id is string => typeof id === 'string' && /^[a-f0-9]{32}$/u.test(id)).slice(0, 8);
     const roots = catalog.listFolderPaths();
     const scopes = selected.flatMap((id) => {
@@ -1237,18 +1414,22 @@ function registerIpc(): void {
     return true;
   });
   ipcMain.handle('catalog.folder.rename.v1', async (_event, input: unknown) => {
-    const report = await catalog.renameFolder(renameCatalogFolderInputSchema.parse(input));
+    const parsed = renameCatalogFolderInputSchema.parse(input);
+    const report = await withCatalogEdit(catalogFolderPaths([parsed.folderId]), () => catalog.renameFolder(parsed));
     await Promise.allSettled(report.relocations.map((item) => generation.relocatePortableResults(
       item.assetId, item.previousPath, item.nextPath, item.previousFileName, item.nextFileName
     )));
     catalogWatcher.watchFolders(catalog.listFolderPaths());
     return renameCatalogFolderResultSchema.parse(report);
   });
-  ipcMain.handle('catalog.folder.create.v1', async (_event, input: unknown) =>
-    renameCatalogFolderResultSchema.parse(await catalog.createFolder(createCatalogFolderInputSchema.parse(input)))
-  );
+  ipcMain.handle('catalog.folder.create.v1', async (_event, input: unknown) => {
+    const parsed = createCatalogFolderInputSchema.parse(input);
+    const report = await withCatalogEdit(catalogFolderPaths([parsed.parentFolderId]), () => catalog.createFolder(parsed));
+    return renameCatalogFolderResultSchema.parse(report);
+  });
   ipcMain.handle('catalog.folder.move.v1', async (_event, input: unknown) => {
-    const report = await catalog.moveFolder(moveCatalogFolderInputSchema.parse(input));
+    const parsed = moveCatalogFolderInputSchema.parse(input);
+    const report = await withCatalogEdit(catalogFolderPaths([parsed.sourceFolderId, parsed.targetFolderId]), () => catalog.moveFolder(parsed));
     await Promise.allSettled(report.relocations.map((item) => generation.relocatePortableResults(
       item.assetId,
       item.previousPath,
@@ -1260,14 +1441,16 @@ function registerIpc(): void {
     return moveCatalogFolderResultSchema.parse(report);
   });
   ipcMain.handle('catalog.folder.unregister.v1', (_event, input: unknown) => {
-    const report = catalog.unregisterFolder(unregisterCatalogFolderInputSchema.parse(input).folderId);
+    const { folderId } = unregisterCatalogFolderInputSchema.parse(input);
+    catalogImportLocks.assertEditable(catalogFolderPaths([folderId]));
+    const report = catalog.unregisterFolder(folderId);
     catalogWatcher.watchFolders(catalog.listFolderPaths());
     return unregisterCatalogFolderReportSchema.parse(report);
   });
   ipcMain.handle('catalog.folder.trash.v1', async (_event, input: unknown) => {
     const folderId = String(input);
     if (!/^[a-f0-9]{32}$/u.test(folderId)) throw new Error('INVALID_FOLDER_ID');
-    await catalog.trashFolder(folderId, (folderPath) => shell.trashItem(folderPath));
+    await withCatalogEdit(catalogFolderPaths([folderId]), () => catalog.trashFolder(folderId, (folderPath) => shell.trashItem(folderPath)));
     catalogWatcher.watchFolders(catalog.listFolderPaths());
   });
   ipcMain.handle('catalog.asset.reveal.v1', (_event, input: unknown) => {
@@ -1340,6 +1523,7 @@ function registerIpc(): void {
   ipcMain.handle('agent.sessions.control.v1', (_event, input: unknown) => { const value = agentControlSchema.parse(input); return agentRuntime.control(value.sessionId, value.action, value.callId); });
   ipcMain.handle('tasks.enqueue.v1', async (_event, input: unknown) => {
     const parsed = enqueueTaskInputSchema.parse(input);
+    if (parsed.assetId && catalogImportLocks.active) catalogImportLocks.assertEditable(catalogAssetPaths([parsed.assetId]));
     if (parsed.kind === 'agent') throw new Error('请使用 Agent 会话安排任务。');
     if (parsed.kind === 'export') throw new Error('EXPORT_TASK_REQUIRES_DIRECTORY_SELECTION');
     if (parsed.kind === 'analysis' || parsed.kind === 'collection-analysis') {
@@ -1517,30 +1701,35 @@ function registerIpc(): void {
       }));
     }
   };
-  ipcMain.handle('generation.family.list.v1', (_event, input: unknown) => {
+  ipcMain.handle('generation.family.list.v1', async (_event, input: unknown) => {
     const { assetId } = listGenerationResultsInputSchema.parse(input);
     if (shuttingDown) return [];
-    return generation.listFamilyPage([assetId])[assetId] ?? [];
+    return generation.listFamilyPage([assetId], mergePhotoPairs())[assetId] ?? [];
   });
   ipcMain.handle('generation.family.page.v1', async (_event, input: unknown) => {
     const assetIds = listGenerationResultsPageInputSchema.parse(input);
     if (shuttingDown) return {};
-    const page = generation.listFamilyPage(assetIds);
+    const page = generation.listFamilyPage(assetIds, mergePhotoPairs());
     await fillMissingGenerationDimensions(Object.values(page).flat());
     return page;
   });
   ipcMain.handle('generation.cards.page.v1', async (_event, input: unknown) => {
     const assetIds = listGenerationResultsPageInputSchema.parse(input);
     if (shuttingDown) return {};
-    const summaries = generation.listCardSummaries(assetIds);
+    const summaries = generation.listCardSummaries(assetIds, mergePhotoPairs());
     const previews = Object.values(summaries).flatMap(({ latest, preferred }) => latest === preferred ? [latest] : [latest, preferred]);
     await fillMissingGenerationDimensions(previews.filter((item) => item !== null));
     return summaries;
   });
-  ipcMain.handle('generation.family.counts.v1', (_event, input: unknown) => {
+  ipcMain.handle('generation.family.counts.v1', async (_event, input: unknown) => {
     const assetIds = listGenerationResultsPageInputSchema.parse(input);
     if (shuttingDown) return {};
-    return countGenerationFamilies(join(app.getPath('userData'), 'library', 'catalog.sqlite'), assetIds);
+    const counts = await countGenerationFamilies(join(app.getPath('userData'), 'library', 'catalog.sqlite'), assetIds);
+    if (mergePhotoPairs()) {
+      const pairedIds = catalog.listAssetsWithRawPairs(assetIds);
+      for (const [id, summary] of Object.entries(generation.listCardSummaries(pairedIds, true))) counts[id] = summary.count;
+    }
+    return counts;
   });
   ipcMain.handle('generation.results.page.v1', async (_event, input: unknown) => {
     const assetIds = listGenerationResultsPageInputSchema.parse(input);
@@ -1668,6 +1857,10 @@ function createWindow(): BrowserWindow {
     }
   }
   let closing = false;
+  window.on('focus', () => {
+    if (shuttingDown) return;
+    catalogWatcher?.verifyActiveFolders();
+  });
 
   window.webContents.setWindowOpenHandler(({ url }) => {
     const parsed = new URL(url);
@@ -1796,9 +1989,11 @@ app.whenReady().then(async () => {
   appSettings = new AppSettingsService(join(app.getPath('userData'), 'settings', 'app.json'));
   const initialAppSettings = await appSettings.get();
   appLocale = initialAppSettings.locale;
+  mergeRawPairsSetting = initialAppSettings.mergeRawPairs;
   databaseBackup = new DatabaseBackupService(databasePath);
   enterStartupStage('初始化图库');
-  catalog = new CatalogService(databasePath, true);
+  catalog = new CatalogService(databasePath, 'pending');
+  catalog.prepareFolderNavigation(workspace.get().library);
   catalog.deferNameSortBackfill(() => {
     if (!shuttingDown) for (const window of BrowserWindow.getAllWindows()) window.webContents.send('catalog.changed.v1');
   });
@@ -1807,8 +2002,42 @@ app.whenReady().then(async () => {
   imageFiles = new ImageFileService(catalog, temporaryMediaIndex);
   fileWorkflows = new FileWorkflowService(join(app.getPath('userData'), 'settings', 'file-workflows.json'), catalog);
   enterStartupStage('准备关联文件夹监听');
+  const notifyCatalogSynchronization = async (root: string) => {
+    const finishNotification = measureCatalogSync('sidebar-invalidation');
+    lastWatchedCatalogChangeAt = Date.now();
+    clearTimeout(watchedDimensionIndexTimer);
+    watchedDimensionIndexTimer = setTimeout(() => {
+      if (shuttingDown) return;
+      if (dimensionIndexHasFolderSelection && dimensionIndexSelectedFolderId) scheduleCatalogDimensionIndex(dimensionIndexSelectedFolderId, false, true);
+      else scheduleCatalogDimensionIndex(null, true);
+    }, watchedCatalogQuietMs);
+    publishExternalFolderRelocations();
+    // Roots are reconciled separately, but their counts share one sidebar.
+    if (!watchedNavigationTimer) watchedNavigationTimer = setTimeout(() => {
+      watchedNavigationTimer = undefined;
+      if (shuttingDown) return;
+      for (const window of BrowserWindow.getAllWindows()) window.webContents.send('catalog.folders.navigation.changed.v1');
+    }, 250);
+    finishNotification();
+    await Promise.allSettled(catalog.takeExternalRelocations().map((item) => generation.relocatePortableResults(
+      item.assetId, item.previousPath, item.nextPath, item.previousFileName, item.nextFileName
+    )));
+    const affectedRootId = catalog.findNonOverlappingRootId(root);
+    for (const window of BrowserWindow.getAllWindows()) window.webContents.send('catalog.changed.v1', undefined, affectedRootId, 'watcher');
+  };
   catalogWatcher = new CatalogWatcher(catalog, {
-    canRunBackgroundScan: () => !shuttingDown && Date.now() - lastUserActivityAt >= 3_000 && !tasks?.hasActiveTasks(),
+    enabled: !(process.env.PHOTOALLISAI_USER_DATA && process.env.PHOTOALLISAI_WATCH_BENCH === '1'
+      && process.env.PHOTOALLISAI_WATCH_DISABLED === '1'),
+    lockIncomingWrite: (file) => catalogImportLocks.beginIncomingWrite(file, () => {
+      try {
+        const current = statSync(file);
+        return current.isFile() && catalog.isCatalogFileCurrent(file, current.size, current.mtimeMs);
+      } catch (error) {
+        return (error as NodeJS.ErrnoException).code === 'ENOENT';
+      }
+    }),
+    debounceMs: 1_500,
+    canRunBackgroundScan: () => !shuttingDown && !catalogImportWorker && Date.now() - lastUserActivityAt >= 3_000 && !tasks?.hasActiveTasks(),
     onXmpChanged: async (filePath) => (await xmpMetadata.importChangedFile(filePath)) > 0,
     onFullScanStart: (folder) => { watcherTaskIds.set(folder, backgroundFileTasks.start(`复查文件夹：${basename(folder)}`)); },
     onFullScanEnd: (folder, error) => {
@@ -1816,19 +2045,13 @@ app.whenReady().then(async () => {
       if (id) backgroundFileTasks.finish(id, error);
       watcherTaskIds.delete(folder);
     },
-    onChanged: async () => {
-    await Promise.allSettled(catalog.takeExternalRelocations().map((item) => generation.relocatePortableResults(
-      item.assetId, item.previousPath, item.nextPath, item.previousFileName, item.nextFileName
-    )));
-    if (dimensionIndexHasFolderSelection && dimensionIndexSelectedFolderId) scheduleCatalogDimensionIndex(dimensionIndexSelectedFolderId, false, true);
-    else scheduleCatalogDimensionIndex(null, true);
-    for (const window of BrowserWindow.getAllWindows()) window.webContents.send('catalog.changed.v1');
-  } });
+    onChanged: notifyCatalogSynchronization
+  });
   catalogWatcher.setActiveFolders([]);
   enterStartupStage('初始化文件操作与任务');
   fileOperations = new FileOperationService(databasePath, undefined, {
     trashItem: (filePath) => shell.trashItem(filePath)
-  }, process.platform, catalog);
+  }, process.platform, catalog, (paths) => catalogImportLocks.beginEdit(paths));
   tasks = new TaskService(databasePath);
   templates = new TemplateService(databasePath);
   imageCache = new ImageCacheService(
@@ -1870,6 +2093,10 @@ app.whenReady().then(async () => {
     }
   );
   catalogWatcher.watchFolders(catalog.listFolderPaths());
+  folderVerificationTimer = setInterval(() => {
+    if (!shuttingDown) catalogWatcher.verifyNextRoot();
+  }, 180_000);
+  folderVerificationTimer.unref();
   enterStartupStage('恢复中断的文件操作');
   const trashPurges = await generation.recoverInterruptedTrashPurges();
   const recoveredFileOperations = await fileOperations.recoverInterruptedOperations(async (change) => {
@@ -1904,7 +2131,11 @@ app.whenReady().then(async () => {
         payload.preset,
         signal,
         taskId,
-        (progress) => tasks.reportExportProgress(taskId, progress)
+        (progress) => tasks.reportExportProgress(taskId, progress),
+        async (paths) => {
+          const roots = await catalog.synchronizeExportedFiles(paths, (file, info) => catalogWatcher.noteIndexedExport(file, info));
+          for (const root of roots) await notifyCatalogSynchronization(root);
+        }
       ).finally(() => recordPerformanceElapsed('export-run', started));
       signal?.throwIfAborted();
       return report;
@@ -1912,7 +2143,17 @@ app.whenReady().then(async () => {
   }, new AgentProcessor({ catalog: { listAssets: catalog.listAssets.bind(catalog), updateMetadata: catalog.updateMetadata.bind(catalog), updateTags: catalog.updateTags.bind(catalog), removeFromCatalog: (input) => fileOperations.removeFromCatalog(input) }, files: { move: (input) => fileOperations.move(input) }, generation, providers }));
   enterStartupStage('初始化 Agent');
   const agentVision = new AgentVision(providers, imageCache, generation);
-  const localImages = new LocalImageAnalysis(imageCache);
+  localImages = new LocalImageAnalysis(imageCache);
+  catalogGrouping = new CatalogGroupingService(join(libraryDirectory, 'grouping-cache.sqlite'),
+    (input) => fileWorkflows.page({ ...input, mergeRawPairs: !input.assetIds }),
+    (id) => imageFiles.captureForGrouping(id),
+    (ids) => catalog.listRawSourceIds(ids).map((id, index) => {
+      if (id === ids[index]) return null;
+      const asset = catalog.resolveAssetFile(id);
+      return asset ? { id, sizeBytes: asset.sizeBytes, modifiedAt: asset.modifiedAt } : null;
+    }),
+    async (id, signal) => (await localImages.inspect([id], signal)).items[0]?.hash);
+
   const agentChanged = () => { for (const window of BrowserWindow.getAllWindows()) window.webContents.send('catalog.changed.v1'); };
   const agentTools = [...createAgentTools({
     catalog, providers, analysis, generation, files: fileOperations, tasks, localImages, templates,
@@ -2120,7 +2361,7 @@ app.whenReady().then(async () => {
   });
 
   enterStartupStage('注册应用接口');
-  registerIpc();
+  registerIpc(databasePath);
   taskRunner.start();
   startupReady = true;
   enterStartupStage('打开主窗口');
@@ -2161,10 +2402,15 @@ app.on('before-quit', (event) => {
   void (async () => {
     try {
       if (contentHashTimer) clearTimeout(contentHashTimer);
+      catalogGrouping?.close();
       traceCrash('watcher-stop-start');
+      clearInterval(folderVerificationTimer);
+      clearTimeout(watchedDimensionIndexTimer);
+      clearTimeout(watchedNavigationTimer);
       catalogWatcher?.stop();
       traceCrash('watcher-stop-done');
       const result = await settleBeforeShutdown([
+        ...(catalogImportWorker ? [catalogImportWorker.terminate()] : []),
         ...(workspace ? [workspace.flush()] : []),
         ...(imageCache ? [imageCache.stop().then(() => traceCrash('image-cache-stopped'))] : []),
         ...(imageFiles ? [imageFiles.close()] : []),

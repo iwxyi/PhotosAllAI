@@ -109,6 +109,35 @@ function payload(resultIndex = 1) {
 }
 
 describe('managed generation results', () => {
+  it('shows the RAW result on a merged JPEG card without moving its source identity', async () => {
+    const { service, directory, closeCatalog, outputFolderId } = await fixture(
+      () => ({ data: [{ b64_json: png.toString('base64') }] }), undefined, undefined, undefined, 'nanobanana-compatible', undefined, 200, true
+    );
+    const database = new DatabaseSync(path.join(directory, 'catalog.sqlite'));
+    try {
+      const insertAsset = database.prepare(`
+        INSERT INTO assets (id, folder_id, path, file_name, extension, size_bytes, modified_at, imported_at)
+        VALUES (?, ?, ?, ?, ?, 1, 1, 1)
+      `);
+      insertAsset.run('jpeg', outputFolderId, path.join(directory, 'photos', 'shot.jpg'), 'shot.jpg', '.jpg');
+      insertAsset.run('raw', outputFolderId, path.join(directory, 'photos', 'shot.nef'), 'shot.nef', '.nef');
+      const id = '11111111-1111-4111-8111-111111111111';
+      database.prepare(`
+        INSERT INTO generation_results
+          (id, asset_id, batch_id, version, file_name, file_path, prompt, provider_profile_id, created_at)
+        VALUES (?, 'raw', ?, 1, 'result.png', '/result.png', 'test', ?, 1)
+      `).run(id, batchId, providerId);
+      expect(service.listCardSummaries(['jpeg']).jpeg?.count).toBe(0);
+      expect(service.listCardSummaries(['jpeg'], true).jpeg).toMatchObject({ count: 1, latest: { id } });
+      expect(service.listFamilyPage(['jpeg'], true).jpeg).toMatchObject([{ id, assetId: 'raw' }]);
+      expect(service.listCardSummaries(['jpeg']).jpeg?.count).toBe(0);
+    } finally {
+      database.close();
+      service.close();
+      closeCatalog();
+    }
+  });
+
   it('finds every active descendant from the primary image without including reference-only results', async () => {
     const { service, directory, closeCatalog } = await fixture(() => ({ data: [{ b64_json: png.toString('base64') }] }));
     const database = new DatabaseSync(path.join(directory, 'catalog.sqlite'));

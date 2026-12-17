@@ -103,7 +103,8 @@ export class ExportService {
     preset?: ExportPreset,
     signal?: AbortSignal,
     requestedRunId?: string,
-    onProgress?: (progress: ExportProgress) => void
+    onProgress?: (progress: ExportProgress) => void,
+    onPublishedBatch?: (paths: string[]) => Promise<void>
   ): Promise<ExportReport> {
     signal?.throwIfAborted();
     const destinationDirectory = await realpath(requestedDirectory);
@@ -124,32 +125,64 @@ export class ExportService {
     const reportProgress = () => onProgress?.({
       id, total: uniqueIds.length, succeeded: completedFiles.size, failed: failures.length, canceled: false
     });
-    reportProgress();
-
-    for (const resultId of uniqueIds) {
-      if (signal?.aborted) break;
-      if (completedFiles.has(resultId)) continue;
-      const sourcePath = this.#results.resolveResultFile(resultId);
-      if (!sourcePath) {
-        recordFailure(resultId, 'EXPORT_RESULT_NOT_FOUND');
-        reportProgress();
-        continue;
+    const pending: string[] = [];
+    let publicationTimer: NodeJS.Timeout | undefined;
+    let catalogUpdates = Promise.resolve();
+    const flushPublished = () => {
+      clearTimeout(publicationTimer);
+      publicationTimer = undefined;
+      if (onPublishedBatch && pending.length) {
+        const paths = pending.splice(0, 32);
+        catalogUpdates = catalogUpdates.then(() => onPublishedBatch(paths)).catch((error: unknown) => {
+          console.error('Failed to register published export files', error);
+        });
       }
-      const temporaryPath = path.join(destinationDirectory, `.photoallisai-export-${id}-${resultId}.tmp`);
-      try {
-        await removeOwnedTemporaryFile(temporaryPath);
-        try {
-          const prepared = await prepareWithPreset(sourcePath, temporaryPath, this.#imageEncoder, preset, this.#results.resolveResultOriginalName?.(resultId), signal);
-          const fileName = await this.#publishPrepared(id, resultId, destinationDirectory, prepared, preset, signal);
-          completedFiles.set(resultId, fileName);
-        } finally {
-          await removeOwnedTemporaryFile(temporaryPath).catch(() => undefined);
+      return catalogUpdates;
+    };
+    const schedulePublished = () => {
+      if (!pending.length || publicationTimer) return;
+      publicationTimer = setTimeout(() => void flushPublished(), 250);
+    };
+    try {
+      if (onPublishedBatch) {
+        for (const fileName of completedFiles.values()) {
+          pending.push(path.join(destinationDirectory, fileName));
+          if (pending.length >= 32) await flushPublished();
         }
-      } catch (error) {
-        if (signal?.aborted) break;
-        recordFailure(resultId, toExportErrorCode(error));
       }
+      schedulePublished();
       reportProgress();
+
+      for (const resultId of uniqueIds) {
+        if (signal?.aborted) break;
+        if (completedFiles.has(resultId)) continue;
+        const sourcePath = this.#results.resolveResultFile(resultId);
+        if (!sourcePath) {
+          recordFailure(resultId, 'EXPORT_RESULT_NOT_FOUND');
+          reportProgress();
+          continue;
+        }
+        const temporaryPath = path.join(destinationDirectory, `.photoallisai-export-${id}-${resultId}.tmp`);
+        try {
+          await removeOwnedTemporaryFile(temporaryPath);
+          try {
+            const prepared = await prepareWithPreset(sourcePath, temporaryPath, this.#imageEncoder, preset, this.#results.resolveResultOriginalName?.(resultId), signal);
+            const fileName = await this.#publishPrepared(id, resultId, destinationDirectory, prepared, preset, signal);
+            completedFiles.set(resultId, fileName);
+          } finally {
+            await removeOwnedTemporaryFile(temporaryPath).catch(() => undefined);
+          }
+          if (onPublishedBatch) pending.push(path.join(destinationDirectory, completedFiles.get(resultId)!));
+        } catch (error) {
+          if (signal?.aborted) break;
+          recordFailure(resultId, toExportErrorCode(error));
+        }
+        reportProgress();
+        if (pending.length >= 32) await flushPublished();
+        else schedulePublished();
+      }
+    } finally {
+      await flushPublished();
     }
 
     const canceled = signal?.aborted ?? false;

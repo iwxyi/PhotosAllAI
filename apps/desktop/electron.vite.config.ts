@@ -7,7 +7,15 @@ export default defineConfig({
   main: {
     plugins: [externalizeDepsPlugin({
       exclude: ['@photoallisai/contracts', '@photoallisai/domain']
-    })]
+    })],
+    build: {
+      rollupOptions: {
+        input: {
+          index: resolve('src/main/index.ts'),
+          'catalog-import-worker': resolve('src/main/catalog-import-worker.ts')
+        }
+      }
+    }
   },
   preload: {
     plugins: [externalizeDepsPlugin()],

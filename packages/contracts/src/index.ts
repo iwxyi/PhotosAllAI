@@ -224,6 +224,13 @@ export const workspaceSessionV1Schema = z.object({
 });
 export type WorkspaceSessionV1 = z.infer<typeof workspaceSessionV1Schema>;
 
+const workspaceFolderLocationSchema = z.object({
+  id: z.string().regex(/^[a-f0-9]{32}$/u),
+  rootId: z.string().regex(/^[a-f0-9]{32}$/u),
+  relativePath: z.string().min(1).max(4096)
+});
+export type WorkspaceFolderLocation = z.infer<typeof workspaceFolderLocationSchema>;
+
 export const workspaceSessionSchema = z.object({
   version: z.literal(2),
   openTabs: z.array(workspaceTabSchema).min(1).max(100)
@@ -234,6 +241,7 @@ export const workspaceSessionSchema = z.object({
     selectedFolderId: z.string().min(1).nullable(),
     selectedAlbumId: z.string().uuid().nullable(),
     selectedFolderIds: z.array(z.string().min(1)).max(500).default([]),
+    folderLocations: z.array(workspaceFolderLocationSchema).max(256).optional(),
     selectedSmartCollection: z.string().min(1).nullable(),
     selectedTagId: z.string().uuid().nullable(),
     selectedAssetId: z.string().min(1).nullable(),
@@ -391,12 +399,21 @@ export const listCatalogAssetsInputSchema = z.object({
 
 export type ListCatalogAssetsInput = z.input<typeof listCatalogAssetsInputSchema>;
 
+export const catalogGroupingModeSchema = z.enum(['burst', 'similar']);
+export type CatalogGroupingMode = z.infer<typeof catalogGroupingModeSchema>;
+export type CatalogGroupingPage = {
+  total: number;
+  nextOffset: number | null;
+  entries: Array<{ asset: CatalogAsset; group: number; count: number }>;
+};
+
 export const catalogAssetPageSchema = z.object({
   items: z.array(catalogAssetSchema),
   totalCount: z.number().int().nonnegative(),
   nextCursor: catalogAssetCursorSchema.nullable(),
   countToken: z.string().uuid().optional(),
-  workflowStatus: fileWorkflowStatusSchema.optional()
+  workflowStatus: fileWorkflowStatusSchema.optional(),
+  workflowPending: z.literal(true).optional()
 });
 
 export type CatalogAssetPage = z.infer<typeof catalogAssetPageSchema>;
@@ -404,12 +421,14 @@ export type CatalogAssetPage = z.infer<typeof catalogAssetPageSchema>;
 export const catalogFolderSchema = z.object({
   id: z.string(),
   name: z.string().min(1),
+  countsPending: z.literal(true).optional(),
   assetCount: z.number().int().nonnegative(),
   offlineCount: z.number().int().nonnegative(),
   parentId: z.string().nullable().default(null),
   rootId: z.string(),
   depth: z.number().int().nonnegative().default(0),
-  isRoot: z.boolean().default(true)
+  isRoot: z.boolean().default(true),
+  missing: z.boolean().optional()
 });
 
 export type CatalogFolder = z.infer<typeof catalogFolderSchema>;
@@ -476,7 +495,8 @@ export type SaveCatalogAlbumInput = z.infer<typeof saveCatalogAlbumInputSchema>;
 export const updateCatalogAlbumAssetsInputSchema = z.object({
   albumId: z.string().uuid(),
   assetIds: z.array(z.string().min(1)).min(1).max(10_000),
-  mode: z.enum(['add', 'remove'])
+  mode: z.enum(['add', 'remove']),
+  mergeRawPairs: z.boolean().optional()
 });
 export type UpdateCatalogAlbumAssetsInput = z.infer<typeof updateCatalogAlbumAssetsInputSchema>;
 
@@ -515,7 +535,8 @@ export type SaveSmartCollectionInput = z.infer<typeof saveSmartCollectionInputSc
 export const moveCatalogAssetsInputSchema = z.object({
   assetIds: z.array(z.string().min(1)).min(1).max(10_000),
   targetFolderId: z.string().min(1),
-  includeCompanions: z.boolean().optional()
+  includeCompanions: z.boolean().optional(),
+  mergeRawPairs: z.boolean().optional()
 });
 
 export type MoveCatalogAssetsInput = z.infer<typeof moveCatalogAssetsInputSchema>;
@@ -544,7 +565,8 @@ export const copyDisplayedFilesInputSchema = z.object({
     z.object({ kind: z.literal('asset'), assetId: z.string().min(1) }),
     z.object({ kind: z.literal('result'), resultId: z.string().uuid() }),
     z.object({ kind: z.literal('generation-target'), assetId: z.string().min(1), fallbackAssetId: z.string().min(1), target: z.enum(['latest', 'preferred']) })
-  ])).min(1).max(1000)
+  ])).min(1).max(1000),
+  includeRawPairs: z.boolean().optional()
 });
 export type CopyDisplayedFilesInput = z.infer<typeof copyDisplayedFilesInputSchema>;
 
@@ -578,7 +600,8 @@ export const catalogCompanionPreviewInputSchema = z.array(z.string().min(1)).min
 
 export const renameCatalogAssetInputSchema = z.object({
   assetId: z.string().min(1),
-  fileName: z.string().min(1).max(255)
+  fileName: z.string().min(1).max(255),
+  mergeRawPairs: z.boolean().optional()
 });
 export type RenameCatalogAssetInput = z.infer<typeof renameCatalogAssetInputSchema>;
 
@@ -605,7 +628,8 @@ export const renameCatalogAssetsReportSchema = z.object({
 export type RenameCatalogAssetsReport = z.infer<typeof renameCatalogAssetsReportSchema>;
 
 export const catalogAssetRemovalInputSchema = z.object({
-  assetIds: z.array(z.string().min(1)).min(1).max(10_000)
+  assetIds: z.array(z.string().min(1)).min(1).max(10_000),
+  mergeRawPairs: z.boolean().optional()
 });
 export type CatalogAssetRemovalInput = z.infer<typeof catalogAssetRemovalInputSchema>;
 
@@ -664,7 +688,8 @@ export const updateCatalogMetadataInputSchema = z.object({
   rating: z.number().int().min(0).max(5).optional(),
   labelColor: z.enum(['red', 'yellow', 'green', 'blue', 'purple']).nullable().optional(),
   flag: z.enum(['picked', 'rejected', 'unflagged']).optional(),
-  favorite: z.boolean().optional()
+  favorite: z.boolean().optional(),
+  mergeRawPairs: z.boolean().optional()
 }).refine((input) => input.rating !== undefined || input.labelColor !== undefined || input.flag !== undefined || input.favorite !== undefined, {
   message: 'At least one metadata field is required'
 });
@@ -674,7 +699,8 @@ export type UpdateCatalogMetadataInput = z.infer<typeof updateCatalogMetadataInp
 export const syncCatalogXmpInputSchema = z.object({
   direction: z.enum(['read', 'write']),
   assetIds: z.array(z.string().min(1)).max(10_000).optional(),
-  folderIds: z.array(z.string().min(1)).min(1).max(100).optional()
+  folderIds: z.array(z.string().min(1)).min(1).max(100).optional(),
+  mergeRawPairs: z.boolean().optional()
 }).refine((input) => Number(Boolean(input.assetIds?.length)) + Number(Boolean(input.folderIds?.length)) === 1, {
   message: 'Provide either assetIds or folderIds'
 });
@@ -686,7 +712,8 @@ export const syncCatalogXmpReportSchema = z.object({
 export type SyncCatalogXmpReport = z.infer<typeof syncCatalogXmpReportSchema>;
 export const refreshCatalogCacheInputSchema = z.object({
   assetIds: z.array(z.string().min(1)).max(10_000).optional(),
-  folderIds: z.array(z.string().min(1)).min(1).max(100).optional()
+  folderIds: z.array(z.string().min(1)).min(1).max(100).optional(),
+  mergeRawPairs: z.boolean().optional()
 }).refine((input) => Number(Boolean(input.assetIds?.length)) + Number(Boolean(input.folderIds?.length)) === 1, {
   message: 'Provide either assetIds or folderIds'
 });
@@ -719,7 +746,8 @@ export type LightroomImportPreview = {
 export const updateCatalogTagsInputSchema = z.object({
   assetIds: z.array(z.string().min(1)).min(1).max(10_000),
   addTags: z.array(z.string().min(1).max(100)).max(50).default([]),
-  removeTagIds: z.array(z.string().uuid()).max(50).default([])
+  removeTagIds: z.array(z.string().uuid()).max(50).default([]),
+  mergeRawPairs: z.boolean().optional()
 }).refine((input) => input.addTags.length > 0 || input.removeTagIds.length > 0, {
   message: 'At least one tag operation is required'
 });
@@ -730,6 +758,12 @@ export const catalogSnapshotSchema = z.object({
 });
 
 export type CatalogSnapshot = z.infer<typeof catalogSnapshotSchema>;
+
+export type CatalogImportProgress = {
+  folderIds: string[];
+  processed: number;
+  complete: boolean;
+};
 
 export const providerKindSchema = z.enum(['openai-compatible', 'nanobanana-compatible', 'acedata-nano-banana']);
 export type ProviderKind = z.infer<typeof providerKindSchema>;
@@ -1366,7 +1400,10 @@ export interface DesktopApi {
   getFileWorkflowConfig(): Promise<FileWorkflowConfig>;
   saveFileWorkflowConfig(input: FileWorkflowConfig): Promise<FileWorkflowConfig>;
   previewFileWorkflow(input: FileWorkflowScope & { config: FileWorkflowConfig }): Promise<CatalogAssetPage>;
-  onCatalogChanged(listener: (updatedAssets?: CatalogAsset[]) => void): () => void;
+  onCatalogChanged(listener: (updatedAssets?: CatalogAsset[], affectedRootId?: string, source?: 'watcher') => void): () => void;
+  isCatalogEditLocked(assetIds: string[]): Promise<boolean>;
+  onCatalogImportLockChanged(listener: () => void): () => void;
+  onCatalogImportProgress(listener: (progress: CatalogImportProgress) => void): () => void;
   onMenuCommand(listener: (command: MenuCommand) => void): () => void;
   updateMenuState(state: MenuState): void;
   getAppInfo(): Promise<AppInfo>;
@@ -1383,10 +1420,16 @@ export interface DesktopApi {
   getWorkspaceSession(): Promise<WorkspaceSession>;
   saveWorkspaceSession(session: WorkspaceSession): Promise<WorkspaceSession>;
   listCatalogAssets(): Promise<CatalogAsset[]>;
-  listCatalogAssetPage(input: ListCatalogAssetsInput, diagnosticId?: string): Promise<CatalogAssetPage>;
+  listCatalogAssetPage(input: ListCatalogAssetsInput, diagnosticId?: string, previewWorkflow?: boolean): Promise<CatalogAssetPage>;
+  startCatalogGrouping(id: string, input: ListCatalogAssetsInput, mode: CatalogGroupingMode, gap: number): Promise<CatalogGroupingPage | null>;
+  resolveCatalogRawSources(assetIds: string[]): Promise<Array<CatalogAsset | null>>;
+  readCatalogGrouping(id: string, offset: number): Promise<CatalogGroupingPage | null>;
+  catalogGroupingProgress(id: string): Promise<{ scanned: number; matching: boolean } | null>;
+  cancelCatalogGrouping(id: string): Promise<void>;
   resolveCatalogAssetCount(token: string, diagnosticId?: string): Promise<number | null>;
   reportCatalogTiming(sample: PerformanceSample): void;
   listCatalogFolders(input?: { background?: boolean; includeUnindexed?: boolean }): Promise<CatalogFolder[]>;
+  onCatalogFoldersRelocated(listener: (relocations: Array<[string, string]>) => void): () => void;
   onCatalogFolderNavigationChanged(listener: () => void): () => void;
   listCatalogFolderNavigation(input: { expandedIds: string[]; selectedFolderIds: string[] }): Promise<CatalogFolderNavigation>;
   listCatalogTags(): Promise<CatalogTag[]>;
@@ -1408,11 +1451,13 @@ export interface DesktopApi {
   updateCatalogTags(input: UpdateCatalogTagsInput): Promise<CatalogTag[]>;
   moveCatalogAssets(input: MoveCatalogAssetsInput): Promise<MoveCatalogAssetsReport>;
   copyCatalogAssets(input: CopyCatalogAssetsInput): Promise<CopyCatalogAssetsReport>;
+  actOnDisplayedFile(item: CopyDisplayedFilesInput['items'][number], action: 'open' | 'reveal' | 'copy-path'): Promise<void>;
   copyDisplayedFiles(input: CopyDisplayedFilesInput): Promise<number>;
   copyDisplayedImage(input: CopyDisplayedFilesInput): Promise<void>;
   importExternalMedia(input: { paths: string[]; targetFolderId?: string | null }): Promise<number>;
   pasteExternalMedia(input: { targetFolderId?: string | null }): Promise<number>;
-  startDisplayedFilesDrag(input: CopyDisplayedFilesInput): void;
+  startDisplayedFilesDrag(input: CopyDisplayedFilesInput, requestId: string): void;
+  onDisplayedFilesDrag(listener: (requestId: string, paths: string[]) => void): () => void;
   previewCatalogCompanions(assetIds: string[]): Promise<CatalogCompanionPreview>;
   renameCatalogAsset(input: RenameCatalogAssetInput): Promise<RenameCatalogAssetReport>;
   renameCatalogAssets(input: RenameCatalogAssetsInput): Promise<RenameCatalogAssetsReport>;

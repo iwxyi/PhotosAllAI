@@ -5,36 +5,43 @@ import { CSS } from '@dnd-kit/utilities';
 import { createPortal } from 'react-dom';
 import { ArrowDown, ArrowUp, CalendarDays, ChevronDown, Folder, Grid2X2, LoaderCircle, Plus, RotateCcw, SlidersHorizontal, X } from 'lucide-react';
 import { browseDimensions, browseLabels, defaultGroupOrder, type BrowseDimension, type BrowseFilters } from './catalog-browse';
+import type { CatalogGroupingMode } from '@photoallisai/contracts';
 import { ToolbarCustomizeRow } from './toolbar-customize-row';
 
 const dimensions = Object.keys(browseDimensions) as BrowseDimension[];
+const relationLabels = { burst: '连拍', similar: '相似图' } as const;
+type GroupControl = BrowseDimension | CatalogGroupingMode;
+const groupControls: GroupControl[] = [...dimensions, 'burst', 'similar'];
+const isRelation = (id: string): id is CatalogGroupingMode => id === 'burst' || id === 'similar';
+const isGroupControl = (id: string): id is GroupControl => isRelation(id) || dimensions.includes(id as BrowseDimension);
+const groupLabel = (id: GroupControl) => isRelation(id) ? relationLabels[id] : browseLabels[id];
 const toolLabels: Record<string, string> = { title: '标题', count: '文件数量', workflow: '流程配置', version: '流程版本', view: '视图', sort: '排序', search: '搜索', mediaTypeFilter: '媒体类型筛选', stars: '星级', flags: '留用', colors: '颜色', favorites: '收藏', reset: '重置' };
 const toolIds = Object.keys(toolLabels);
 const defaultTools = toolIds.filter((id) => !['sort', 'search', 'view'].includes(id));
-const allItems = ['title', 'count', 'date', 'folder', ...dimensions.filter((id) => id !== 'date' && id !== 'folder'), 'spacer-default', ...toolIds.filter((id) => id !== 'title' && id !== 'count')];
+const allItems = ['title', 'count', 'date', 'folder', ...groupControls.filter((id) => id !== 'date' && id !== 'folder'), 'spacer-default', ...toolIds.filter((id) => id !== 'title' && id !== 'count')];
 const orderKey = 'photoallisai.catalog-toolbar-order.v2';
 const visibleToolsKey = 'photoallisai.catalog-toolbar-tools.v3';
 const isDecoration = (id: string) => id.startsWith('spacer-') || id.startsWith('separator-');
-const labelFor = (id: string) => isDecoration(id) ? (id.startsWith('spacer-') ? '弹性空白' : '分割线') : toolLabels[id] ?? `分组:${id === 'mediaType' ? '媒体' : browseLabels[id as BrowseDimension]}`;
-const isDimension = (id: string): id is BrowseDimension => dimensions.includes(id as BrowseDimension);
+const labelFor = (id: string) => isDecoration(id) ? (id.startsWith('spacer-') ? '弹性空白' : '分割线') : toolLabels[id] ?? `分组:${id === 'mediaType' ? '媒体' : groupLabel(id as GroupControl)}`;
 
 function SortableFacet({ id, active, children }: { id: string; active: boolean; children: ReactNode }): React.JSX.Element {
-  const { attributes, listeners, setNodeRef, setActivatorNodeRef, transform, transition, isDragging } = useSortable({ id, disabled: !isDimension(id) });
+  const { attributes, listeners, setNodeRef, setActivatorNodeRef, transform, transition, isDragging } = useSortable({ id, disabled: !isGroupControl(id) });
   const style: CSSProperties = { transform: CSS.Translate.toString(transform), transition, zIndex: isDragging ? 10 : undefined };
-  return <span ref={(node) => { setNodeRef(node); setActivatorNodeRef(node); }} style={style} className={`${isDimension(id) ? 'catalog-facet' : 'catalog-toolbar-tool'}${active ? ' is-active' : ''}${isDragging ? ' is-dragging' : ''}`} data-catalog-tool={id} {...(isDimension(id) ? attributes : {})} {...(isDimension(id) ? listeners : {})} role="group" aria-label={`${labelFor(id)}${isDimension(id) ? '分组按钮' : '工具'}`}>{children}</span>;
+  return <span ref={(node) => { setNodeRef(node); setActivatorNodeRef(node); }} style={style} className={`${isGroupControl(id) ? 'catalog-facet' : 'catalog-toolbar-tool'}${active ? ' is-active' : ''}${isDragging ? ' is-dragging' : ''}`} data-catalog-tool={id} {...(isGroupControl(id) ? attributes : {})} {...(isGroupControl(id) ? listeners : {})} role="group" aria-label={`${labelFor(id)}${isGroupControl(id) ? '分组按钮' : '工具'}`}>{children}</span>;
 }
 
-export function CatalogBrowseControls({ value, onChange, pending = 0, total = 0, tools = {} }: {
+export function CatalogBrowseControls({ value, onChange, pending = 0, total = 0, grouping, tools = {} }: {
   value: BrowseFilters;
   onChange: (next: BrowseFilters) => void;
   pending?: number;
   total?: number;
+  grouping?: { scanned: number; matching: boolean; error?: string; retry: () => void } | undefined;
   tools?: Record<string, ReactNode>;
 }): React.JSX.Element {
-  const [visible, setVisible] = useState<BrowseDimension[]>(() => {
+  const [visible, setVisible] = useState<GroupControl[]>(() => {
     try {
       const saved: unknown = JSON.parse(localStorage.getItem('photoallisai.catalog-filter-fields') ?? 'null');
-      if (Array.isArray(saved)) return dimensions.filter((dimension) => saved.includes(dimension));
+      if (Array.isArray(saved)) return groupControls.filter((dimension) => saved.includes(dimension));
     } catch { /* restricted storage */ }
     return [];
   });
@@ -65,9 +72,9 @@ export function CatalogBrowseControls({ value, onChange, pending = 0, total = 0,
     useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates })
   );
-  const displayedDimensions = toolbarOrder.filter((id) => isDecoration(id) || (isDimension(id) ? visible.includes(id) : shownTools.includes(id) && Boolean(tools[id])));
+  const displayedDimensions = toolbarOrder.filter((id) => isDecoration(id) || (isGroupControl(id) ? visible.includes(id) : shownTools.includes(id) && Boolean(tools[id])));
   const [exifOpen, setExifOpen] = useState(false);
-  const menuItems = toolbarOrder.filter((id) => !isDimension(id) || browseDimensions[id].section === 'file' || exifOpen);
+  const menuItems = toolbarOrder.filter((id) => !isGroupControl(id) || isRelation(id) || browseDimensions[id].section === 'file' || exifOpen);
   const menuRef = useRef<HTMLDivElement>(null);
   const sorting = useRef(false);
   const previousFocus = useRef<HTMLElement | null>(null);
@@ -95,7 +102,16 @@ export function CatalogBrowseControls({ value, onChange, pending = 0, total = 0,
     window.addEventListener('resize', resize);
     return () => { window.removeEventListener('pointerdown', close); window.removeEventListener('keydown', key, true); window.removeEventListener('resize', resize); if (focusedBeforeOpen?.isConnected) focusedBeforeOpen.focus({ preventScroll: true }); };
   }, [menu]);
-  const toggleGroup = (dimension: BrowseDimension) => onChange({ ...value, groupBy: value.groupBy.includes(dimension) ? value.groupBy.filter((item) => item !== dimension) : [...value.groupBy, dimension] });
+  const isActive = (id: GroupControl) => isRelation(id) ? value.groupingMode === id : value.groupBy.includes(id);
+  const toggleGroup = (id: GroupControl) => {
+    if (isRelation(id)) {
+      onChange({ ...value, groupingMode: value.groupingMode === id ? undefined : id, groupBy: [] });
+      setMenu(null);
+    } else {
+      const groupBy = isActive(id) ? value.groupBy.filter((item) => item !== id) : [...value.groupBy, id];
+      onChange({ ...value, groupingMode: undefined, groupBy });
+    }
+  };
   const toggleOrder = (dimension: BrowseDimension) => onChange({ ...value, groupOrder: { ...value.groupOrder, [dimension]: (value.groupOrder[dimension] ?? defaultGroupOrder(dimension)) === 'asc' ? 'desc' : 'asc' } });
   const openMenu = (x: number, y: number) => {
     previousFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -120,7 +136,7 @@ export function CatalogBrowseControls({ value, onChange, pending = 0, total = 0,
     try { localStorage.setItem(orderKey, JSON.stringify(next)); } catch { /* restricted storage */ }
   };
   const toggleVisible = (id: string) => {
-    if (isDimension(id)) {
+    if (isGroupControl(id)) {
       const next = visible.includes(id) ? visible.filter((item) => item !== id) : [...visible, id];
       setVisible(next);
       try { localStorage.setItem('photoallisai.catalog-filter-fields', JSON.stringify(next)); } catch { /* restricted storage */ }
@@ -139,8 +155,11 @@ export function CatalogBrowseControls({ value, onChange, pending = 0, total = 0,
     <SortableContext items={displayedDimensions} strategy={rectSortingStrategy}>
     {displayedDimensions.map((dimension) => {
       if (isDecoration(dimension)) return <span key={dimension} data-catalog-tool={dimension} className={dimension.startsWith('spacer-') ? 'toolbar-layout-spacer' : 'viewer-toolbar-separator'} aria-hidden="true" />;
-      if (!isDimension(dimension)) return <SortableFacet id={dimension} active={false} key={dimension}>{tools[dimension]}</SortableFacet>;
-      const active = value.groupBy.includes(dimension);
+      if (!isGroupControl(dimension)) return <SortableFacet id={dimension} active={false} key={dimension}>{tools[dimension]}</SortableFacet>;
+      const active = isActive(dimension);
+      if (isRelation(dimension)) return <SortableFacet id={dimension} active={active} key={dimension}>
+        <button type="button" aria-label={`按${groupLabel(dimension)}分组`} aria-pressed={active} title={`按${groupLabel(dimension)}分组`} onClick={() => toggleGroup(dimension)}><Grid2X2 size={13} /><span>{groupLabel(dimension)}</span></button>
+      </SortableFacet>;
       const ascending = (value.groupOrder[dimension] ?? defaultGroupOrder(dimension)) === 'asc';
       const Icon = dimension === 'folder' ? Folder : dimension === 'format' ? Grid2X2 : ['date', 'month', 'year', 'exifDay', 'exifMonth', 'exifYear'].includes(dimension) ? CalendarDays : SlidersHorizontal;
       const label = browseLabels[dimension];
@@ -153,10 +172,15 @@ export function CatalogBrowseControls({ value, onChange, pending = 0, total = 0,
     </DndContext>
     </div>
     <button className="catalog-facet-options" type="button" aria-label="配置图库工具栏" title="自定义工具栏" onClick={(event) => { const rect = event.currentTarget.getBoundingClientRect(); openMenu(rect.left, rect.bottom + 4); }}><ChevronDown size={12} /></button>
+    {grouping && <span className="catalog-group-loading" role="status">
+      {grouping.error
+        ? <button type="button" title={grouping.error} onClick={grouping.retry}>分组失败，重试</button>
+        : <><LoaderCircle size={12} />{grouping.matching ? '正在归并分组' : `已检查 ${grouping.scanned} 张`}</>}
+    </span>}
     {pending > 0 && <span className="catalog-group-loading" role="status" title="读取分组元数据"><LoaderCircle size={12} />{Math.max(0, total - pending)} / {total}</span>}
     {menu && createPortal(<div className="toolbar-customize-backdrop" onPointerDown={(event) => { if (event.target === event.currentTarget) setMenu(null); }}><div ref={menuRef} className="toolbar-customize" role="dialog" aria-modal="true" tabIndex={-1} aria-label="配置图库工具栏" style={{ left: menu.x, top: menu.y }} onKeyDown={(event) => {
       if (event.key !== 'Tab') return;
-      const controls = [...event.currentTarget.querySelectorAll<HTMLElement>('button:not(:disabled), input')];
+      const controls = [...event.currentTarget.querySelectorAll<HTMLElement>('button:not(:disabled), input, select')];
       const index = controls.indexOf(document.activeElement as HTMLElement);
       event.preventDefault();
       controls[(index + (event.shiftKey ? -1 : 1) + controls.length) % controls.length]?.focus();
@@ -171,7 +195,11 @@ export function CatalogBrowseControls({ value, onChange, pending = 0, total = 0,
       <DndContext sensors={sensors} collisionDetection={closestCenter} onDragStart={() => { sorting.current = true; }} onDragCancel={() => { sorting.current = false; }} onDragEnd={({ active, over }) => { sorting.current = false; if (over) reorder(String(active.id), String(over.id)); }}>
       <SortableContext items={menuItems} strategy={verticalListSortingStrategy}>
       {menuItems.map((id) => <ToolbarCustomizeRow id={id} label={labelFor(id)} key={id}>
-        {isDecoration(id) ? <><span className="toolbar-layout-label">{labelFor(id)}</span><button type="button" aria-label={`移除${labelFor(id)}`} title="移除" onClick={() => removeDecoration(id)}><X size={13} /></button></> : <label><input type="checkbox" checked={isDimension(id) ? visible.includes(id) : shownTools.includes(id)} onChange={() => toggleVisible(id)} />{labelFor(id)}</label>}
+        {isDecoration(id) ? <><span className="toolbar-layout-label">{labelFor(id)}</span><button type="button" aria-label={`移除${labelFor(id)}`} title="移除" onClick={() => removeDecoration(id)}><X size={13} /></button></> : <label><input type="checkbox" checked={isGroupControl(id) ? visible.includes(id) : shownTools.includes(id)} onChange={() => toggleVisible(id)} />{labelFor(id)}</label>}
+        {isGroupControl(id) && <button type="button" aria-pressed={isActive(id)} aria-label={`菜单中按${groupLabel(id)}分组`} onClick={() => toggleGroup(id)}>{isActive(id) ? '取消' : '分组'}</button>}
+        {id === 'burst' && <select aria-label="连拍间隔" title="连拍间隔" value={value.burstGap ?? 1_000} onChange={(event) => onChange({ ...value, burstGap: Number(event.target.value) })}>
+          <option value={500}>0.5 秒</option><option value={1000}>1 秒</option><option value={2000}>2 秒</option><option value={3000}>3 秒</option><option value={5000}>5 秒</option>
+        </select>}
       </ToolbarCustomizeRow>)}
       </SortableContext>
       </DndContext>

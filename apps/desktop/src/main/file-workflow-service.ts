@@ -36,9 +36,10 @@ export class FileWorkflowService {
   readonly #path: string;
   readonly #catalog: CatalogService;
   #saving: Promise<unknown> = Promise.resolve();
+  #publishing: Promise<void> = Promise.resolve();
   #shutdown = new AbortController();
   #activePages = new Set<Promise<CatalogAssetPage>>();
-  #membership: { key: string; value: Promise<WorkflowMembership> } | undefined;
+  #membership: { key: string; value: Promise<WorkflowMembership>; resolved?: WorkflowMembership } | undefined;
   #projectionInFlight = new Map<string, Promise<{ items: CatalogAsset[]; status: NonNullable<CatalogAssetPage['workflowStatus']> }>>();
   constructor(settingsPath: string, catalog: CatalogService) { this.#path = settingsPath; this.#catalog = catalog; }
 
@@ -74,9 +75,9 @@ export class FileWorkflowService {
     await Promise.allSettled(this.#activePages);
   }
 
-  async page(rawInput: ListCatalogAssetsInput, override?: FileWorkflowConfig): Promise<CatalogAssetPage> {
+  async page(rawInput: ListCatalogAssetsInput, override?: FileWorkflowConfig, preview = false): Promise<CatalogAssetPage> {
     if (this.#shutdown.signal.aborted) return emptyPage();
-    const pending = this.#readPage(rawInput, override);
+    const pending = this.#readPage(rawInput, override, preview);
     this.#activePages.add(pending);
     try {
       return await pending;
@@ -88,39 +89,44 @@ export class FileWorkflowService {
     }
   }
 
-  async #readPage(rawInput: ListCatalogAssetsInput, override?: FileWorkflowConfig): Promise<CatalogAssetPage> {
+  async #readPage(rawInput: ListCatalogAssetsInput, override: FileWorkflowConfig | undefined, preview: boolean): Promise<CatalogAssetPage> {
     const input = listCatalogAssetsInputSchema.parse(rawInput);
     const config = override ?? await this.get();
     this.#shutdown.signal.throwIfAborted();
     if (input.assetIds || !input.workflow || (!config.defaultPresetId && !Object.keys(config.folders).length && !Object.keys(config.albums).length)) return this.#catalog.listAssetPage(input);
+    const scope: FileWorkflowScope = { folderId: input.folderId, albumId: input.albumId };
+    const cacheInput = { ...input, cursor: null, cursorDirection: 'after' as const, offset: undefined, limit: undefined, totalCountHint: undefined, deferTotalCount: undefined };
+    const getCacheKey = () => createHash('sha256').update(JSON.stringify([this.#catalog.catalogVersion(), config, cacheInput])).digest('hex');
+    const cached = this.#catalog.readWorkflowProjectionPage(getCacheKey(), input);
+    if (cached) return cached;
+    const known = this.#membership?.key === this.#membershipKey(config, scope) ? this.#membership.resolved : undefined;
+    if (known?.entries.size === 0) return this.#ordinaryPage(input, known);
+    if (preview && !input.cursor && input.offset === undefined) {
+      return { ...this.#catalog.listAssetPage(input), workflowPending: true };
+    }
+
     const folders = input.folderId
-      ? this.#catalog.listFolderAncestors(input.folderId, input.mergeRawPairs)
+      ? await this.#catalog.listFolderAncestors(input.folderId, input.mergeRawPairs)
       : await this.#catalog.listFoldersInBackground(input.mergeRawPairs);
-    // A disabled folder needs ordinary indexed paging unless a descendant
-    // explicitly enables its own workflow. Avoid reading the entire catalog
-    // and running the workflow matcher for these common small-folder views.
+    // Disabled folders only need a projection when an eligible child has a binding.
     if (input.folderId && !input.albumId && resolveFileWorkflow(config, folders, input.folderId, null).preset === null) {
       const hasEnabledDescendant = this.#catalog.hasFolderDescendant(input.folderId, Object.entries(config.folders)
         .filter(([, binding]) => binding.mode !== 'off').map(([id]) => id), input.mergeRawPairs);
       if (!hasEnabledDescendant) return this.#catalog.listAssetPage(input);
     }
-    const scope: FileWorkflowScope = { folderId: input.folderId, albumId: input.albumId };
-    const cacheInput = { ...input, cursor: null, cursorDirection: 'after' as const, offset: undefined, limit: undefined, totalCountHint: undefined, deferTotalCount: undefined };
-    const cacheKey = createHash('sha256').update(JSON.stringify([this.#catalog.catalogVersion(), config, cacheInput])).digest('hex');
-    const cached = this.#catalog.readWorkflowProjectionPage(cacheKey, input);
-    if (cached) return cached;
+    const cacheKey = getCacheKey();
     const membership = await this.#getMembership(config, folders, scope);
     this.#shutdown.signal.throwIfAborted();
-    if (membership.entries.size === 0) {
-      return { ...this.#catalog.listAssetPage(input),
-        workflowStatus: { enabled: membership.enabled, matched: 0, unmatched: membership.count, conflicts: 0 } };
-    }
+    if (membership.entries.size === 0) return this.#ordinaryPage(input, membership);
     let projection = this.#projectionInFlight.get(cacheKey);
     if (!projection) {
       projection = this.#buildProjection(input, membership).then(async (built) => {
-        this.#shutdown.signal.throwIfAborted();
-        const currentKey = createHash('sha256').update(JSON.stringify([this.#catalog.catalogVersion(), config, cacheInput])).digest('hex');
-        if (currentKey === cacheKey) await this.#catalog.saveWorkflowProjection(cacheKey, built.items, built.status, this.#shutdown.signal);
+        const publish = this.#publishing.then(async () => {
+          this.#shutdown.signal.throwIfAborted();
+          if (getCacheKey() === cacheKey) await this.#catalog.saveWorkflowProjection(cacheKey, built.items, built.status, this.#shutdown.signal);
+        });
+        this.#publishing = publish.catch(() => undefined);
+        await publish;
         return built;
       });
       this.#projectionInFlight.set(cacheKey, projection);
@@ -133,16 +139,24 @@ export class FileWorkflowService {
     return this.#catalog.readWorkflowProjectionPage(cacheKey, input) ?? this.#slicePage(built.items, built.status, input);
   }
 
+  #ordinaryPage(input: ListCatalogAssetsInput, membership: WorkflowMembership): CatalogAssetPage {
+    return { ...this.#catalog.listAssetPage(input),
+      workflowStatus: { enabled: membership.enabled, matched: 0, unmatched: membership.count, conflicts: 0 } };
+  }
+
+  #membershipKey(config: FileWorkflowConfig, scope: FileWorkflowScope): string {
+    return JSON.stringify([this.#catalog.workflowMembershipVersion(), config, scope]);
+  }
+
   #getMembership(config: FileWorkflowConfig, folders: CatalogFolder[], scope: FileWorkflowScope): Promise<WorkflowMembership> {
-    const version = this.#catalog.workflowMembershipVersion();
-    const key = JSON.stringify([version, config, scope]);
+    const key = this.#membershipKey(config, scope);
     if (this.#membership?.key === key) return this.#membership.value;
     const value = this.#collectMembership(config, folders, scope);
     this.#membership = { key, value };
     void value.then((result) => {
-      if (this.#membership?.value === value && (result.entries.size > 20_000 || this.#catalog.workflowMembershipVersion() !== version)) {
-        this.#membership = undefined;
-      }
+      if (this.#membership?.value !== value) return;
+      if (result.entries.size > 20_000 || this.#membershipKey(config, scope) !== key) this.#membership = undefined;
+      else this.#membership.resolved = result;
     }, () => { if (this.#membership?.value === value) this.#membership = undefined; });
     return value;
   }
