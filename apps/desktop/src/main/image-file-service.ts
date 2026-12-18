@@ -21,7 +21,11 @@ export class ImageFileService {
   constructor(private readonly catalog: Pick<CatalogService, 'resolveAssetFile'>, private readonly temporaryIndex?: TemporaryMediaIndex) {}
 
   resolve(id: string): string | null {
-    return this.temporaryIndex?.resolve(id) ?? this.#temporary.get(id) ?? this.catalog.resolveAssetFile(id)?.path ?? null;
+    return this.resolveTemporary(id) ?? this.catalog.resolveAssetFile(id)?.path ?? null;
+  }
+
+  resolveTemporary(id: string): string | null {
+    return this.temporaryIndex?.resolve(id) ?? this.#temporary.get(id) ?? null;
   }
 
   async captureForGrouping(id: string): Promise<{ device: string; time: number } | null> {
@@ -49,6 +53,31 @@ export class ImageFileService {
     const date = raw.SubSecDateTimeOriginal ?? raw.DateTimeOriginal;
     const time = typeof date === 'object' && date && 'toDate' in date && typeof date.toDate === 'function' ? date.toDate().getTime() : NaN;
     return rawDevice && Number.isFinite(time) ? { device: rawDevice, time } : null;
+  }
+
+  async developMetadata(file: string): Promise<{
+    cameraModel?: string; lensModel?: string; iso?: number;
+    aperture?: number; focalLength?: number; focusDistance?: number;
+  }> {
+    this.#exiftool ??= new ExifTool({ maxProcs: 2 });
+    const tags = await this.#exiftool.read(file, { readArgs: ['-n'] });
+    const positive = (value: unknown) => {
+      const number = typeof value === 'number' ? value : Number.parseFloat(String(value));
+      return Number.isFinite(number) && number > 0 ? number : undefined;
+    };
+    const aperture = positive(tags.FNumber);
+    const iso = positive(tags.ISO);
+    const focalLength = positive(tags.FocalLength);
+    const lower = positive(tags.FocusDistanceLower);
+    const upper = positive(tags.FocusDistanceUpper);
+    return {
+      ...(typeof tags.Model === 'string' ? { cameraModel: tags.Model.trim() } : {}),
+      ...(typeof tags.LensModel === 'string' ? { lensModel: tags.LensModel.trim() } : {}),
+      ...(aperture ? { aperture } : {}),
+      ...(iso ? { iso } : {}),
+      ...(focalLength ? { focalLength } : {}),
+      ...(lower && upper && lower <= upper && upper < 100 ? { focusDistance: Math.sqrt(lower * upper) } : {})
+    };
   }
 
   async close(): Promise<void> {

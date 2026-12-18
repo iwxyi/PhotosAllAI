@@ -563,6 +563,7 @@ export type CopyCatalogAssetsInput = z.infer<typeof copyCatalogAssetsInputSchema
 export const copyDisplayedFilesInputSchema = z.object({
   items: z.array(z.discriminatedUnion('kind', [
     z.object({ kind: z.literal('asset'), assetId: z.string().min(1) }),
+    z.object({ kind: z.literal('displayed-asset'), assetId: z.string().min(1) }),
     z.object({ kind: z.literal('result'), resultId: z.string().uuid() }),
     z.object({ kind: z.literal('generation-target'), assetId: z.string().min(1), fallbackAssetId: z.string().min(1), target: z.enum(['latest', 'preferred']) })
   ])).min(1).max(1000),
@@ -1236,6 +1237,7 @@ export const collectionAnalysisReportSchema = z.object({
 export type CollectionAnalysisReport = z.infer<typeof collectionAnalysisReportSchema>;
 
 export const generationTaskPayloadSchema = z.object({
+  maskedDevelop: z.lazy(() => maskedDevelopSnapshotSchema).optional(),
   sourceResultId: z.string().uuid().optional(),
   inputSources: z.array(z.discriminatedUnion('kind', [
     z.object({ kind: z.literal('asset'), assetId: z.string().min(1) }),
@@ -1258,6 +1260,9 @@ export const generationTaskPayloadSchema = z.object({
   disabledActionIds: z.array(z.string().min(1).max(200)).max(1_000).optional().default([]),
   userInstruction: z.string().max(20_000).optional().default('')
 }).superRefine((payload, context) => {
+  if (payload.maskedDevelop && (payload.outputFolderId || payload.sourceResultId || payload.inputSources)) {
+    context.addIssue({ code: 'custom', message: 'Masked edits require one catalog source', path: ['maskedDevelop'] });
+  }
   if (payload.outputFolderId) {
     if (payload.sourceResultId || !payload.textItemId) {
       context.addIssue({ code: 'custom', message: 'Folder generation requires a text item and no legacy source result', path: ['outputFolderId'] });
@@ -1384,7 +1389,146 @@ export type ImageCacheStats = z.infer<typeof imageCacheStatsSchema>;
 export const pruneImageCacheInputSchema = z.object({ maxBytes: z.number().int().nonnegative().max(100 * 1024 * 1024 * 1024) });
 
 export * from './agent';
+export const photoDevelopCurveChannels = ['rgb', 'red', 'green', 'blue'] as const;
+export const photoDevelopHslColors = ['red', 'orange', 'yellow', 'green', 'aqua', 'blue', 'purple', 'magenta'] as const;
+export const photoDevelopMaxCurvePoints = 16;
+const photoDevelopCurveSchema = z.array(z.object({
+  x: z.number().int().min(0).max(255),
+  y: z.number().int().min(0).max(255)
+})).min(2).max(photoDevelopMaxCurvePoints).refine(
+  (points) => points[0]?.x === 0 && points.at(-1)?.x === 255
+    && points.every((point, index) => index === 0 || point.x > points[index - 1]!.x),
+  'Curve points must span 0–255 in strictly increasing input order'
+);
+const photoDevelopColorOffset = z.number().int().min(-100).max(100);
+const photoDevelopHslSchema = z.object({ hue: photoDevelopColorOffset, saturation: photoDevelopColorOffset, lightness: photoDevelopColorOffset });
+export const photoDevelopMaxMasks = 16;
+export const photoDevelopGroups = ['light', 'whiteBalance', 'color', 'curves', 'hsl', 'detail'] as const;
+export type PhotoDevelopGroup = typeof photoDevelopGroups[number];
+const photoDevelopPointSchema = z.object({ x: z.number().min(0).max(1), y: z.number().min(0).max(1) });
+export const photoDevelopMaxMaskComponents = 128;
+export const photoDevelopMaxBrushPoints = 1024;
+export const photoDevelopPersonRegions = ['person', 'background', 'face', 'body', 'hair', 'clothes'] as const;
+export const photoDevelopSceneRegions = ['sky', 'grass', 'ground', 'road', 'water', 'trees'] as const;
+export const photoDevelopSemanticRegions = [...photoDevelopPersonRegions, ...photoDevelopSceneRegions] as const;
+export const photoDevelopLocalSliders = ['contrast', 'highlights', 'shadows', 'whites', 'blacks', 'temperature', 'tint', 'saturation'] as const;
+const photoDevelopMaskShapes = [
+  z.object({
+    kind: z.enum(['linear', 'radial']), start: photoDevelopPointSchema, end: photoDevelopPointSchema,
+    feather: z.number().min(0.01).max(1)
+  }).refine(({ kind, start, end }) => kind === 'linear'
+    ? Math.hypot(end.x - start.x, end.y - start.y) >= 0.005
+    : Math.min(Math.abs(end.x - start.x), Math.abs(end.y - start.y)) >= 0.005,
+  'The gradient must cover a nonzero image region'),
+  z.object({ kind: z.literal('brush'), points: z.array(photoDevelopPointSchema).min(1).max(photoDevelopMaxBrushPoints),
+    radius: z.number().min(0.005).max(0.2), feather: z.number().min(0.01).max(1) }),
+  z.object({ kind: z.enum(['color', 'luminance']), sample: photoDevelopPointSchema,
+    tolerance: z.number().min(0.01).max(1) }),
+  z.object({ kind: z.literal('semantic'), region: z.enum(photoDevelopSemanticRegions), anchor: photoDevelopPointSchema.optional() })
+] as const;
+const photoDevelopMaskShapeSchema = z.union(photoDevelopMaskShapes);
+const photoDevelopMaskComponentSchema = z.object({
+  operation: z.enum(['add', 'subtract', 'intersect']), shape: photoDevelopMaskShapeSchema
+});
+const photoDevelopMaskSchema = photoDevelopMaskShapeSchema.and(z.object({
+  id: z.uuid(),
+  exposure: z.number().min(-4).max(4),
+  local: z.partialRecord(z.enum(photoDevelopLocalSliders), photoDevelopColorOffset).optional(),
+  inverted: z.boolean(),
+  enabled: z.boolean(),
+  components: z.array(photoDevelopMaskComponentSchema).max(photoDevelopMaxMaskComponents).optional()
+}));
+export type PhotoDevelopMask = z.infer<typeof photoDevelopMaskSchema>;
+export type PhotoDevelopMaskShape = z.infer<typeof photoDevelopMaskShapeSchema>;
+export type PhotoDevelopMaskComponent = z.infer<typeof photoDevelopMaskComponentSchema>;
+export type PhotoDevelopSemanticRegion = typeof photoDevelopSemanticRegions[number];
+
+const cropRectSchema = z.object({
+  x: z.number().min(0).max(1), y: z.number().min(0).max(1),
+  width: z.number().min(.01).max(1), height: z.number().min(.01).max(1)
+}).refine(({ x, y, width, height }) => x + width <= 1.000001 && y + height <= 1.000001);
+const photoDevelopGeometrySchema = z.object({
+  crop: cropRectSchema, turns: z.number().int().min(0).max(3),
+  angle: z.number().min(-45).max(45), flipX: z.boolean(), flipY: z.boolean()
+});
+export type PhotoDevelopCropRect = z.infer<typeof cropRectSchema>;
+export type PhotoDevelopGeometry = z.infer<typeof photoDevelopGeometrySchema>;
+const detailAmount = z.number().int().min(0).max(100);
+const photoDevelopDetailSchema = z.object({
+  sharpening: z.number().int().min(0).max(150), radius: z.number().min(.5).max(3),
+  sharpDetail: detailAmount, masking: detailAmount,
+  luminance: detailAmount, luminanceDetail: detailAmount, luminanceContrast: detailAmount,
+  color: detailAmount, colorDetail: detailAmount, colorSmoothness: detailAmount
+});
+export type PhotoDevelopDetail = z.infer<typeof photoDevelopDetailSchema>;
+
+export const photoDevelopAdjustmentsSchema = z.object({
+  exposure: z.number().min(-4).max(4),
+  contrast: z.number().int().min(-100).max(100).default(0),
+  highlights: z.number().int().min(-100).max(100).default(0),
+  shadows: z.number().int().min(-100).max(100).default(0),
+  whites: z.number().int().min(-100).max(100).default(0),
+  blacks: z.number().int().min(-100).max(100).default(0),
+  temperature: z.number().min(-1).max(1),
+  tint: z.number().min(-1).max(1),
+  preset: z.enum(['none', 'warm', 'mono']),
+  strength: z.number().min(0).max(1),
+  curves: z.partialRecord(z.enum(photoDevelopCurveChannels), photoDevelopCurveSchema).default({}),
+  hsl: z.partialRecord(z.enum(photoDevelopHslColors), photoDevelopHslSchema).default({}),
+  color: z.object({ vibrance: photoDevelopColorOffset, saturation: photoDevelopColorOffset }).optional(),
+  geometry: photoDevelopGeometrySchema.optional(),
+  detail: photoDevelopDetailSchema.optional(),
+  bypassed: z.partialRecord(z.enum(photoDevelopGroups), z.literal(true)).default({}),
+  masks: z.array(photoDevelopMaskSchema).max(photoDevelopMaxMasks).refine(
+    (masks) => new Set(masks.map(({ id }) => id)).size === masks.length, 'Duplicate mask IDs').default([])
+});
+export const photoDevelopRequestSchema = z.object({
+  sessionId: z.uuid(),
+  sourceId: z.string().min(1).max(256),
+  adjustments: photoDevelopAdjustmentsSchema
+});
+export type PhotoDevelopRequest = z.infer<typeof photoDevelopRequestSchema>;
+export const maskedDevelopSnapshotSchema = z.object({
+  sourceAssetId: z.string().min(1).max(256),
+  sizeBytes: z.number().int().nonnegative(),
+  modifiedAt: z.number().nonnegative(),
+  changeTime: z.number().nonnegative(),
+  adjustments: photoDevelopAdjustmentsSchema,
+  maskId: z.uuid(),
+  protectMask: z.boolean().default(true)
+}).refine((snapshot) => snapshot.adjustments.masks.some((mask) => mask.id === snapshot.maskId), 'Protection mask is required');
+export type MaskedDevelopSnapshot = z.infer<typeof maskedDevelopSnapshotSchema>;
+export const photoDevelopDiagnosticSchema = z.enum(['clipping', 'whites', 'blacks', 'sharpMask']);
+export type PhotoDevelopDiagnostic = z.infer<typeof photoDevelopDiagnosticSchema>;
+export type PhotoDevelopPreviewRequest = PhotoDevelopRequest & { diagnostic?: PhotoDevelopDiagnostic; overlayMaskId?: string; detectRegions?: boolean; editCrop?: boolean; draft?: boolean };
+export type PhotoDevelopAdjustments = z.infer<typeof photoDevelopAdjustmentsSchema>;
+export type PhotoDevelopSource = { id: string; fileName: string; format: string; raw: boolean; adjustments: PhotoDevelopAdjustments | null };
+export type PhotoDevelopSave = PhotoDevelopRequest & {
+  targetIds?: string[];
+  changed?: (keyof PhotoDevelopAdjustments)[];
+};
+export type PhotoDevelopSelection = { assetIds: string[] };
+export type PhotoDevelopAction = 'copy' | 'paste' | 'reset';
+export type PhotoDevelopExport = { paths: string[]; failed: number };
+
+export type PhotoDevelopFrame = {
+  sourceWidth: number; sourceHeight: number; matrix: [number, number, number, number, number, number];
+};
+export type PhotoDevelopPreview = { url: string; width: number; height: number; optics: boolean; frame?: PhotoDevelopFrame; maskUrl?: string; maskWarning?: string; maskRegions?: PhotoDevelopSemanticRegion[] };
+
 export interface DesktopApi {
+  openPhotoDevelop(assetId: string): Promise<{ sessionId: string; sources: PhotoDevelopSource[]; semanticAvailable: boolean; sceneAvailable: boolean; backgroundAvailable: boolean }>;
+  savePhotoDevelop(request: PhotoDevelopSave): Promise<void>;
+  flushPhotoDevelop(): Promise<void>;
+  previewPhotoDevelop(request: PhotoDevelopPreviewRequest): Promise<PhotoDevelopPreview | null>;
+  warmPhotoDevelop(sessionId: string, assetId: string): Promise<void>;
+  exportPhotoDevelop(input: PhotoDevelopSelection): Promise<PhotoDevelopExport | null>;
+  compositePhotoDevelop(input: PhotoDevelopRequest & { maskId: string; protectMask: boolean }): Promise<string | null>;
+  generatePhotoDevelopBackground(input: PhotoDevelopRequest & { maskId: string; providerProfileId: string; prompt: string; protectMask: boolean }): Promise<string>;
+  editPhotoDevelopSelection(input: PhotoDevelopSelection & { action: PhotoDevelopAction }): Promise<number>;
+  getPhotoDevelopMarks(assetIds: string[]): Promise<string[]>;
+  onPhotoDevelopChanged(listener: (assetIds: string[], refresh: boolean) => void): () => void;
+  closePhotoDevelop(sessionId: string): Promise<void>;
   exportVideoEdit(input: VideoEditInput): Promise<VideoEditResult | null>;
   restoreVideoEdit(input: VideoEditRestoreInput): Promise<void>;
   getCacheActivity(): Promise<CacheActivity>;
@@ -1457,7 +1601,8 @@ export interface DesktopApi {
   importExternalMedia(input: { paths: string[]; targetFolderId?: string | null }): Promise<number>;
   pasteExternalMedia(input: { targetFolderId?: string | null }): Promise<number>;
   startDisplayedFilesDrag(input: CopyDisplayedFilesInput, requestId: string): void;
-  onDisplayedFilesDrag(listener: (requestId: string, paths: string[]) => void): () => void;
+  canStartDisplayedFilesDrag(input: CopyDisplayedFilesInput): boolean;
+  onDisplayedFilesDrag(listener: (requestId: string, paths: string[], preparing?: boolean) => void): () => void;
   previewCatalogCompanions(assetIds: string[]): Promise<CatalogCompanionPreview>;
   renameCatalogAsset(input: RenameCatalogAssetInput): Promise<RenameCatalogAssetReport>;
   renameCatalogAssets(input: RenameCatalogAssetsInput): Promise<RenameCatalogAssetsReport>;

@@ -5,10 +5,10 @@ import { createPortal } from 'react-dom';
 import { Plus, RotateCcw, X } from 'lucide-react';
 import { ToolbarCustomizeRow } from './toolbar-customize-row';
 
-const labels: Record<string, string> = { compare: '对比', zoom: '缩放', versions: '版本切换', library: '胶片带工具' };
+const labels: Record<string, string> = { compare: '对比', zoom: '缩放', versions: '版本切换', library: '胶片带工具', 'photo-develop': '修图' };
 const storageKey = 'photoallisai.viewer-toolbar.v2';
 type Entry = { id: string; visible: boolean };
-const defaultOrder = ['versions', 'zoom', 'compare', 'spacer-default', 'library'];
+const defaultOrder = ['versions', 'zoom', 'compare', 'photo-develop', 'spacer-default', 'library'];
 const legacyOrder = ['compare', 'zoom', 'review', 'versions', 'export', 'spacer-default', 'library'];
 const defaults = (): Entry[] => defaultOrder.map((id) => ({ id, visible: true }));
 const isSpacer = (id: string) => id.startsWith('spacer-');

@@ -10,6 +10,8 @@ import { naturalSortKey } from '@photoallisai/domain';
 
 import {
   catalogAlbumSchema,
+  photoDevelopAdjustmentsSchema,
+  type PhotoDevelopAdjustments,
   catalogAssetSchema,
   catalogAssetPageSchema,
   catalogFolderSchema,
@@ -356,6 +358,7 @@ export class CatalogService {
   #deferredNameSortBackfill: (() => void) | null = null;
   #nameSortBackfillWorker: Worker | null = null;
   #workflowCacheChanges = 0;
+  #developEditChanges = 0;
 
   constructor(databasePath: string, visibility: DimensionVisibility = false, private readonly backgroundImporter = false) {
     this.#databasePath = databasePath;
@@ -634,6 +637,14 @@ export class CatalogService {
     }
     this.#ensureCreatedDirectories();
     this.#database.exec(`
+      CREATE TABLE IF NOT EXISTS photo_develop_edits (
+        asset_id TEXT PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
+        adjustments_json TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS temporary_photo_develop_edits (
+        source_path TEXT PRIMARY KEY,
+        adjustments_json TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS workflow_membership_revision (id INTEGER PRIMARY KEY CHECK(id = 1), revision INTEGER NOT NULL);
       INSERT OR IGNORE INTO workflow_membership_revision (id, revision) VALUES (1, 0);
       CREATE TRIGGER IF NOT EXISTS workflow_membership_asset_update AFTER UPDATE OF file_name, extension, size_bytes, modified_at ON assets
@@ -776,7 +787,55 @@ export class CatalogService {
   #databaseVersion(): string {
     const changes = this.#database.prepare('SELECT total_changes() AS value').get() as { value: number };
     const dataVersion = this.#database.prepare('PRAGMA data_version').get() as { data_version: number };
-    return `${changes.value - this.#workflowCacheChanges}:${dataVersion.data_version}`;
+    return `${changes.value - this.#workflowCacheChanges - this.#developEditChanges}:${dataVersion.data_version}`;
+  }
+
+  getPhotoDevelopEdits(assetId: string): PhotoDevelopAdjustments | null {
+    const row = this.#database.prepare('SELECT adjustments_json FROM photo_develop_edits WHERE asset_id = ?')
+      .get(assetId) as { adjustments_json: string } | undefined;
+    if (!row) return null;
+    return photoDevelopAdjustmentsSchema.parse(JSON.parse(row.adjustments_json));
+  }
+
+  savePhotoDevelopEdits(assetId: string, adjustments: PhotoDevelopAdjustments): void {
+    const result = this.#database.prepare(`
+      INSERT INTO photo_develop_edits (asset_id, adjustments_json) VALUES (?, ?)
+      ON CONFLICT(asset_id) DO UPDATE SET adjustments_json = excluded.adjustments_json
+      WHERE photo_develop_edits.adjustments_json <> excluded.adjustments_json
+    `).run(assetId, JSON.stringify(adjustments));
+    this.#developEditChanges += Number(result.changes);
+  }
+
+  writeDevelopEdits(write: () => void): void {
+    this.#database.exec('BEGIN IMMEDIATE');
+    try {
+      write();
+      this.#database.exec('COMMIT');
+    } catch (error) {
+      this.#database.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  getTemporaryPhotoDevelopEdits(sourcePath: string): PhotoDevelopAdjustments | null {
+    const row = this.#database.prepare('SELECT adjustments_json FROM temporary_photo_develop_edits WHERE source_path = ?')
+      .get(sourcePath) as { adjustments_json: string } | undefined;
+    return row ? photoDevelopAdjustmentsSchema.parse(JSON.parse(row.adjustments_json)) : null;
+  }
+
+  saveTemporaryPhotoDevelopEdits(sourcePath: string, adjustments: PhotoDevelopAdjustments): void {
+    const result = this.#database.prepare(`
+      INSERT INTO temporary_photo_develop_edits (source_path, adjustments_json) VALUES (?, ?)
+      ON CONFLICT(source_path) DO UPDATE SET adjustments_json = excluded.adjustments_json
+      WHERE temporary_photo_develop_edits.adjustments_json <> excluded.adjustments_json
+    `).run(sourcePath, JSON.stringify(adjustments));
+    this.#developEditChanges += Number(result.changes);
+  }
+
+  findActiveAssetIdByPath(sourcePath: string): string | null {
+    const row = this.#database.prepare('SELECT id FROM assets WHERE path = ? AND removed_at IS NULL')
+      .get(sourcePath) as { id: string } | undefined;
+    return row?.id ?? null;
   }
 
   listRawPairIds(assetIds: readonly string[]): string[] {

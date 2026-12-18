@@ -1,3 +1,4 @@
+import { preparePhotoDevelopBackground, registerPhotoDevelop } from './photo-develop';
 import { CatalogImportLocks } from './catalog-import-locks';
 import { measureCatalogSync } from './catalog-sync-measurement';
 import { addPerformanceSample, recentPerformance, recordPerformanceElapsed } from './performance-samples';
@@ -201,6 +202,7 @@ let folderVerificationTimer: ReturnType<typeof setInterval> | undefined;
 let xmpMetadata: XmpMetadataService;
 let imageCache: ImageCacheService;
 let imageFiles: ImageFileService;
+let photoDevelopMedia: ReturnType<typeof registerPhotoDevelop> | undefined;
 let temporaryMediaIndex: TemporaryMediaIndex;
 let pendingOpenPaths: string[] = [];
 let pendingOpenSession: QuickViewSession | null = null;
@@ -642,6 +644,18 @@ function publishExternalFolderRelocations(): void {
 }
 
 function registerIpc(databasePath: string): void {
+  photoDevelopMedia = registerPhotoDevelop(catalog, imageFiles, async ({ assetId, providerProfileId, prompt, snapshot }) => {
+    if (catalogImportLocks.active) catalogImportLocks.assertEditable(catalogAssetPaths([assetId, snapshot.sourceAssetId]));
+    const provider = await providers.resolve(providerProfileId);
+    if (provider.profile.purpose !== 'generation') throw new Error('请先配置图像生成模型。');
+    const task = tasks.enqueue({
+      kind: 'generation', assetId,
+      payload: { batchId: randomUUID(), resultIndex: 1, providerProfileId, prompt, maskedDevelop: snapshot,
+        storageMode: 'managed', templateId: null, templateVersion: null, disabledActionIds: [], userInstruction: prompt }
+    });
+    taskRunner.wake();
+    return task.id;
+  });
   ipcMain.handle('catalog.import-lock.status.v1', (_event, input: unknown) => {
     const ids = z.array(z.string().min(1)).max(10_000).parse(input);
     return catalogImportLocks.active && catalogImportLocks.blocks(catalogAssetPaths(ids));
@@ -1196,7 +1210,7 @@ function registerIpc(databasePath: string): void {
       ...parsed, mergeRawPairs: parsed.mergeRawPairs || (await appSettings.get()).mergeRawPairs
     }));
   });
-  const resolveDisplayedPaths = (input: unknown, mergeRawPairs: boolean): string[] => {
+  const resolveDisplayedItems = (input: unknown, mergeRawPairs: boolean) => {
     const request = copyDisplayedFilesInputSchema.parse(input);
     const assetIds = new Set(request.items.flatMap((item) => item.kind === 'asset' ? [item.assetId] : []));
     const items = request.includeRawPairs
@@ -1204,22 +1218,30 @@ function registerIpc(databasePath: string): void {
       : request.items;
     const missing = items.flatMap((item) => item.kind === 'generation-target' ? [item.assetId] : []);
     const summaries = missing.length ? generation.listCardSummaries(missing, mergeRawPairs) : {};
-    const paths = items.map((item) => {
-      if (item.kind === 'asset') return catalog.resolveAssetFile(item.assetId)?.path;
-      if (item.kind === 'result') return generation.resolveResultFile(item.resultId);
+    return items.map((item) => {
+      if (item.kind !== 'generation-target') return item;
       const result = summaries[item.assetId]?.[item.target];
-      return result ? generation.resolveResultFile(result.id) : catalog.resolveAssetFile(item.fallbackAssetId)?.path;
+      return result ? { kind: 'result' as const, resultId: result.id }
+        : { kind: 'displayed-asset' as const, assetId: item.fallbackAssetId };
     });
+  };
+  function verifyDisplayedPaths(paths: (string | null | undefined)[]): string[] {
     if (paths.some((filePath) => {
       try { return !filePath || !statSync(filePath).isFile(); } catch { return true; }
-    })) {
-      throw new Error('COPY_FILE_NOT_FOUND');
-    }
+    })) throw new Error('COPY_FILE_NOT_FOUND');
     return [...new Set(paths as string[])];
+  }
+  const resolveDisplayedPaths = async (input: unknown, mergeRawPairs: boolean): Promise<string[]> => {
+    const paths = await Promise.all(resolveDisplayedItems(input, mergeRawPairs).map(async (item) => {
+      if (item.kind === 'result') return generation.resolveResultFile(item.resultId);
+      const developed = item.kind === 'displayed-asset' ? await photoDevelopMedia?.getPublished(item.assetId, 'full') : null;
+      return developed ?? imageFiles.resolve(item.assetId);
+    }));
+    return verifyDisplayedPaths(paths);
   };
   ipcMain.handle('catalog.files.displayed-action.v1', async (_event, item: unknown, input: unknown) => {
     const action = z.enum(['open', 'reveal', 'copy-path']).parse(input);
-    const [file] = resolveDisplayedPaths({ items: [item] }, mergePhotoPairs());
+    const [file] = await resolveDisplayedPaths({ items: [item] }, mergePhotoPairs());
     if (!file) throw new Error('FILE_NOT_FOUND');
     if (action === 'copy-path') clipboard.writeText(file);
     else if (action === 'reveal') shell.showItemInFolder(file);
@@ -1229,12 +1251,12 @@ function registerIpc(databasePath: string): void {
     }
   });
   ipcMain.handle('catalog.files.clipboard.v1', async (_event, input: unknown) => {
-    const paths = resolveDisplayedPaths(input, mergePhotoPairs());
+    const paths = await resolveDisplayedPaths(input, mergePhotoPairs());
     writeFilesToClipboard(paths);
     return paths.length;
   });
   ipcMain.handle('catalog.image.clipboard.v1', async (_event, input: unknown) => {
-    const paths = resolveDisplayedPaths(input, mergePhotoPairs());
+    const paths = await resolveDisplayedPaths(input, mergePhotoPairs());
     if (paths.length !== 1) throw new Error('COPY_IMAGE_REQUIRES_ONE_FILE');
     const image = nativeImage.createFromPath(paths[0]!);
     if (image.isEmpty()) throw new Error('COPY_IMAGE_UNSUPPORTED_FORMAT');
@@ -1244,16 +1266,34 @@ function registerIpc(databasePath: string): void {
     'iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAA2ElEQVR4nO3aMQrCQAAFUQ9q7Qk8tGVqm9gqGBJlzROdgdQzfGS3WA+HiIiIiNjGNF1m/fEB/tnPA7SfB2g/D9B+HqD9DwH3J/M8X/nHB9jj6lv6BZABRID28wDt5wHazwO0f1OAOPkb4JsG+GX/ywHH82ke9b3jH04DNEBnQAPIAO3nAdrPA7S/W6ABGqAzoAFkgPbzAO3nAdq/6y0wwj+cBmiAzoAGkAHazwO0f/FfYp9+Hn/2VE4GWEIHaD8P0H4eoP08QPt5gPbv+iS+9lQeEREREbHODWzKz7f7aftrAAAAAElFTkSuQmCC',
     'base64'
   ));
+  ipcMain.on('catalog.files.drag.preflight.v1', (event, input: unknown) => {
+    try {
+      const pending = resolveDisplayedItems(input, mergePhotoPairs()).flatMap((item) =>
+        item.kind === 'displayed-asset' && photoDevelopMedia?.hasEdits(item.assetId) && !photoDevelopMedia.peekPublished(item.assetId)
+          ? [item.assetId] : []);
+      for (const id of new Set(pending)) void photoDevelopMedia?.getPublished(id, 'full').catch(() => undefined);
+      event.returnValue = pending.length === 0;
+    } catch { event.returnValue = false; }
+  });
   ipcMain.on('catalog.files.drag.v1', (event, input: unknown, requestId: unknown) => {
     if (typeof requestId !== 'string') return;
     try {
-      const paths = resolveDisplayedPaths(input, mergePhotoPairs());
+      const paths = verifyDisplayedPaths(resolveDisplayedItems(input, mergePhotoPairs()).map((item) => {
+        if (item.kind === 'result') return generation.resolveResultFile(item.resultId);
+        if (item.kind === 'displayed-asset' && photoDevelopMedia?.hasEdits(item.assetId)) {
+          const ready = photoDevelopMedia.peekPublished(item.assetId);
+          if (ready) return ready;
+          void photoDevelopMedia.getPublished(item.assetId, 'full').catch(() => undefined);
+          throw new Error('DEVELOPED_FILE_PENDING');
+        }
+        return imageFiles.resolve(item.assetId);
+      }));
       event.reply('catalog.files.drag.ready.v1', requestId, paths);
       // Keep the native drag badge small and avoid decoding a full resolution
       // source image on the main thread. The complete path list carries the files.
       event.sender.startDrag({ file: paths[0]!, files: paths, icon: fileDragIcon });
-    } catch {
-      event.reply('catalog.files.drag.ready.v1', requestId, []);
+    } catch (error) {
+      event.reply('catalog.files.drag.ready.v1', requestId, [], error instanceof Error && error.message === 'DEVELOPED_FILE_PENDING');
     }
   });
   const snapshotRenameSources = (assetIds: string[], merged: boolean) => new Map(
@@ -1542,6 +1582,7 @@ function registerIpc(databasePath: string): void {
   ipcMain.handle('agent.sessions.control.v1', (_event, input: unknown) => { const value = agentControlSchema.parse(input); return agentRuntime.control(value.sessionId, value.action, value.callId); });
   ipcMain.handle('tasks.enqueue.v1', async (_event, input: unknown) => {
     const parsed = enqueueTaskInputSchema.parse(input);
+    if (parsed.kind === 'generation' && parsed.payload.maskedDevelop) throw new Error('请从修图蒙版提交背景任务。');
     if (parsed.assetId && catalogImportLocks.active) catalogImportLocks.assertEditable(catalogAssetPaths([parsed.assetId]));
     if (parsed.kind === 'agent') throw new Error('请使用 Agent 会话安排任务。');
     if (parsed.kind === 'export') throw new Error('EXPORT_TASK_REQUIRES_DIRECTORY_SELECTION');
@@ -2101,7 +2142,16 @@ app.whenReady().then(async () => {
     databasePath,
     join(libraryDirectory, 'generated'),
     providers,
-    imageCache,
+    { getOrCreate: async (assetId, variant, source, priority, signal) => {
+      signal?.throwIfAborted();
+      const developed = await photoDevelopMedia?.getPublished(assetId, 'full');
+      signal?.throwIfAborted();
+      if (!developed) return imageCache.getOrCreate(assetId, variant, source, priority, signal);
+      const version = await stat(developed);
+      return imageCache.getOrCreate(assetId, variant, {
+        path: developed, modifiedAt: version.mtimeMs, sizeBytes: version.size
+      }, priority, signal);
+    } },
     catalog,
     undefined,
     undefined,
@@ -2114,7 +2164,8 @@ app.whenReady().then(async () => {
         console.error('Failed to refresh generation family counts', error);
       });
       void countRefresh.then(notify);
-    }
+    },
+    (assetId, snapshot, signal) => preparePhotoDevelopBackground(catalog, imageFiles, assetId, snapshot, signal)
   );
   catalogWatcher.watchFolders(catalog.listFolderPaths());
   folderVerificationTimer = setInterval(() => {
@@ -2305,6 +2356,18 @@ app.whenReady().then(async () => {
     const signal = controller?.signal ?? request.signal;
 
     try {
+      if (url.searchParams.has('develop')) {
+        const file = await photoDevelopMedia?.getPublished(assetId, 'preview', url.searchParams.get('priority') === 'visible' ? 'visible' : 'background');
+        if (file) {
+          if (url.host === 'thumbnail' || url.host === 'temporary-thumbnail' || url.host === 'medium') {
+            const version = await stat(file);
+            const reduced = await imageCache.getOrCreate(assetId, url.host === 'medium' ? 'medium' : 'thumbnail',
+              { path: file, modifiedAt: version.mtimeMs, sizeBytes: version.size }, undefined, signal);
+            if (reduced) return net.fetch(pathToFileURL(reduced).toString());
+          }
+          return net.fetch(pathToFileURL(file).toString());
+        }
+      }
       if (url.host === 'original' || url.host === 'temporary' || url.host === 'temporary-thumbnail') {
         const source = imageFiles.resolve(assetId);
         if (!source) return new Response('Not found', { status: 404 });
@@ -2440,6 +2503,7 @@ app.on('before-quit', (event) => {
       const result = await settleBeforeShutdown([
         ...(catalogImportWorker ? [catalogImportWorker.terminate()] : []),
         ...(workspace ? [workspace.flush()] : []),
+        ...(photoDevelopMedia ? [photoDevelopMedia.close()] : []),
         ...(imageCache ? [imageCache.stop().then(() => traceCrash('image-cache-stopped'))] : []),
         ...(imageFiles ? [imageFiles.close()] : []),
         ...(xmpMetadata ? [xmpMetadata.close()] : []),

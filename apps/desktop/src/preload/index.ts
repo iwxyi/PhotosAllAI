@@ -2,6 +2,22 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import type { CatalogAsset, CatalogImportProgress, DesktopApi, MenuCommand } from '@photoallisai/contracts';
 
 const api: DesktopApi = {
+  openPhotoDevelop: (assetId) => ipcRenderer.invoke('photo-develop.open.v1', assetId),
+  savePhotoDevelop: (request) => ipcRenderer.invoke('photo-develop.save.v1', request),
+  flushPhotoDevelop: () => ipcRenderer.invoke('photo-develop.flush.v1'),
+  previewPhotoDevelop: (request) => ipcRenderer.invoke('photo-develop.preview.v1', request),
+  warmPhotoDevelop: (sessionId, assetId) => ipcRenderer.invoke('photo-develop.warm.v1', sessionId, assetId),
+  exportPhotoDevelop: (request) => ipcRenderer.invoke('photo-develop.export.v1', request),
+  compositePhotoDevelop: (request) => ipcRenderer.invoke('photo-develop.composite.v1', request),
+  generatePhotoDevelopBackground: (request) => ipcRenderer.invoke('photo-develop.generate-background.v1', request),
+  editPhotoDevelopSelection: (input) => ipcRenderer.invoke('photo-develop.selection.v1', input),
+  getPhotoDevelopMarks: (assetIds) => ipcRenderer.invoke('photo-develop.marks.v1', assetIds),
+  onPhotoDevelopChanged: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, ids: string[], refresh: boolean) => listener(ids, refresh);
+    ipcRenderer.on('photo-develop.changed.v1', handler);
+    return () => ipcRenderer.removeListener('photo-develop.changed.v1', handler);
+  },
+  closePhotoDevelop: (sessionId) => ipcRenderer.invoke('photo-develop.close.v1', sessionId),
   exportVideoEdit: (input) => ipcRenderer.invoke('video.edit.export.v1', input) as ReturnType<DesktopApi['exportVideoEdit']>,
   restoreVideoEdit: (input) => ipcRenderer.invoke('video.edit.restore.v1', input) as ReturnType<DesktopApi['restoreVideoEdit']>,
   getCacheActivity: () => ipcRenderer.invoke('cache.activity.v1') as ReturnType<DesktopApi['getCacheActivity']>,
@@ -149,8 +165,9 @@ const api: DesktopApi = {
   pasteExternalMedia: (input) =>
     ipcRenderer.invoke('catalog.media.paste.v1', input) as ReturnType<DesktopApi['pasteExternalMedia']>,
   startDisplayedFilesDrag: (input, requestId) => ipcRenderer.send('catalog.files.drag.v1', input, requestId),
+  canStartDisplayedFilesDrag: (input) => ipcRenderer.sendSync('catalog.files.drag.preflight.v1', input) === true,
   onDisplayedFilesDrag: (listener) => {
-    const handler = (_event: Electron.IpcRendererEvent, requestId: string, paths: string[]) => listener(requestId, paths);
+    const handler = (_event: Electron.IpcRendererEvent, requestId: string, paths: string[], preparing?: boolean) => listener(requestId, paths, preparing);
     ipcRenderer.on('catalog.files.drag.ready.v1', handler);
     return () => ipcRenderer.removeListener('catalog.files.drag.ready.v1', handler);
   },

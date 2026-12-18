@@ -20,6 +20,7 @@ import {
   type EmptyGenerationTrashReport,
   type TrashedGenerationResult,
   type UpdateGenerationResultReviewInput,
+  type MaskedDevelopSnapshot,
   updateGenerationResultReviewInputSchema,
   type ProviderProfile
 } from '@photoallisai/contracts';
@@ -30,6 +31,7 @@ import { downloadPinned, fetchBounded, isPrivateNetworkAddress } from './network
 import type { ProviderService, ResolvedProvider } from './provider-service';
 import { createProviderRequestHeaders } from './provider-request-headers';
 import { publishTemporaryFileSafely } from './safe-file-write';
+import type { PreparedPhotoDevelopBackground } from './photo-develop';
 
 type ProviderResolver = Pick<ProviderService, 'resolve'>;
 type GenerationImageSource = Pick<ImageCacheService, 'getOrCreate'>;
@@ -87,6 +89,7 @@ export type GenerationWriteRecoveryReport = {
 };
 
 const MAX_RESULT_BYTES = 50 * 1024 * 1024;
+const MAX_STORED_RESULT_BYTES = 150 * 1024 * 1024;
 const MAX_PROVIDER_RESPONSE_BYTES = 75 * 1024 * 1024;
 const GENERATION_TIMEOUT_MS = 5 * 60 * 1_000;
 const DOWNLOAD_TIMEOUT_MS = 60 * 1_000;
@@ -170,7 +173,8 @@ export class GenerationService {
     catalog: CatalogSource,
     publishTemporaryFile: TemporaryFilePublisher = publishTemporaryFileSafely,
     moveFile: VerifiedFileMover = moveFileVerified,
-    onResultChanged: (assetId: string, resultId?: string) => void = () => undefined
+    onResultChanged: (assetId: string, resultId?: string) => void = () => undefined,
+    private readonly prepareMaskedDevelop?: (assetId: string, snapshot: MaskedDevelopSnapshot, signal?: AbortSignal) => Promise<PreparedPhotoDevelopBackground>
   ) {
     this.#onResultChanged = (assetId, resultId) => {
       this.#cardCache.clear();
@@ -801,21 +805,9 @@ export class GenerationService {
     const primarySource = inputSources[0]!;
     if (primarySource.kind === 'result' && !this.list(assetId).some((result) => result.id === primarySource.resultId)) throw new Error('GENERATION_SOURCE_RESULT_INVALID');
     if (new Set(inputSources.map((input) => input.kind === 'asset' ? `asset:${input.assetId}` : `result:${input.resultId}`)).size !== inputSources.length) throw new Error('GENERATION_DUPLICATE_INPUT');
-    const inputs = await Promise.all(inputSources.map(async (input) => {
-      if (input.kind === 'asset') {
-        if (!this.#catalog.resolveAssetFile(input.assetId)) throw new Error('GENERATION_INPUT_ASSET_NOT_FOUND');
-        const file = await this.#images.getOrCreate(input.assetId, 'preview');
-        if (!file) throw new Error('ASSET_PREVIEW_NOT_FOUND');
-        return { bytes: await readFile(file), mime: 'image/jpeg' };
-      }
-      const file = this.resolveResultFile(input.resultId);
-      if (!file) throw new Error('GENERATION_INPUT_RESULT_NOT_FOUND');
-      const bytes = await readFile(file);
-      const format = detectImageFormat(bytes);
-      return { bytes, mime: format === 'jpg' ? 'image/jpeg' : `image/${format}` };
-    }));
-    if (inputs.reduce((total, input) => total + input.bytes.byteLength, 0) > 50 * 1024 * 1024) throw new Error('GENERATION_INPUTS_TOO_LARGE');
-    const bytes = await requestGeneratedImage(provider, payload.prompt, inputs, signal, requestId, 'edit', payload.aspectRatio);
+    const bytes = payload.maskedDevelop
+      ? await this.#generateMaskedDevelop(assetId, payload.maskedDevelop, provider, payload.prompt, signal, requestId)
+      : await this.#requestPhotoGeneration(provider, payload, inputSources, signal, requestId);
     signal?.throwIfAborted();
     let format: 'png' | 'jpg' | 'webp';
     try { format = detectImageFormat(bytes); }
@@ -890,6 +882,49 @@ export class GenerationService {
     this.#onResultChanged(assetId, id);
     return result;
   }
+
+  async #requestPhotoGeneration(
+    provider: ResolvedProvider, payload: ReturnType<typeof generationTaskPayloadSchema.parse>,
+    inputSources: NonNullable<GenerationResult['inputSources']>, signal?: AbortSignal, requestId?: string
+  ): Promise<Buffer> {
+    const inputs = await Promise.all(inputSources.map(async (input) => {
+      if (input.kind === 'asset') {
+        if (!this.#catalog.resolveAssetFile(input.assetId)) throw new Error('GENERATION_INPUT_ASSET_NOT_FOUND');
+        const file = await this.#images.getOrCreate(input.assetId, 'preview');
+        if (!file) throw new Error('ASSET_PREVIEW_NOT_FOUND');
+        return { bytes: await readFile(file), mime: 'image/jpeg' };
+      }
+      const file = this.resolveResultFile(input.resultId);
+      if (!file) throw new Error('GENERATION_INPUT_RESULT_NOT_FOUND');
+      const bytes = await readFile(file);
+      const format = detectImageFormat(bytes);
+      return { bytes, mime: format === 'jpg' ? 'image/jpeg' : `image/${format}` };
+    }));
+    if (inputs.reduce((total, input) => total + input.bytes.byteLength, 0) > 50 * 1024 * 1024) throw new Error('GENERATION_INPUTS_TOO_LARGE');
+    return requestGeneratedImage(provider, payload.prompt, inputs, signal, requestId, 'edit', payload.aspectRatio);
+  }
+
+  async #generateMaskedDevelop(
+    assetId: string, snapshot: MaskedDevelopSnapshot, provider: ResolvedProvider, prompt: string, signal?: AbortSignal, requestId?: string
+  ): Promise<Buffer> {
+    if (!this.prepareMaskedDevelop) throw new Error('GENERATION_MASK_UNAVAILABLE');
+    const prepared = await this.prepareMaskedDevelop(assetId, snapshot, signal);
+    try {
+      const useNativeMask = provider.profile.kind === 'openai-compatible'
+        && new URL(provider.profile.baseUrl).hostname === 'api.openai.com' && /^gpt-image-/u.test(provider.profile.modelId);
+      const constraints = `只修改${snapshot.protectMask ? '人物以外的背景' : '蒙版标明的局部'}。保持输入图的裁切、方向、透视、位置及画面宽高比。不要改变保护区域。`;
+      const inputs = [{ bytes: prepared.input, mime: 'image/jpeg' }];
+      if (!useNativeMask) inputs.push({ bytes: prepared.guide, mime: 'image/png' });
+      const guide = useNativeMask ? '' : '\n第二张是对齐的黑白选区图。白色表示可编辑背景，黑色区域必须保护。只把第一张照片作为输出画面。';
+      const candidate = await requestGeneratedImage(provider, `${constraints}${guide}\n\n修图要求：${prompt}`, inputs, signal, requestId,
+        'edit', maskedAspectRatio(prepared.width, prepared.height), useNativeMask ? prepared.nativeMask : undefined);
+      signal?.throwIfAborted();
+      const result = await prepared.finish(candidate);
+      if (result.byteLength > MAX_STORED_RESULT_BYTES) throw new Error('GENERATED_IMAGE_INVALID_SIZE');
+      return result;
+    } finally { prepared.dispose(); }
+  }
+
 
   async #generateFromPrompt(
     payload: ReturnType<typeof generationTaskPayloadSchema.parse>,
@@ -1153,7 +1188,7 @@ async function inspectOptionalRegularFile(filePath: string): Promise<Awaited<Ret
 
 async function isRecoverableImageFile(filePath: string, fileName: string): Promise<boolean> {
   const entry = await inspectOptionalRegularFile(filePath);
-  if (!entry || entry.size === 0 || entry.size > MAX_RESULT_BYTES) return false;
+  if (!entry || entry.size === 0 || entry.size > MAX_STORED_RESULT_BYTES) return false;
   const expected = path.extname(fileName).slice(1).toLowerCase();
   if (!['png', 'jpg', 'webp'].includes(expected)) return false;
   let handle: Awaited<ReturnType<typeof open>> | undefined;
@@ -1253,6 +1288,13 @@ async function moveFileVerified(source: string, destination: string): Promise<vo
   }
 }
 
+function maskedAspectRatio(width: number, height: number): string | undefined {
+  return (['1:1', '3:2', '2:3', '16:9', '9:16', '4:3', '3:4'] as const).find((ratio) => {
+    const [w, h] = ratio.split(':').map(Number) as [number, number];
+    return Math.abs(width * h - height * w) <= height * w * .01;
+  });
+}
+
 async function requestGeneratedImage(
   provider: ResolvedProvider,
   prompt: string,
@@ -1260,7 +1302,8 @@ async function requestGeneratedImage(
   signal?: AbortSignal,
   requestId?: string,
   operation: 'edit' | 'generate' = 'edit',
-  aspectRatio?: string
+  aspectRatio?: string,
+  nativeMask?: Buffer
 ): Promise<Buffer> {
   const aceData = provider.profile.kind === 'acedata-nano-banana';
   if (aceData && aspectRatio && !['1:1', '3:2', '2:3', '16:9', '9:16', '4:3', '3:4'].includes(aspectRatio)) {
@@ -1287,14 +1330,27 @@ async function requestGeneratedImage(
           : inputs.map((input) => ({ mime_type: input.mime, data: input.bytes.toString('base64') })) } : {})
       };
   const providerStarted = performance.now();
+  const headers = new Headers({
+    ...createProviderRequestHeaders(provider.profile.customHeaders, provider.apiKey),
+    ...(requestId ? { 'Idempotency-Key': requestId } : {})
+  });
+  let requestBody: BodyInit;
+  if (nativeMask) {
+    const form = new FormData();
+    form.set('model', provider.profile.modelId);
+    form.set('prompt', prompt);
+    form.set('n', '1');
+    form.set('size', ({ '3:2': '1536x1024', '2:3': '1024x1536', '1:1': '1024x1024' } as Record<string, string>)[aspectRatio ?? ''] ?? 'auto');
+    form.set('image', new Blob([new Uint8Array(inputs[0]!.bytes)], { type: inputs[0]!.mime }), 'source.jpg');
+    form.set('mask', new Blob([new Uint8Array(nativeMask)], { type: 'image/png' }), 'mask.png');
+    headers.delete('Content-Type');
+    requestBody = form;
+  } else requestBody = JSON.stringify(body);
   const response = await fetchBounded(endpoint, {
     method: 'POST',
-    headers: {
-      ...createProviderRequestHeaders(provider.profile.customHeaders, provider.apiKey),
-      ...(requestId ? { 'Idempotency-Key': requestId } : {})
-    },
+    headers,
     redirect: 'error',
-    body: JSON.stringify(body)
+    body: requestBody
   }, {
     maxBytes: MAX_PROVIDER_RESPONSE_BYTES,
     timeoutMs: provider.profile.requestTimeoutMs ?? GENERATION_TIMEOUT_MS,

@@ -7,6 +7,6 @@
     "types": ["vite/client"],
     "outDir": "../../dist/types/desktop-web"
   },
-  "include": ["src/renderer/src/**/*.ts", "src/renderer/src/**/*.tsx"]
+  "include": ["src/shared/**/*.ts", "src/renderer/src/**/*.ts", "src/renderer/src/**/*.tsx"]
 }
 

@@ -2,7 +2,13 @@ import { Fragment, memo, startTransition, useCallback, useEffect, useLayoutEffec
 import { createPortal } from 'react-dom';
 import { ViewerToolbar } from './viewer-toolbar';
 import { VideoEditor } from './video-editor';
-import { ASSET_DRAG_TYPE, clearNativeAssetDrag, droppedAssetIds, hasAssetDrag, setNativeAssetDrag } from './asset-drag-session';
+import { PhotoDevelop, type DevelopView } from './photo-develop';
+import { DEFAULT_PHOTO_DEVELOP, isPhotoDevelopEdited } from '../../shared/photo-develop-settings';
+import { DevelopMaskOverlay } from './photo-develop-mask';
+import { DevelopCropOverlay } from './photo-develop-crop';
+import { developOpenShortcut, type DevelopOpenShortcut } from './photo-develop-shortcuts';
+import { PhotoDevelopBadge, PhotoDevelopMenu, useDevelopedImage } from './photo-develop-actions';
+import { ASSET_DRAG_TYPE, clearNativeAssetDrag, droppedAssetIds, droppedImageReferences, hasAssetDrag, imageReferenceIds, referenceResultId, setDraggedImageReferences, setNativeAssetDrag } from './asset-drag-session';
 import { SmartCollectionEditor } from './smart-collection-editor';
 import { AgentPanel } from './agent-panel';
 import { useTransientNotice } from './use-transient-notice';
@@ -240,21 +246,27 @@ const DEFAULT_GENERATION_TEMPLATE_BODY = [
   '必须保留：\n{{preservation_rules}}'
 ].join('\n');
 
-function preparePhotoDrag(event: React.DragEvent, photo: Photo, selection: SelectionState, resolveItems?: (ids: string[]) => CopyDisplayedFilesInput['items']): void {
+function preparePhotoDrag(event: React.DragEvent, photo: Pick<Photo, 'id' | 'fileName' | 'src' | 'thumbnailSrc'>, selection: SelectionState, resolveItems?: (ids: string[]) => CopyDisplayedFilesInput['items']): void {
   const assetIds = selection.selectedIds.has(photo.id) ? [...selection.selectedIds] : [photo.id];
   finishPhotoDrag();
   const items = resolveItems?.(assetIds);
-  if (items?.length === assetIds.length) {
+  const nativeItems = items?.length === assetIds.length ? {
+    items: event.shiftKey ? assetIds.map((assetId) => ({ kind: 'asset' as const, assetId })) : items,
+    includeRawPairs: event.shiftKey
+  } : undefined;
+  const nativeReady = nativeItems && (!nativeItems.items.some((item) => item.kind === 'displayed-asset')
+    || window.desktopApi.canStartDisplayedFilesDrag?.(nativeItems) !== false);
+  if (nativeItems && nativeReady) {
     // Start with OS file URLs while the mouse button is still down. Chromium
     // cannot reliably hand off an existing HTML drag at the window boundary.
     event.preventDefault();
     const requestId = crypto.randomUUID();
-    const unsubscribe = window.desktopApi.onDisplayedFilesDrag((id, paths) => {
+    const unsubscribe = window.desktopApi.onDisplayedFilesDrag((id, paths, preparing) => {
       if (id !== requestId) return;
-      if (paths.length) setNativeAssetDrag(assetIds, paths);
+      if (paths.length) setNativeAssetDrag(assetIds, paths, imageReferenceIds(nativeItems.items));
       else {
         finishPhotoDrag();
-        window.dispatchEvent(new CustomEvent(OPERATION_NOTICE_EVENT, { detail: '无法拖出所选文件，请确认文件仍可访问。' }));
+        window.dispatchEvent(new CustomEvent(OPERATION_NOTICE_EVENT, { detail: preparing ? '正在准备修后原尺寸图片，完成后可拖出。' : '无法拖出所选文件，请确认文件仍可访问。' }));
       }
     });
     const afterDrop = () => window.setTimeout(() => {
@@ -273,12 +285,11 @@ function preparePhotoDrag(event: React.DragEvent, photo: Photo, selection: Selec
     window.addEventListener('mousemove', afterMouseMove, true);
     window.addEventListener('drop', afterDrop, true);
     removePhotoDragEndListeners = cleanup;
-    const includeRawPairs = event.shiftKey;
-    window.desktopApi.startDisplayedFilesDrag({
-      items: includeRawPairs ? assetIds.map((assetId) => ({ kind: 'asset', assetId })) : items,
-      includeRawPairs
-    }, requestId);
+    window.desktopApi.startDisplayedFilesDrag(nativeItems, requestId);
     return;
+  }
+  if (nativeItems && !nativeReady) {
+    window.dispatchEvent(new CustomEvent(OPERATION_NOTICE_EVENT, { detail: '正在准备修后原尺寸图片，完成后可拖出。' }));
   }
   const cleanupOnDragEnd = () => finishPhotoDrag();
   window.addEventListener('dragend', cleanupOnDragEnd, true);
@@ -291,6 +302,7 @@ function preparePhotoDrag(event: React.DragEvent, photo: Photo, selection: Selec
   };
   event.dataTransfer.effectAllowed = 'copyMove';
   event.dataTransfer.setData(ASSET_DRAG_TYPE, JSON.stringify(assetIds));
+  if (nativeItems) setDraggedImageReferences(event.dataTransfer, nativeItems.items);
   const preview = document.createElement('div');
   preview.className = 'photo-drag-preview photo-drag-booklet';
   const sources = assetIds.slice(0, 4).map((id) => {
@@ -485,7 +497,9 @@ function PaneSplitter({ orientation, value, minimum, maximum, label, onChange, i
   }}><span /></div>;
 }
 
-function BufferedPreviewImage({ src, previewSrc, fastPreviewSrc, rapidNavigation = false, alt, className, onReady }: { src: string; previewSrc?: string | undefined; fastPreviewSrc?: string | undefined; rapidNavigation?: boolean; alt: string; className: string; onReady?: (image: HTMLImageElement) => void }): React.JSX.Element {
+function BufferedPreviewImage({ src: originalSrc, previewSrc: originalPreviewSrc, fastPreviewSrc: originalFastPreviewSrc, rapidNavigation = false, alt, className, onReady }: { src: string; previewSrc?: string | undefined; fastPreviewSrc?: string | undefined; rapidNavigation?: boolean; alt: string; className: string; onReady?: (image: HTMLImageElement) => void }): React.JSX.Element {
+  const [src, previewSrc] = useDevelopedImage(originalSrc, originalPreviewSrc) as [string, string | undefined];
+  const fastPreviewSrc = src === originalSrc ? originalFastPreviewSrc : previewSrc ?? src;
   const [displayed, setDisplayed] = useState({ src, alt });
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
   const [showLoading, setShowLoading] = useState(false);
@@ -673,7 +687,8 @@ function VideoHoverPreview({ assetId }: { assetId: string }): React.JSX.Element 
   </span>;
 }
 
-function CatalogImageImpl({ src, previewSrc, alt = '', onAspectRatio, eager = false }: { src: string; previewSrc?: string; alt?: string; onAspectRatio?: ((ratio: number) => void) | undefined; eager?: boolean }): React.JSX.Element {
+function CatalogImageImpl({ src: originalSrc, previewSrc: originalPreviewSrc, alt = '', onAspectRatio, eager = false }: { src: string; previewSrc?: string; alt?: string; onAspectRatio?: ((ratio: number) => void) | undefined; eager?: boolean }): React.JSX.Element {
+  const [src, previewSrc] = useDevelopedImage(originalSrc, originalPreviewSrc) as [string, string | undefined];
   const ref = useRef<HTMLImageElement>(null);
   const lastLoadedSrc = useRef<string | null>(null);
   const [nearViewport, setNearViewport] = useState(false);
@@ -820,7 +835,8 @@ function CatalogImageImpl({ src, previewSrc, alt = '', onAspectRatio, eager = fa
 }
 const CatalogImage = memo(CatalogImageImpl, (previous, next) => previous.src === next.src && previous.previewSrc === next.previewSrc && previous.alt === next.alt && previous.eager === next.eager && Boolean(previous.onAspectRatio) === Boolean(next.onAspectRatio));
 
-function GalleryThumbnail({ src, previewSrc, alt = '', eager = false }: { src: string; previewSrc?: string; alt?: string; eager?: boolean }): React.JSX.Element {
+function GalleryThumbnail({ src: originalSrc, previewSrc: originalPreviewSrc, alt = '', eager = false }: { src: string; previewSrc?: string; alt?: string; eager?: boolean }): React.JSX.Element {
+  const [src, previewSrc] = useDevelopedImage(originalSrc, originalPreviewSrc) as [string, string | undefined];
   const ref = useRef<HTMLImageElement>(null);
   const cached = READY_CATALOG_IMAGES.get(src);
   const [near, setNear] = useState(eager);
@@ -970,13 +986,13 @@ const copyShortcut = navigator.platform.includes('Mac') ? '⌘C' : 'Ctrl+C';
 const aiShortcut = (key: string): string => navigator.platform.includes('Mac') ? `⌘⌥${key}` : `Ctrl+Alt+${key}`;
 function shortcutBlocked(event: KeyboardEvent, allowRepeat = false): boolean {
   return event.defaultPrevented || (!allowRepeat && event.repeat) || document.querySelector('[role="dialog"], [role="alertdialog"], [role="menu"], .tag-editor-popover') !== null ||
-    event.target instanceof Element && Boolean(event.target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="textbox"]'));
+    event.target instanceof Element && Boolean(event.target.closest('input, textarea, select, .photo-develop, [contenteditable]:not([contenteditable="false"]), [role="textbox"]'));
 }
 
 type ShortcutScope = 'global' | 'catalog' | 'viewer' | 'video-editor' | 'workflow';
 type ShortcutAction =
   | 'selectAll' | 'clearSelection' | 'openViewer' | 'toggleFavorite' | 'rename'
-  | 'gridView' | 'listView' | 'fitViewer' | 'actualViewer' | 'showOriginal' | 'editVideo'
+  | 'gridView' | 'listView' | 'fitViewer' | 'actualViewer' | 'showOriginal' | 'editMedia'
   | 'videoPlayPause' | 'videoSplit' | 'videoKeepLeft' | 'videoKeepRight' | 'videoDeleteClip' | 'videoUndo' | 'videoRedo' | 'videoCrop' | 'videoFrameBack' | 'videoFrameForward' | 'videoZoomIn' | 'videoZoomOut' | 'videoFitTimeline' | 'videoToggleSnap'
   | 'nextPhoto' | 'previousPhoto' | 'setPicked' | 'setRejected' | 'clearFlag'
   | 'rate0' | 'rate1' | 'rate2' | 'rate3' | 'rate4' | 'rate5'
@@ -997,7 +1013,7 @@ const shortcutDefinitions: ShortcutDefinition[] = [
   { action: 'fitViewer', scope: 'viewer', label: '适应窗口', description: '将照片适应看图窗口', defaultValue: 'F' },
   { action: 'actualViewer', scope: 'viewer', label: '实际像素', description: '切换实际像素显示', defaultValue: 'Z' },
   { action: 'showOriginal', scope: 'viewer', label: '临时查看原图', description: '按住查看原图或前一版本', defaultValue: 'O' },
-  { action: 'editVideo', scope: 'viewer', label: '编辑视频', description: '打开视频编辑标签页', defaultValue: 'D' },
+  { action: 'editMedia', scope: 'viewer', label: '修图 / 编辑视频', description: '在图库或看图时打开当前文件的编辑器', defaultValue: 'D' },
   { action: 'videoPlayPause', scope: 'video-editor', label: '播放/暂停', description: '控制预览播放', defaultValue: 'Space' },
   { action: 'videoSplit', scope: 'video-editor', label: '分割片段', description: '在播放指针位置分割选中片段', defaultValue: 'S' },
   { action: 'videoKeepLeft', scope: 'video-editor', label: '保留播放头左侧', description: '移除播放头右侧全部内容', defaultValue: 'Q' },
@@ -1027,7 +1043,9 @@ const defaultShortcutMap = Object.fromEntries(shortcutDefinitions.map((item) => 
 function loadShortcutMap(): Record<ShortcutAction, string> {
   try {
     const saved = JSON.parse(window.localStorage.getItem(SHORTCUTS_STORAGE_KEY) ?? '{}') as Record<string, unknown>;
-    return Object.fromEntries(shortcutDefinitions.map((item) => [item.action, typeof saved[item.action] === 'string' ? saved[item.action] : item.defaultValue])) as Record<ShortcutAction, string>;
+    const { editVideo, ...bindings } = saved;
+    if (typeof bindings.editMedia !== 'string' && typeof editVideo === 'string') bindings.editMedia = editVideo;
+    return Object.fromEntries(shortcutDefinitions.map((item) => [item.action, typeof bindings[item.action] === 'string' ? bindings[item.action] : item.defaultValue])) as Record<ShortcutAction, string>;
   } catch { return { ...defaultShortcutMap }; }
 }
 function normalizeShortcutEvent(event: KeyboardEvent): string | null {
@@ -2048,10 +2066,10 @@ function resolveViewerVersion(photo: Photo, results: GenerationResult[], target:
 }
 
 function displayedFileItem(photo: Photo, results: GenerationResult[], target: string, rawCompanion?: Photo): CopyDisplayedFilesInput['items'][number] {
-  if (target === 'raw' && rawCompanion) return { kind: 'asset', assetId: rawCompanion.id };
+  if (target === 'raw' && rawCompanion) return { kind: 'displayed-asset', assetId: rawCompanion.id };
   const { result, member } = resolveViewerVersion(photo, results, target);
   if (result) return { kind: 'result', resultId: result.id };
-  return { kind: 'asset', assetId: member?.asset.id ?? photo.id };
+  return { kind: 'displayed-asset', assetId: member?.asset.id ?? photo.id };
 }
 
 const RAW_IMAGE_EXTENSIONS = /\.(?:dng|cr2|cr3|nef|nrw|arw|raf|rw2|orf|pef)$/iu;
@@ -2136,6 +2154,10 @@ function GenerationTree({ results, labelColor, onOpen, onDelete, deletingResultI
 
 function isRawPhoto(photo: Pick<Photo, 'fileName' | 'format'>): boolean {
   return RAW_IMAGE_EXTENSIONS.test(photo.fileName) || photo.format.toUpperCase() === 'RAW';
+}
+
+function canDevelopPhoto(photo: Photo): boolean {
+  return !photo.offline && mediaTypeForFormat(photo.format) === 'image';
 }
 
 const VERSION_TARGET_CHANGED_EVENT = 'photoallisai:version-target-changed';
@@ -2254,15 +2276,16 @@ function Filmstrip({
     return displayed;
   }, [versionTarget, rawCompanions, activeGenerationResults, selected.id, previewTarget, previewSummaries]);
   const dragDisplayed = (event: React.DragEvent, photo: Photo) => preparePhotoDrag(event, photo, selection, (ids) => {
-    if (!versionTarget || selected.temporary) return [];
+    const target = versionTarget;
     const wanted = new Set(ids);
     const selectedPhotos = sourceItems.filter((item) => wanted.has(item.id));
     return selectedPhotos.map((item) => {
-      if (item.id === selected.id && activeGenerationResults) return displayedFileItem(item, activeGenerationResults, versionTarget, rawCompanions?.[item.id]);
-      const fallback = displayedFileItem(item, [], versionTarget, rawCompanions?.[item.id]);
-      if (!previewTarget || fallback.kind !== 'asset') return fallback;
+      if (!target) return { kind: 'displayed-asset', assetId: item.id };
+      if (item.id === selected.id && activeGenerationResults) return displayedFileItem(item, activeGenerationResults, target, rawCompanions?.[item.id]);
+      const fallback = displayedFileItem(item, [], target, rawCompanions?.[item.id]);
+      if (!previewTarget || fallback.kind !== 'displayed-asset') return fallback;
       const summary = previewSummaryCache.current[item.id];
-      if (!summary) return { kind: 'generation-target', assetId: item.id, fallbackAssetId: fallback.assetId, target: previewTarget };
+      if (!summary) return fallback;
       const result = summary[previewTarget];
       return result ? { kind: 'result', resultId: result.id } : fallback;
     });
@@ -2567,7 +2590,7 @@ function Filmstrip({
             {photo.status && <i className={`status-dot status-${photo.status}`} />}
             {photo.offline && <i className="offline-badge">离线</i>}
             <span className="thumb-metadata">{display.names && <span className="thumb-name">{photo.fileName}</span>}{display.ratings && <span className="thumb-rating" aria-label={`${photo.rating} 星`}>{Array.from({ length: photo.rating }, (_, index) => <Star size={9} key={index} fill="currentColor" />)}</span>}</span>
-            {display.flags && <PhotoFlag photo={photo} />}
+            <PhotoDevelopBadge id={photo.id} />{display.flags && <PhotoFlag photo={photo} />}
           </button>
           );
         })}
@@ -2605,7 +2628,11 @@ function ResultFilmstrip({ results, selectedId, onSelect }: { results: Generatio
     {results.map((result) => {
       const ratio = result.width && result.height ? result.width / result.height : decodedRatios[result.id] ?? 1.5;
       const width = Math.max(30, Math.round(Math.max(1, stripHeight - 44) * ratio + 14));
-      return <button type="button" role="option" aria-selected={result.id === selectedId} aria-label={`${result.fileName} · V${versionNumbers.get(result.id)}`} title={result.fileName} data-result-id={result.id} className={`thumb${result.id === selectedId ? ' is-selected is-chosen' : ''}`} style={{ width, flexBasis: width, '--thumb-metadata-height': '20px' } as React.CSSProperties} key={result.id} onClick={() => onSelect(result)}>
+      return <button type="button" role="option" draggable onDragStart={(event) => {
+        const resultPhoto = { id: result.assetId, fileName: result.fileName, src: result.resultUrl };
+        preparePhotoDrag(event, resultPhoto, { selectedIds: new Set([result.assetId]), focusId: result.assetId, anchorId: result.assetId },
+          () => [{ kind: 'result', resultId: result.id }]);
+      }} aria-selected={result.id === selectedId} aria-label={`${result.fileName} · V${versionNumbers.get(result.id)}`} title={result.fileName} data-result-id={result.id} className={`thumb${result.id === selectedId ? ' is-selected is-chosen' : ''}`} style={{ width, flexBasis: width, '--thumb-metadata-height': '20px' } as React.CSSProperties} key={result.id} onClick={() => onSelect(result)}>
       <CatalogImage src={result.resultUrl} alt={result.fileName} onAspectRatio={result.width && result.height ? undefined : (value) => setDecodedRatios((current) => current[result.id] === value ? current : { ...current, [result.id]: value })} />
       <span className="thumb-index">V{versionNumbers.get(result.id)}{result.reviewState === 'preferred' && <Star size={10} fill="currentColor" aria-label="首选" />}</span>
       <span className="thumb-metadata"><span className="thumb-name">{result.fileName.replace(/__ai__v\d+_.+(?=\.[^.]+$)/i, '')}</span></span>
@@ -2648,7 +2675,10 @@ function Viewer({
   rawCompanion,
   onToolbarHostChange,
   onWorkflowStageChange,
-  onDisplayedFileChange
+  onDisplayedFileChange,
+  onOpenDevelop,
+  onOpenDevelopPresets,
+  developView
 }: {
   photo: Photo;
   results: GenerationResult[];
@@ -2667,7 +2697,11 @@ function Viewer({
   onToolbarHostChange: (element: HTMLDivElement | null) => void;
   onWorkflowStageChange?: ((photo: Photo) => void) | undefined;
   onDisplayedFileChange?: ((file: ViewerDisplayedFile) => void) | undefined;
+  onOpenDevelop?: ((tool?: DevelopOpenShortcut, assetId?: string) => void) | undefined;
+  onOpenDevelopPresets?: (() => void) | undefined;
+  developView?: DevelopView | undefined;
 }): React.JSX.Element {
+  const canDevelop = !isDemo && canDevelopPhoto(photo) && Boolean(onOpenDevelop);
   const [versionTarget, setVersionTarget] = useState<string>(() => {
     if (initialVersionTarget) return initialVersionTarget;
     return readVersionTarget();
@@ -2687,7 +2721,7 @@ function Viewer({
   const [compareMode, setCompareMode] = useState<CompareMode>('single');
   const [split, setSplit] = useState(52);
   const [showOriginal, setShowOriginal] = useState(false);
-  const [holdPreviousVersion, setHoldPreviousVersion] = useState(false);
+  const [holdingPreviousVersion, setHoldPreviousVersion] = useState(false);
   const [compareGeneratedParent, setCompareGeneratedParent] = useState(() => localStorage.getItem(GENERATED_IMAGE_COMPARE_KEY) === 'true');
   useEffect(() => {
     const onChange = (event: Event) => setCompareGeneratedParent(Boolean((event as CustomEvent<boolean>).detail));
@@ -2722,16 +2756,29 @@ function Viewer({
   const [videoMuted, setVideoMuted] = useState(false);
   const [videoVolume, setVideoVolume] = useState(.8);
   const [videoFullscreen, setVideoFullscreen] = useState(false);
+  const developOpen = Boolean(developView?.panelOpen);
+  const developActive = Boolean(developView);
+  const holdPreviousVersion = !developActive && holdingPreviousVersion;
   useEffect(() => {
-    if (mediaTypeForFormat(photo.format) !== 'video' || photo.temporary) return;
+    const canEditVideo = mediaTypeForFormat(photo.format) === 'video' && !photo.temporary;
+    if (!canDevelop && !canEditVideo) return;
     const openEditor = (event: KeyboardEvent) => {
-      if (shortcutBlocked(event) || event.metaKey || event.ctrlKey || event.altKey || !shortcutMatches(event, loadShortcutMap().editVideo)) return;
-      event.preventDefault();
-      window.dispatchEvent(new CustomEvent('photoallisai:edit-video', { detail: photo.id }));
+      if (shortcutBlocked(event)) return;
+      if (shortcutMatches(event, loadShortcutMap().editMedia)) {
+        event.preventDefault();
+        if (canDevelop) onOpenDevelop?.();
+        else window.dispatchEvent(new CustomEvent('photoallisai:edit-video', { detail: photo.id }));
+      } else if (canDevelop && !developOpen && event.target instanceof Element &&
+        (event.target === document.body || event.target.closest('.inline-photo-viewer, .viewer-workspace'))) {
+        const tool = developOpenShortcut(event);
+        if (!tool) return;
+        event.preventDefault();
+        onOpenDevelop?.(tool, photo.id);
+      }
     };
     window.addEventListener('keydown', openEditor);
     return () => window.removeEventListener('keydown', openEditor);
-  }, [photo.id, photo.format, photo.temporary]);
+  }, [canDevelop, developOpen, onOpenDevelop, photo.id, photo.format, photo.temporary]);
   useEffect(() => {
     const updateFullscreen = () => setVideoFullscreen(document.fullscreenElement === videoCanvasRef.current);
     document.addEventListener('fullscreenchange', updateFullscreen);
@@ -2753,35 +2800,37 @@ function Viewer({
   const { stages: workflowStages, result: targetResult, member: targetMember, rawMember } = resolveViewerVersion(photo, results, versionTarget);
   const availableRaw = rawMember ? mapCatalogAssets([rawMember.asset])[0] : isRawPhoto(photo) ? photo : rawCompanion;
   const explicitResult = initialResultId !== undefined && targetRevision === 0;
-  const initialSelectionId = explicitResult
-    ? results.find((result) => result.id === initialResultId)?.id ?? null
-    : targetResult?.id ?? null;
+  const availableResult = (id: string | null | undefined) => results.find((result) => result.id === id)
+    ?? resultSequence?.find((result) => result.id === id);
+  const initialSelectionId = explicitResult ? availableResult(initialResultId)?.id ?? null : targetResult?.id ?? null;
   const targetPhotoId = explicitResult || resultsLoading ? null : versionTarget === 'raw' && !rawMember ? null : targetMember?.asset.id ?? null;
   const effectiveSelectionId = targetPhotoId && targetPhotoId !== photo.id ? null : initialSelectionId;
   useEffect(() => {
-    if (!targetPhotoId || targetPhotoId === photo.id || !photo.workflow || manualStagePhotoId.current === photo.id) return;
+    if (developOpen || !targetPhotoId || targetPhotoId === photo.id || !photo.workflow || manualStagePhotoId.current === photo.id) return;
     const member = photo.workflow.members.find((item) => item.asset.id === targetPhotoId);
     if (member) onWorkflowStageChange?.({ ...mapCatalogAssets([member.asset])[0]!, workflow: photo.workflow });
-  }, [targetPhotoId, photo.id, photo.workflow, onWorkflowStageChange, targetRevision]);
-  const selectedResult = selectedResultId ? results.find((result) => result.id === selectedResultId) : undefined;
+  }, [developOpen, targetPhotoId, photo.id, photo.workflow, onWorkflowStageChange, targetRevision]);
+  const selectedResult = developOpen ? undefined : availableResult(selectedResultId) ?? (explicitResult ? availableResult(initialResultId) : undefined);
   const resultIndex = resultSequence?.findIndex((result) => result.id === selectedResultId) ?? -1;
   const resultPosition = resultIndex >= 0 ? `${resultIndex + 1}/${resultSequence!.length}` : undefined;
   const generatedSource = isDemo ? photo.src : selectedResult?.resultUrl;
-  const [displayedGeneratedSource, setDisplayedGeneratedSource] = useState(generatedSource);
+  const [bufferedGeneratedSource, setDisplayedGeneratedSource] = useState(generatedSource);
+  const displayedGeneratedSource = developOpen ? undefined : bufferedGeneratedSource;
+  const developed = developView?.preview;
   useEffect(() => {
-    if (resultsLoading && !isDemo) return;
+    if (resultsLoading && !isDemo && !generatedSource) return;
     if (generatedSource) {
       setDisplayedGeneratedSource(generatedSource);
       return;
     }
-    if (!displayedGeneratedSource) return;
+    if (!bufferedGeneratedSource) return;
     // Keep the outgoing AI image until the incoming base image can be displayed.
     let active = true;
     const image = new window.Image();
     image.src = photo.originalSrc ?? photo.src;
     void image.decode().catch(() => undefined).then(() => { if (active) setDisplayedGeneratedSource(undefined); });
     return () => { active = false; };
-  }, [displayedGeneratedSource, generatedSource, resultsLoading, isDemo, photo.originalSrc, photo.src]);
+  }, [bufferedGeneratedSource, generatedSource, resultsLoading, isDemo, photo.originalSrc, photo.src]);
   const originalStage = workflowStages[0];
   const originalMember = originalStage ? photo.workflow?.members.find((member) => member.stageId === originalStage.id && !member.asset.offline && !isRawPhoto(member.asset)) ?? photo.workflow?.members.find((member) => member.stageId === originalStage.id && !member.asset.offline) : undefined;
   const originalPhoto = (originalMember ? mapCatalogAssets([originalMember.asset])[0] : undefined) ?? photo;
@@ -2789,7 +2838,7 @@ function Viewer({
   const comparisonPhoto = versionTarget === 'raw' ? originalPhoto
     : showingOriginal ? availableRaw
       : originalPhoto;
-  const rawBase = versionTarget === 'raw' && !rawMember && availableRaw ? availableRaw : photo;
+  const rawBase = (developView ? developView.raw : versionTarget === 'raw' && !rawMember) && availableRaw ? availableRaw : photo;
   const parentSource = selectedResult?.inputSources?.[0];
   const parentResult = compareGeneratedParent && parentSource?.kind === 'result'
     ? results.find((result) => result.id === parentSource.resultId)
@@ -2800,6 +2849,15 @@ function Viewer({
   const basePreviewSource = holdPreviousVersion && parentResult ? undefined : holdPreviousVersion && comparisonPhoto ? comparisonPhoto.src : rawBase.src;
   const baseThumbnailSource = holdPreviousVersion ? undefined : rawBase.thumbnailSrc;
   const activeSource = displayedGeneratedSource && !showOriginal && !holdPreviousVersion ? displayedGeneratedSource : baseSource;
+  const dragViewedPhoto = (event: React.DragEvent) => {
+    const result = !showOriginal && !holdPreviousVersion
+      ? [selectedResult, ...results, ...(resultSequence ?? [])].find((item) => item?.resultUrl === displayedGeneratedSource)
+      : undefined;
+    const shown = developView ? photo : (holdPreviousVersion && comparisonPhoto ? comparisonPhoto : rawBase);
+    preparePhotoDrag(event, photo, { selectedIds: new Set([photo.id]), focusId: photo.id, anchorId: photo.id }, () => [
+      result ? { kind: 'result', resultId: result.id } : { kind: 'displayed-asset', assetId: shown.id }
+    ]);
+  };
   const lastDisplayedFileKey = useRef<string | null>(null);
   useLayoutEffect(() => {
     if (!onDisplayedFileChange) return;
@@ -2812,11 +2870,13 @@ function Viewer({
     onDisplayedFileChange(displayedFile);
   });
   const sourceSizes = useRef(new Map<string, { width: number; height: number }>());
-  const canCompare = Boolean(generatedSource);
-  const pixelZoom = actualPixelZoom(naturalWidth, fittedSize.width, window.devicePixelRatio);
+  const canCompare = !developOpen && Boolean(generatedSource);
+  const showingGenerated = Boolean(displayedGeneratedSource) && !showOriginal && !holdPreviousVersion && compareMode === 'single';
+  const shownRatio = developed && !showingGenerated ? developed.width / developed.height : imageAspectRatio;
+  const pixelZoom = actualPixelZoom(developed?.width ?? naturalWidth, fittedSize.width, window.devicePixelRatio);
   const maxZoom = Math.max(8, pixelZoom * 8);
   const minZoom = Math.min(.05, pixelZoom / 10);
-  const zoomPercent = naturalWidth && fittedSize.width ? Math.round(zoom / pixelZoom * 100) : 100;
+  const zoomPercent = (developed?.width || naturalWidth) && fittedSize.width ? Math.round(zoom / pixelZoom * 100) : 100;
   useEffect(() => {
     if (fitMode === 'fit' || zoom <= 1.001 || !naturalWidth || !fittedSize.width) return;
     const percent = zoom / pixelZoom * 100;
@@ -2835,13 +2895,16 @@ function Viewer({
   }, [fitMode, fittedSize.width, fittedSize.height, pixelZoom]);
 
   useLayoutEffect(() => {
-    setSelectedResultId(effectiveSelectionId);
+    setSelectedResultId(developOpen && !initialResultId ? null : effectiveSelectionId);
     setZoom(1);
     setFitMode('fit');
     setPan({ x: 0, y: 0 });
     touchGestureRef.current = null;
     touchPanRef.current = null;
   }, [photo.id, photo.src, effectiveSelectionId]);
+  useLayoutEffect(() => {
+    if (developOpen && !initialResultId) setSelectedResultId(null);
+  }, [developOpen, initialResultId]);
 
   useLayoutEffect(() => {
     const container = canvasWrapRef.current;
@@ -2849,14 +2912,14 @@ function Viewer({
     const fit = () => {
       const availableWidth = Math.max(1, container.clientWidth);
       const availableHeight = Math.max(1, container.clientHeight);
-      const width = Math.min(availableWidth, availableHeight * imageAspectRatio);
-      setFittedSize({ width, height: width / imageAspectRatio });
+      const width = Math.min(availableWidth, availableHeight * shownRatio);
+      setFittedSize({ width, height: width / shownRatio });
     };
     fit();
     const observer = new ResizeObserver(fit);
     observer.observe(container);
     return () => observer.disconnect();
-  }, [imageAspectRatio]);
+  }, [shownRatio]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -3085,16 +3148,24 @@ function Viewer({
           <span title={photo.fileName}>{photo.fileName}</span>
           <PhotoFlag photo={photo} />
         </div>
-        {!isDemo && <div className="viewer-target-version" title="目标版本：优先显示所选版本，不存在时逐级回退">
+        {!isDemo && !developOpen && (!developView || results.length > 0) && <div className="viewer-target-version" title="目标版本：优先显示所选版本，不存在时逐级回退">
           <VersionTargetSelect stages={workflowStages} value={versionTarget} onChange={changeVersionTarget} label="切换目标版本" rawAvailable={Boolean(availableRaw)} />
         </div>}
         <div
+          draggable={!isDemo && zoom <= 1 && !developView?.compare && !developView?.cropCanvas && !developView?.maskCanvas}
+          onDragStart={dragViewedPhoto}
           className={`photo-canvas${canCompare && compareMode === 'split' ? ' is-comparing' : ''}${displayedGeneratedSource && !showOriginal && !holdPreviousVersion && compareMode === 'single' ? ' is-showing-generated' : ''}`}
           style={{ width: fittedSize.width, height: fittedSize.height, visibility: fittedSize.height > 0 ? 'visible' : 'hidden', transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})` }}
 
         >
-          {!baseSource && !displayedGeneratedSource && <div className="preview-unavailable"><Image size={36} /><strong>预览暂不可用</strong><span>图像服务将在后台生成屏幕预览</span></div>}
-          {baseSource ? <BufferedPreviewImage className="base-image" src={baseSource} previewSrc={basePreviewSource} fastPreviewSrc={baseThumbnailSource} rapidNavigation={rapidNavigation} alt={photo.fileName} onReady={(image) => captureAspectRatio(baseSource, image)} /> : null}
+          {!developed && !baseSource && !displayedGeneratedSource && <div className="preview-unavailable"><Image size={36} /><strong>预览暂不可用</strong><span>图像服务将在后台生成屏幕预览</span></div>}
+          {developed ? <img className="base-image developed-preview-image" src={developed.url} alt={developView?.compare ? '原图默认显影' : '修图预览'} draggable={false} />
+            : developView ? <div className="preview-unavailable" role="status"><span>{developView.pending ? '正在显影…' : '修图预览暂不可用'}</span></div>
+            : baseSource ? <BufferedPreviewImage className="base-image" src={baseSource} previewSrc={basePreviewSource} fastPreviewSrc={baseThumbnailSource} rapidNavigation={rapidNavigation} alt={photo.fileName} onReady={(image) => captureAspectRatio(baseSource, image)} /> : null}
+          {developed && developView?.maskCanvas && <DevelopMaskOverlay key={developView.maskCanvasKey}
+            canvas={developView.maskCanvas} width={developed.width} height={developed.height} frame={developed.frame} />}
+          {developed && developView?.cropCanvas && <DevelopCropOverlay key={photo.id}
+            canvas={developView.cropCanvas} width={developed.width} height={developed.height} />}
           {displayedGeneratedSource && !showOriginal && !holdPreviousVersion && (
             <div
               className="generated-layer"
@@ -3120,7 +3191,8 @@ function Viewer({
             </>
           )}
         </div>
-      {selectedResult && !isDemo && <div className="viewer-review-overlay" role="group" aria-label="当前版本审阅" onPointerDown={(event) => event.stopPropagation()}>
+      {developView?.compare && developed && <span className="develop-view-status">原图 · {developView.raw ? 'RAW ' : ''}默认显影</span>}
+      {selectedResult && !isDemo && !developView && <div className="viewer-review-overlay" role="group" aria-label="当前版本审阅" onPointerDown={(event) => event.stopPropagation()}>
         <button type="button" title="接受当前版本" aria-label="接受当前版本" aria-pressed={selectedResult.reviewState === 'accepted'} onClick={() => void onReview(selectedResult.id, 'accepted')}><Check size={15} /></button>
         <button type="button" title="标记为首选" aria-label="标记为首选" aria-pressed={selectedResult.reviewState === 'preferred'} onClick={() => void onReview(selectedResult.id, 'preferred')}><Star size={15} fill={selectedResult.reviewState === 'preferred' ? 'currentColor' : 'none'} /></button>
         <button type="button" title="拒绝当前版本" aria-label="拒绝当前版本" aria-pressed={selectedResult.reviewState === 'rejected'} onClick={() => void onReview(selectedResult.id, 'rejected')}><X size={15} /></button>
@@ -3147,6 +3219,10 @@ function Viewer({
             </button>
           </div>
         </div>}
+        {canDevelop && <div className="viewer-actions" data-tool-group="photo-develop">
+          <button type="button" title={loadShortcutMap().editMedia ? `修图 (${loadShortcutMap().editMedia})` : '修图'} aria-pressed={developOpen} onClick={() => onOpenDevelop?.()}>修图</button>
+          {onOpenDevelopPresets && <button type="button" onClick={onOpenDevelopPresets}>预设</button>}
+        </div>}
         <div className="viewer-actions" data-tool-group="zoom">
           <IconButton label="缩小" disabled={zoom <= minZoom} onClick={() => adjustZoom(0.8)}><ZoomOut size={15} /></IconButton>
           <ViewerZoomControl percent={zoomPercent} title={photo.originalSrc || selectedResult ? '缩放比例：100% 为实际像素' : '当前为解码预览，100% 按预览像素计算'} onZoom={(percent) => {
@@ -3170,15 +3246,19 @@ function Viewer({
         </div>
         <div className="version-switcher" data-tool-group="versions">
           {!!resultSequence?.length && <span className="viewer-result-position" style={{ visibility: resultPosition ? 'visible' : 'hidden' }} aria-hidden={!resultPosition}>AI 结果 · {resultPosition ?? `1/${resultSequence.length}`}</span>}
+          {developView ? developView.format && (developOpen || results.length === 0
+            ? <span className="viewer-result-position">{developView.format}</span>
+            : <button type="button" className={!selectedResult ? 'is-current' : ''} onClick={() => { changeVersionTarget('stage:original'); setSelectedResultId(null); }}>{developView.format}</button>) : <>
           {availableRaw && <button className={!selectedResult && versionTarget === 'raw' ? 'is-current' : ''} type="button" onClick={() => changeVersionTarget('raw')}>RAW</button>}
           {photo.workflow && <select aria-label="流程阶段" title="按规则关联" value={photo.id} onChange={(event) => {
             const member = photo.workflow!.members.find((item) => item.asset.id === event.target.value);
             if (member) { manualStagePhotoId.current = member.asset.id; onWorkflowStageChange?.({ ...mapCatalogAssets([member.asset])[0]!, workflow: photo.workflow! }); }
           }}>{photo.workflow.members.map((member, index) => <option key={member.asset.id} value={member.asset.id}>{member.stageName}{member.variant ? ` · ${member.variant}` : photo.workflow!.members.filter((item) => item.stageId === member.stageId).length > 1 ? ` · ${index + 1}` : ''} — {member.asset.fileName}{member.asset.offline ? '（离线）' : ''}</option>)}</select>}
-          <button className={!selectedResult && versionTarget !== 'raw' && !isDemo ? 'is-current' : ''} type="button" title="按住 O 键可临时查看当前文件" onClick={() => { if (versionTarget === 'raw') changeVersionTarget('stage:original'); else setSelectedResultId(null); }}>{photo.workflow ? '当前文件' : '原图'}</button>
-          {isDemo ? <><button type="button">V1</button><button className="is-current" type="button">V2</button></> : [...results].reverse().map((result) => (
+          <button className={!selectedResult && versionTarget !== 'raw' && !isDemo ? 'is-current' : ''} type="button" title="按住 O 键可临时查看当前文件" onClick={() => { if (versionTarget === 'raw' || explicitResult) changeVersionTarget('stage:original'); setSelectedResultId(null); }}>{photo.workflow ? '当前文件' : '原图'}</button>
+          </>}
+          {!developOpen && (isDemo ? <><button type="button">V1</button><button className="is-current" type="button">V2</button></> : [...results].reverse().map((result) => (
             <button className={`version-button${selectedResult?.id === result.id ? ' is-current' : ''}${result.reviewState === 'preferred' ? ' is-preferred' : result.reviewState === 'rejected' ? ' is-rejected' : ''}`} type="button" key={result.id} onClick={() => setSelectedResultId(result.id)} title={result.reviewState === 'preferred' ? '首选' : result.reviewState === 'accepted' ? '已接受' : result.reviewState === 'rejected' ? '已拒绝' : '未审阅'}>V{versionNumbers.get(result.id)}</button>
-          ))}
+          )))}
         </div>
         <div className="viewer-library-tools" data-tool-group="library" ref={onToolbarHostChange} />
       </ViewerToolbar>
@@ -3662,12 +3742,12 @@ function TaskBatchGroup({ tasks, photos: providedPhotos, children, onOpenViewer:
   const lastUpdatedAt = groupSummary?.updatedAt ?? Math.max(...tasks.map((task) => task.updatedAt));
   const batchPhoto = first.kind === 'generation' ? photos.find((photo) => photo.id === first.assetId) : undefined;
   const batchIcon = batchPhoto?.thumbnailSrc || batchPhoto?.src
-    ? <span className="task-batch-image"><img src={batchPhoto.thumbnailSrc || batchPhoto.src} alt="" />{assetCount > 1 && <b>{assetCount}</b>}</span>
+    ? <span className="task-batch-image"><CatalogImage src={batchPhoto.thumbnailSrc || batchPhoto.src} />{assetCount > 1 && <b>{assetCount}</b>}</span>
     : <TaskKindIcon kind={first.kind} />;
   const summary = <><ChevronRight size={14} />{batchIcon}<span className="task-batch-heading"><span className="task-batch-title-row"><strong>{title}</strong><small className="task-batch-time">{formatTaskTime(startedAt)}（用时 {formatTaskDuration(startedAt, stats.active + stats.queued + stats.paused > 0 ? Date.now() : lastUpdatedAt)}）</small></span><small>{first.kind === 'generation' ? `${assetCount || 1} 张图片 · ${stats.total} 个版本` : `${taskImageName(first, photos)}${tasks.length > 1 ? ` 等 ${stats.total} 项` : ` · ${stats.total} 项`}`}</small></span><span className="task-batch-counts"><span>成功 {stats.completed}</span>{(!compact || stats.active > 0) && <span>处理中 {stats.active}</span>}{(!compact || stats.queued > 0) && <span>等待 {stats.queued}</span>}{stats.paused > 0 && <span>暂停 {stats.paused}</span>}{(!compact || stats.failed > 0) && <span className={stats.failed > 0 ? 'failed-count' : ''}>失败 {stats.failed}</span>}{stats.canceled > 0 && <span>取消 {stats.canceled}</span>}</span><progress aria-label="批次进度" max={Math.max(stats.total, 1)} value={stats.settled} /></>;
   const members = () => typeof children === 'function' ? children() : children ?? tasks.map((task) => {
     const photo = photos.find((item) => item.id === task.assetId);
-    return <div className="task-batch-member" key={task.id}><div className="task-row task-activity-row" data-task-id={task.id}><button className="task-member-preview" data-label-color={photo?.labelColor ?? undefined} type="button" disabled={!photo || !onOpenViewer} onClick={() => { if (photo && onOpenViewer) onOpenViewer(photo.id); }} aria-label={photo ? `预览 ${photo.fileName}` : '任务图片预览'}>{(photo?.thumbnailSrc || photo?.src) ? <img src={photo.thumbnailSrc || photo.src} alt={photo.fileName} /> : <TaskKindIcon kind={task.kind} />}</button><span className="task-title"><strong>{taskImageName(task, photos)}</strong><small>{taskScope(task)}</small></span><span className={`task-state state-${task.status}`}>{taskStage(task)}</span></div>{task.status === 'failed' && ((task.kind === 'analysis' || task.kind === 'collection-analysis') ? <AnalysisFailure code={task.errorCode} taskId={task.id} className="task-analysis-failure" /> : <div className="task-analysis-failure" role="alert">{task.kind === 'export' ? exportFailureMessage(task.errorCode ?? '') : task.kind === 'generation' ? generationFailureMessage(task.errorCode) : '任务执行失败'} <code>{task.errorCode}</code></div>)}<TaskAnalysisResult task={task} /><TaskOutput task={task} photos={photos} batchTasks={tasks} onOpenViewer={openViewer} />{task.kind === 'export' && <ExportActivityReport task={task} />}</div>;
+    return <div className="task-batch-member" key={task.id}><div className="task-row task-activity-row" data-task-id={task.id}><button className="task-member-preview" data-label-color={photo?.labelColor ?? undefined} type="button" disabled={!photo || !onOpenViewer} onClick={() => { if (photo && onOpenViewer) onOpenViewer(photo.id); }} aria-label={photo ? `预览 ${photo.fileName}` : '任务图片预览'}>{(photo?.thumbnailSrc || photo?.src) ? <CatalogImage src={photo.thumbnailSrc || photo.src} alt={photo.fileName} /> : <TaskKindIcon kind={task.kind} />}</button><span className="task-title"><strong>{taskImageName(task, photos)}</strong><small>{taskScope(task)}</small></span><span className={`task-state state-${task.status}`}>{taskStage(task)}</span></div>{task.status === 'failed' && ((task.kind === 'analysis' || task.kind === 'collection-analysis') ? <AnalysisFailure code={task.errorCode} taskId={task.id} className="task-analysis-failure" /> : <div className="task-analysis-failure" role="alert">{task.kind === 'export' ? exportFailureMessage(task.errorCode ?? '') : task.kind === 'generation' ? generationFailureMessage(task.errorCode) : '任务执行失败'} <code>{task.errorCode}</code></div>)}<TaskAnalysisResult task={task} /><TaskOutput task={task} photos={photos} batchTasks={tasks} onOpenViewer={openViewer} />{task.kind === 'export' && <ExportActivityReport task={task} />}</div>;
   });
   return <details ref={detailRef} className={`task-batch-group${compact ? ' is-compact' : ''}`} data-task-group-id={groupSummary?.id} data-task-ids={tasks.map((task) => task.id).join(' ')} onToggle={(event) => { setOpen(event.currentTarget.open); onOpenChange?.(event.currentTarget.open); }}><summary className="task-batch-summary" data-task-batch={first.id}>{summary}<TaskBatchButtons tasks={tasks} retryable={groupSummary ? groupSummary.retryable > 0 : undefined} /></summary>{open && <div className="task-batch-members">{members()}</div>}</details>;
 }
@@ -3735,6 +3815,10 @@ type LibraryWorkspaceProps = {
   onRemoveViewerResult?: ((resultId: string) => void) | undefined;
   view: 'library' | 'viewer';
   onOpenViewer: (assetId: string, assetIds?: string[]) => void;
+  onDevelopPhoto?: (assetId: string, assetIds?: string[]) => void;
+  onOpenDevelop?: ((tool?: DevelopOpenShortcut, assetId?: string) => void) | undefined;
+  onOpenDevelopPresets?: (() => void) | undefined;
+  developView?: DevelopView | undefined;
   availablePhotos: Photo[];
   relationGroups?: Map<string, { group: number; count: number }> | undefined;
   relationGroupingStatus?: ReturnType<typeof useCatalogGrouping>['status'];
@@ -3998,9 +4082,9 @@ function CatalogWorkspace(props: LibraryWorkspaceProps & { onOpenPhotoContextMen
     const wanted = new Set(ids);
     return props.availablePhotos.filter((photo) => wanted.has(photo.id)).map((photo) => {
       const fallback = displayedFileItem(photo, [], versionTarget, rawCompanions[photo.id]);
-      if (!generationTarget || fallback.kind !== 'asset') return fallback;
+      if (!generationTarget || fallback.kind !== 'displayed-asset') return fallback;
       const summary = familyRevision === appliedFamilyRevision.current ? versionSummaries[photo.id] : undefined;
-      if (!summary) return { kind: 'generation-target', assetId: photo.id, fallbackAssetId: fallback.assetId, target: generationTarget };
+      if (!summary) return fallback;
       const result = summary[generationTarget];
       return result ? { kind: 'result', resultId: result.id } : fallback;
     });
@@ -4558,6 +4642,13 @@ function CatalogWorkspace(props: LibraryWorkspaceProps & { onOpenPhotoContextMen
       const configured = loadShortcutMap();
       if (shortcutMatches(event, configured.gridView)) { event.preventDefault(); changeViewMode('grid'); }
       else if (shortcutMatches(event, configured.listView)) { event.preventDefault(); changeViewMode('list'); }
+      else if (shortcutMatches(event, configured.editMedia) && !props.isDemo) {
+        const photo = props.availablePhotos.find((item) => item.id === selection.focusId);
+        if (photo && canDevelopPhoto(photo) && props.onDevelopPhoto) {
+          event.preventDefault();
+          props.onDevelopPhoto(photo.id, grouped ? orderedIds : undefined);
+        }
+      }
       else if (shortcutMatches(event, configured.openViewer)) {
         const photo = props.availablePhotos.find((item) => item.id === (selection.focusId ?? props.selectedAssetId)) ?? props.availablePhotos[0];
         if (photo) { event.preventDefault(); props.onOpenViewer(photo.id, grouped ? orderedIds : undefined); }
@@ -4575,7 +4666,7 @@ function CatalogWorkspace(props: LibraryWorkspaceProps & { onOpenPhotoContextMen
   const selectButton = (photo: Photo) => <input className="catalog-list-select" type="checkbox" aria-label={`选择 ${photo.fileName}`} checked={selection.selectedIds.has(photo.id)} onClick={(event) => event.stopPropagation()} onChange={() => selectPhoto(photo, 'toggle')} />;
   const photoImage = (photo: Photo) => {
     const preview = previewPhoto(photo);
-    return <span className="catalog-list-thumb">{preview.thumbnailSrc || preview.src ? <CatalogImage src={preview.thumbnailSrc ?? preview.src} alt="" eager={eagerCatalogIds.has(photo.id)} /> : <Image size={18} />}{mediaTypeForFormat(photo.format) === 'video' && <VideoHoverPreview assetId={photo.id} />}{photo.liveMotionUrl && <span className="catalog-media-badge is-live" title="实况照片" aria-label="实况照片"><Sparkles size={11} /></span>}{mediaTypeForFormat(photo.format) === 'video' && <VideoDurationBadge assetId={photo.id} modifiedAt={photo.modifiedAt} sizeBytes={photo.sizeBytes} />}{generatedCount(photo.id) > 0 && <span className="catalog-generation-count" title={`${generatedCount(photo.id)} 张 AI 生成图`} aria-label={`${generatedCount(photo.id)} 张 AI 生成图`}><Sparkles size={9} />{generatedCount(photo.id)}</span>}</span>;
+    return <span className="catalog-list-thumb">{preview.thumbnailSrc || preview.src ? <CatalogImage src={preview.thumbnailSrc ?? preview.src} alt="" eager={eagerCatalogIds.has(photo.id)} /> : <Image size={18} />}{!props.isDemo && <PhotoDevelopBadge id={photo.id} />}{mediaTypeForFormat(photo.format) === 'video' && <VideoHoverPreview assetId={photo.id} />}{photo.liveMotionUrl && <span className="catalog-media-badge is-live" title="实况照片" aria-label="实况照片"><Sparkles size={11} /></span>}{mediaTypeForFormat(photo.format) === 'video' && <VideoDurationBadge assetId={photo.id} modifiedAt={photo.modifiedAt} sizeBytes={photo.sizeBytes} />}{generatedCount(photo.id) > 0 && <span className="catalog-generation-count" title={`${generatedCount(photo.id)} 张 AI 生成图`} aria-label={`${generatedCount(photo.id)} 张 AI 生成图`}><Sparkles size={9} />{generatedCount(photo.id)}</span>}</span>;
   };
   const columns = catalogColumns.filter((column) => visibleColumns.includes(column.id));
   const listStyle = { gridTemplateColumns: `24px ${columns.map((column) => column.width).join(' ')}` };
@@ -4873,7 +4964,7 @@ function CatalogWorkspace(props: LibraryWorkspaceProps & { onOpenPhotoContextMen
                 const preview = previewPhoto(photo);
                 const justifiedSize = justifiedSizes[photo.id];
                 return <button className={`catalog-card${selection.selectedIds.has(photo.id) ? ' is-selected' : ''}${selection.selectedIds.size > 1 && selection.selectedIds.has(photo.id) ? ' is-multi-selected' : ''}${selection.focusId === photo.id ? ' is-focused' : ''}${photo.offline ? ' is-offline' : ''}`} style={masonryWindow ? masonryLayout!.positions.get(photo.id) : viewMode === 'justified' && justifiedSize ? { width: justifiedSize.width, '--thumbnail-height': `${justifiedSize.height}px` } as React.CSSProperties : undefined} type="button" role="option" aria-selected={selection.selectedIds.has(photo.id)} aria-grabbed={selection.selectedIds.has(photo.id)} data-asset-id={photo.id} data-index-width={preview.width ?? undefined} data-index-height={preview.height ?? undefined} data-label-color={photo.labelColor ?? undefined} aria-description={photo.labelColor ? `${photoColorName(photo.labelColor)}标签` : undefined} draggable key={photo.id} onDragStart={(event) => dragDisplayed(event, photo)} onContextMenu={(event) => props.onOpenPhotoContextMenu?.(event, photo)} onClick={(event) => selectPhoto(photo, event.shiftKey ? 'range' : event.metaKey || event.ctrlKey ? 'toggle' : 'replace')} onDoubleClick={() => { if (!selection.selectedIds.has(photo.id)) selectPhoto(photo, 'replace'); props.onOpenViewer(photo.id, grouped ? orderedIds : undefined); }}>
-              <span className="catalog-card-image"><span className="raw-placeholder"><Image size={25} /><small>{photo.format}</small></span>{preview.thumbnailSrc || preview.src ? <GalleryThumbnail key={preview.thumbnailSrc ?? preview.src} src={preview.thumbnailSrc ?? preview.src} previewSrc={preview.src} eager={eagerCatalogIds.has(photo.id)} /> : null}{mediaTypeForFormat(photo.format) === 'video' && <VideoHoverPreview assetId={photo.id} />}{photo.liveMotionUrl && <span className="catalog-media-badge is-live" title="实况照片" aria-label="实况照片"><Sparkles size={12} /></span>}{mediaTypeForFormat(photo.format) === 'video' && <VideoDurationBadge assetId={photo.id} modifiedAt={photo.modifiedAt} sizeBytes={photo.sizeBytes} />}{generatedCount(photo.id) > 0 && <span className="catalog-generation-count" title={`${generatedCount(photo.id)} 张 AI 生成图`} aria-label={`${generatedCount(photo.id)} 张 AI 生成图`}><Sparkles size={11} />{generatedCount(photo.id)}</span>}{selection.selectedIds.size > 1 && selection.selectedIds.has(photo.id) && <span className="selection-check"><Check size={12} /></span>}{photo.offline && <i className="offline-badge">离线</i>}</span>
+              <span className="catalog-card-image"><span className="raw-placeholder"><Image size={25} /><small>{photo.format}</small></span>{preview.thumbnailSrc || preview.src ? <GalleryThumbnail key={preview.thumbnailSrc ?? preview.src} src={preview.thumbnailSrc ?? preview.src} previewSrc={preview.src} eager={eagerCatalogIds.has(photo.id)} /> : null}{mediaTypeForFormat(photo.format) === 'video' && <VideoHoverPreview assetId={photo.id} />}{photo.liveMotionUrl && <span className="catalog-media-badge is-live" title="实况照片" aria-label="实况照片"><Sparkles size={12} /></span>}{mediaTypeForFormat(photo.format) === 'video' && <VideoDurationBadge assetId={photo.id} modifiedAt={photo.modifiedAt} sizeBytes={photo.sizeBytes} />}{generatedCount(photo.id) > 0 && <span className="catalog-generation-count" title={`${generatedCount(photo.id)} 张 AI 生成图`} aria-label={`${generatedCount(photo.id)} 张 AI 生成图`}><Sparkles size={11} />{generatedCount(photo.id)}</span>}{selection.selectedIds.size > 1 && selection.selectedIds.has(photo.id) && <span className="selection-check"><Check size={12} /></span>}{!props.isDemo && <PhotoDevelopBadge id={photo.id} />}{photo.offline && <i className="offline-badge">离线</i>}</span>
               <span className="catalog-photo-badges"><PhotoFlag photo={photo} /></span>
               <span className="catalog-card-meta"><strong title={photo.fileName}>{photo.fileName}</strong>{photo.rating > 0 && <span className="catalog-card-rating" aria-label={`${photo.rating} 星`}>{Array.from({ length: photo.rating }, (_, index) => <Star key={index} size={10} fill="currentColor" />)}</span>}{photo.workflow && <small title={`${photo.workflow.name} · 按规则关联`}>{photo.workflow.members.length} 版本</small>}{photo.workflowConflict && <small title="多条流程规则同时匹配，已保留独立显示">规则冲突</small>}</span>
             </button>;
@@ -5723,11 +5814,11 @@ function PopulatedLibraryWorkspace(props: PopulatedLibraryWorkspaceProps): React
       if (photoContextMenu?.resultId) item = { kind: 'result', resultId: photoContextMenu.resultId };
       else if (target === 'raw') {
         const [assetId] = await originalAiAssetIds([selected.id], true);
-        item = { kind: 'asset', assetId: assetId ?? selected.id };
+        item = { kind: 'displayed-asset', assetId: assetId ?? selected.id };
       } else if (target === 'preferred-ai' || target === 'latest-ai') {
         const fallback = displayedFileItem(selected, [], target);
         item = { kind: 'generation-target', assetId: selected.id,
-          fallbackAssetId: fallback.kind === 'asset' ? fallback.assetId : selected.id,
+          fallbackAssetId: fallback.kind === 'displayed-asset' ? fallback.assetId : selected.id,
           target: target === 'preferred-ai' ? 'preferred' : 'latest' };
       } else item = displayedFileItem(selected, currentGenerationResults, target);
       await window.desktopApi.actOnDisplayedFile(item, action);
@@ -5764,7 +5855,7 @@ function PopulatedLibraryWorkspace(props: PopulatedLibraryWorkspaceProps): React
     <div className="workspace viewer-workspace">
       {view === 'library' ? <CatalogWorkspace {...props} onOpenPhotoContextMenu={(event, photo) => openPhotoContextMenu(event, photo)} /> :
       <main className="library-main" style={{ gridTemplateRows: `minmax(0, 1fr) 5px ${viewerLayout.filmstripHeight}px` }}>
-        <Viewer resultSequence={props.resultSequence} photo={selected} results={currentGenerationResults} resultsLoading={generationAssetId !== selected.id && currentGenerationResults.length === 0} rapidNavigation={lastNavigation.current.rapidAssetId === selected.id} initialVersionTarget={props.initialVersionTarget} onVersionTargetChange={setFilmstripVersionTarget} rawCompanion={rawCompanion} isDemo={isDemo} trackedExportNotice={trackedExport?.surface === 'viewer' ? trackedExport.notice : ''} onReview={reviewResult} onOpenContextMenu={(event, resultId) => openPhotoContextMenu(event, selected, true, undefined, resultId)} onClose={props.onCloseViewer} initialResultId={props.initialResultId} onToolbarHostChange={setViewerToolbarHost} onWorkflowStageChange={props.onWorkflowStageChange} onDisplayedFileChange={props.onDisplayedFileChange} />
+        <Viewer resultSequence={props.resultSequence} photo={selected} results={currentGenerationResults} resultsLoading={generationAssetId !== selected.id && currentGenerationResults.length === 0} rapidNavigation={lastNavigation.current.rapidAssetId === selected.id} initialVersionTarget={props.initialVersionTarget} onVersionTargetChange={setFilmstripVersionTarget} rawCompanion={rawCompanion} isDemo={isDemo} trackedExportNotice={trackedExport?.surface === 'viewer' ? trackedExport.notice : ''} onReview={reviewResult} onOpenContextMenu={(event, resultId) => openPhotoContextMenu(event, selected, true, undefined, resultId)} onClose={props.onCloseViewer} initialResultId={props.initialResultId} onToolbarHostChange={setViewerToolbarHost} onWorkflowStageChange={props.onWorkflowStageChange} onDisplayedFileChange={props.onDisplayedFileChange} onOpenDevelop={props.onOpenDevelop} onOpenDevelopPresets={props.onOpenDevelopPresets} developView={props.developView} />
         <PaneSplitter orientation="horizontal" value={viewerLayout.filmstripHeight} minimum={72} maximum={320} label="调整大图和胶片带高度" invert onChange={(value) => setViewerLayout('filmstripHeight', value)} />
         {props.resultSequence && props.onSelectViewerResult ? <ResultFilmstrip results={props.resultSequence} selectedId={props.initialResultId} onSelect={props.onSelectViewerResult} /> : <Filmstrip versionTarget={isDemo ? undefined : filmstripVersionTarget} rawCompanions={filmstripRawCompanions} activeGenerationResults={generationAssetId === selected.id ? currentGenerationResults : undefined} toolbarHost={viewerToolbarHost} items={availablePhotos} selected={selected} selection={selection} onSelect={selectPhoto} onSelectionChange={setSelection} onFocusPhoto={(photo) => { setSelectedId(photo.id); onSelectedAssetChange(photo.id); }} collectionName={collectionName} totalCount={totalCount} favoriteOnly={favoriteOnly} onFavoriteOnlyChange={onFavoriteOnlyChange} sortBy={sortBy} onSortByChange={onSortByChange} hasMore={hasMore} loading={loadingMore} onLoadMore={onLoadMore} onVisibleIdsChange={setFilmstripVisibleIds} onOpenContextMenu={(event, photo, options) => openPhotoContextMenu(event, photo, false, options)} />}
       </main>}
@@ -5795,6 +5886,9 @@ function PopulatedLibraryWorkspace(props: PopulatedLibraryWorkspaceProps): React
         <button type="button" role="menuitem" disabled={importEditLocked} onClick={() => { onAddAssetsToAgent?.(selection.selectedIds.size > 0 ? [...selection.selectedIds] : [selected.id]); setPhotoContextMenu(null); }}><Bot size={14} /><span>加入 Agent 批处理{selection.selectedIds.size > 1 ? `（${selection.selectedIds.size} 张）` : ''}</span></button>
         <button type="button" role="menuitem" disabled={importEditLocked} onClick={() => { onAddAssetsToBatch?.(selection.selectedIds.size > 0 ? [...selection.selectedIds] : [selected.id]); setPhotoContextMenu(null); }}><Sparkles size={14} /><span>加入 AI 批量修图{selection.selectedIds.size > 1 ? `（${selection.selectedIds.size} 张）` : ''}</span><MenuShortcut keys={aiShortcut('B')} /></button>
         {!photoContextMenu.resultId && <button type="button" role="menuitem" disabled={importEditLocked || generationProfiles.length === 0} onClick={() => { void generateSelection({ providerProfileId: generationProfiles[0]!.id, template: null, count: 1, instruction: '', disabledActionIds: new Set() }); setPhotoContextMenu(null); }}><WandSparkles size={14} /><span>按默认方案生成</span><MenuShortcut keys={aiShortcut('G')} /></button>}
+        {!isDemo && !photoContextMenu.resultId && <PhotoDevelopMenu
+          selection={{ assetIds: [selected.id, ...editSelection.filter((id) => id !== selected.id)] }}
+          onClose={() => setPhotoContextMenu(null)} onNotice={setOperationNotice} />}
         <div className="photo-menu-export-options">{!photoContextMenu.resultId && <select aria-label="导出版本范围" value={exportSelectionMode} onChange={(event) => setExportSelectionMode(event.target.value as ExportSelectionMode)}><option value="preferred-or-latest">每张首选 / 最新版本</option><option value="accepted">所有已接受版本</option><option value="all">所有生成版本</option></select>}<select aria-label="右键菜单导出预设" value={selectedExportPresetId ?? ''} onChange={(event) => setSelectedExportPresetId(event.target.value || null)}><option value="">保留文件名 · 原格式</option>{exportPresets.map((preset) => <option key={preset.id} value={preset.id}>{preset.name}</option>)}</select></div>
         {photoContextMenu.resultId && <>
           <div className="folder-menu-title">生成版本 V{generationVersionNumbers(currentGenerationResults).get(photoContextMenu.resultId)}</div>
@@ -6085,7 +6179,13 @@ function AiWorkflowPage({ photos: availablePhotos, focusId, workflowAssetIds, wo
     return saved ? { ...saved, dimensions: '', rating: 0 } : null;
   }).filter((photo): photo is Photo => Boolean(photo));
   const referenceIds = [...new Set([...Object.values(referenceAssetIds).flat(), ...promptItems.flatMap((item) => item.referenceAssetIds)])];
-  const referencePhotos = useAssetPhotos(referenceIds, availablePhotos);
+  const referenceSource = (id: string) => {
+    const resultId = referenceResultId(id);
+    return resultId ? { kind: 'result' as const, resultId } : { kind: 'asset' as const, assetId: id };
+  };
+  const referenceResults = taskGenerationResults(tasks);
+  const referenceLookupIds = useMemo(() => referenceIds.filter((id) => !referenceResultId(id)), [referenceIds]);
+  const referencePhotos = useAssetPhotos(referenceLookupIds, availablePhotos);
   const pickerQuery = referencePicker?.query ?? '';
   const pickerOpen = referencePicker !== null;
   useEffect(() => {
@@ -6096,12 +6196,13 @@ function AiWorkflowPage({ photos: availablePhotos, focusId, workflowAssetIds, wo
   }, [pickerQuery, pickerOpen]);
   const referencePhoto = (id: string) => referencePhotos.find((photo) => photo.id === id) ?? workflowPhotos.find((photo) => photo.id === id);
   const addReferences = (itemId: string, assetIds: string[], promptItem: boolean, resolved = false) => {
-    const valid = [...new Set(assetIds)].filter((id) => resolved || referencePhoto(id) || pickerPhotos.some((photo) => photo.id === id));
+    const valid = [...new Set(assetIds)].filter((id) => resolved || referenceResultId(id) || referencePhoto(id) || pickerPhotos.some((photo) => photo.id === id));
     if (!valid.length) { setNotice('请从图库拖入照片，或通过加号选择已关联的照片。'); return; }
     if (promptItem) setPromptItems((items) => items.map((item) => item.id === itemId ? { ...item, referenceAssetIds: [...new Set([...item.referenceAssetIds, ...valid])].slice(0, 8) } : item));
     else setReferenceAssetIds((current) => ({ ...current, [itemId]: [...new Set([...(current[itemId] ?? []), ...valid.filter((id) => id !== itemId)])].slice(0, 7) }));
   };
-  const addDraggedReferences = async (itemId: string, ids: string[], promptItem: boolean) => {
+  const addDraggedReferences = async (itemId: string, ids: string[], promptItem: boolean, fromDisplayedVersion = false) => {
+    if (fromDisplayedVersion) { addReferences(itemId, ids, promptItem, true); return; }
     if (readVersionTarget() !== 'raw') { addReferences(itemId, ids, promptItem); return; }
     try {
       const sources = await window.desktopApi.resolveCatalogRawSources(ids.slice(0, 500));
@@ -6120,12 +6221,16 @@ function AiWorkflowPage({ photos: availablePhotos, focusId, workflowAssetIds, wo
     event.preventDefault(); event.stopPropagation();
     const moving = draggedReference;
     if (moving?.itemId === itemId && ids.includes(moving.assetId)) return;
-    const incoming = droppedAssetIds(event.dataTransfer);
-    if (incoming) void addDraggedReferences(itemId, incoming, promptItem);
+    const rendered = droppedImageReferences(event.dataTransfer);
+    const incoming = rendered ?? droppedAssetIds(event.dataTransfer);
+    if (incoming) void addDraggedReferences(itemId, incoming, promptItem, Boolean(rendered));
     finishPhotoDrag();
   }}>
-    {ids.map((id, index) => { const photo = referencePhoto(id); const primary = !promptItem && index === 0; return <div className="batch-reference" key={id} draggable={!primary} onDragStart={(event) => { if (primary) return; setDraggedReference({ itemId, assetId: id }); event.dataTransfer.effectAllowed = 'move'; event.dataTransfer.setData('application/x-photoallisai-reference', id); }} onDragEnd={() => setDraggedReference(null)} onDragOver={(event) => { if (event.dataTransfer.types.includes('application/x-photoallisai-reference')) { event.preventDefault(); event.stopPropagation(); event.dataTransfer.dropEffect = 'move'; } }} onDrop={(event) => { if (draggedReference?.itemId !== itemId || primary) return; event.preventDefault(); event.stopPropagation(); moveReference(itemId, draggedReference.assetId, id, promptItem); setDraggedReference(null); }}>
-      <button type="button" className="batch-reference-preview" aria-label={`查看${photo?.fileName ?? id}`} onClick={() => onOpenViewer(id, ids, primary ? { target: 'latest-ai' } : undefined)}>{photo?.thumbnailSrc || photo?.src ? <img src={photo.thumbnailSrc ?? photo.src} alt="" /> : <Image size={18} />}</button><small title={photo?.fileName ?? id}>{photo?.fileName ?? id}</small>{!primary && <button type="button" className="batch-reference-remove" aria-label={`移除参考图 ${photo?.fileName ?? id}`} onClick={() => promptItem ? setPromptItems((items) => items.map((item) => item.id === itemId ? { ...item, referenceAssetIds: item.referenceAssetIds.filter((entry) => entry !== id) } : item)) : setReferenceAssetIds((current) => ({ ...current, [itemId]: (current[itemId] ?? []).filter((entry) => entry !== id) }))}><X size={12} /></button>}
+    {ids.map((id, index) => { const photo = referencePhoto(id); const resultId = referenceResultId(id); const result = resultId ? referenceResults.find((entry) => entry.id === resultId) : undefined; const primary = !promptItem && index === 0; return <div className="batch-reference" key={id} draggable={!primary} onDragStart={(event) => { if (primary) return; setDraggedReference({ itemId, assetId: id }); event.dataTransfer.effectAllowed = 'move'; event.dataTransfer.setData('application/x-photoallisai-reference', id); }} onDragEnd={() => setDraggedReference(null)} onDragOver={(event) => { if (event.dataTransfer.types.includes('application/x-photoallisai-reference')) { event.preventDefault(); event.stopPropagation(); event.dataTransfer.dropEffect = 'move'; } }} onDrop={(event) => { if (draggedReference?.itemId !== itemId || primary) return; event.preventDefault(); event.stopPropagation(); moveReference(itemId, draggedReference.assetId, id, promptItem); setDraggedReference(null); }}>
+      <button type="button" className="batch-reference-preview" aria-label={`查看${photo?.fileName ?? result?.fileName ?? (resultId ? 'AI 结果' : id)}`} disabled={Boolean(resultId && !result)} onClick={() => {
+        if (result) onOpenViewer(result.assetId, [result.assetId], { resultId: result.id });
+        else onOpenViewer(id, ids.filter((entry) => !referenceResultId(entry)), primary ? { target: 'latest-ai' } : undefined);
+      }}>{resultId ? <CatalogImage src={id} /> : photo?.thumbnailSrc || photo?.src ? <CatalogImage src={photo.thumbnailSrc ?? photo.src} /> : <Image size={18} />}</button><small title={photo?.fileName ?? result?.fileName ?? id}>{photo?.fileName ?? result?.fileName ?? (resultId ? 'AI 结果' : id)}</small>{!primary && <button type="button" className="batch-reference-remove" aria-label={`移除参考图 ${photo?.fileName ?? id}`} onClick={() => promptItem ? setPromptItems((items) => items.map((item) => item.id === itemId ? { ...item, referenceAssetIds: item.referenceAssetIds.filter((entry) => entry !== id) } : item)) : setReferenceAssetIds((current) => ({ ...current, [itemId]: (current[itemId] ?? []).filter((entry) => entry !== id) }))}><X size={12} /></button>}
     </div>; })}
     {ids.length < 8 && <button type="button" className="batch-reference-add" aria-label="添加参考图" title="添加参考图" onClick={() => setReferencePicker({ itemId, query: '' })}><Plus size={18} /><span>添加图片</span></button>}
   </div>;
@@ -6436,7 +6541,7 @@ function AiWorkflowPage({ photos: availablePhotos, focusId, workflowAssetIds, wo
         const composed = poses.length || samePerson || readGenerationIntent(prompt).count !== undefined
           ? composeShotPrompt(prompt, poses[resultIndex - 1] ?? '', Boolean(referenceId || hasExistingReference))
           : prompt;
-        const inputSources = item.referenceAssetIds.map((assetId) => ({ kind: 'asset' as const, assetId }));
+        const inputSources = item.referenceAssetIds.map(referenceSource);
         const task = await window.desktopApi.enqueueTask({ kind: 'generation', assetId: null, payload: {
           providerProfileId: profile.id, batchId: item.id, submissionId, prompt: composed, templateId: null,
           templateVersion: null, resultIndex, storageMode: 'managed', outputFolderId: item.outputFolderId,
@@ -6549,7 +6654,7 @@ function AiWorkflowPage({ photos: availablePhotos, focusId, workflowAssetIds, wo
         const batchId = planned?.batchId ?? crypto.randomUUID();
         const count = planned?.requestIds.length ?? generationCount;
         for (let resultIndex = 1; resultIndex <= count; resultIndex += 1) {
-          const inputSources = sourceResultId ? undefined : [{ kind: 'asset' as const, assetId }, ...(referenceAssetIds[assetId] ?? []).map((id) => ({ kind: 'asset' as const, assetId: id }))];
+          const inputSources = sourceResultId ? undefined : [{ kind: 'asset' as const, assetId }, ...(referenceAssetIds[assetId] ?? []).map(referenceSource)];
           const task = await window.desktopApi.enqueueTask({ kind: 'generation', assetId, ...(planned ? { requestId: planned.requestIds[resultIndex - 1] } : {}), payload: { providerProfileId: profile.id, batchId, submissionId, prompt, templateId: template?.id ?? null, templateVersion: template?.version ?? null, resultIndex, storageMode, ...(planned?.aspectRatio ? { aspectRatio: planned.aspectRatio } : {}), ...(sourceResultId ? { sourceResultId } : { inputSources }), ...(revision ? { analysisRevisionId: revision.id } : {}), disabledActionIds, userInstruction, ...(approvedPhotos ? { task_type: 'planned', plan_id: submissionId } : {}) } });
           submittedCount += 1;
           setSubmissionTasks((current) => [...current.filter((item) => item.id !== task.id), task]);
@@ -6593,7 +6698,7 @@ function AiWorkflowPage({ photos: availablePhotos, focusId, workflowAssetIds, wo
       setQueueControlBusy(false);
     }
   };
-  return <main className="ai-workflow-page batch-workspace" onDragOver={(event) => { if ((event.target as Element).closest('[data-workflow-asset-id], [data-prompt-generation-item]') && hasAssetDrag(event.dataTransfer)) { event.preventDefault(); event.dataTransfer.dropEffect = 'copy'; } }} onDrop={(event) => { const target = (event.target as Element).closest<HTMLElement>('[data-workflow-asset-id], [data-prompt-generation-item]'); const ids = droppedAssetIds(event.dataTransfer); if (!target || !ids) return; event.preventDefault(); event.stopPropagation(); void addDraggedReferences(target.dataset.promptGenerationItem ?? target.dataset.workflowAssetId!, ids, Boolean(target.dataset.promptGenerationItem)); finishPhotoDrag(); }} onFocusCapture={(event) => { const target = (event.target as HTMLElement).closest<HTMLElement>('[data-workflow-asset-id]'); const id = target?.dataset.workflowAssetId; if (id) { setLocalFocusId(id); onCurrentWorkflowItemChange(id); onFocusAsset(id); } }}>
+  return <main className="ai-workflow-page batch-workspace" onDragOver={(event) => { if ((event.target as Element).closest('[data-workflow-asset-id], [data-prompt-generation-item]') && hasAssetDrag(event.dataTransfer)) { event.preventDefault(); event.dataTransfer.dropEffect = 'copy'; } }} onDrop={(event) => { const target = (event.target as Element).closest<HTMLElement>('[data-workflow-asset-id], [data-prompt-generation-item]'); const rendered = droppedImageReferences(event.dataTransfer); const ids = rendered ?? droppedAssetIds(event.dataTransfer); if (!target || !ids) return; event.preventDefault(); event.stopPropagation(); void addDraggedReferences(target.dataset.promptGenerationItem ?? target.dataset.workflowAssetId!, ids, Boolean(target.dataset.promptGenerationItem), Boolean(rendered)); finishPhotoDrag(); }} onFocusCapture={(event) => { const target = (event.target as HTMLElement).closest<HTMLElement>('[data-workflow-asset-id]'); const id = target?.dataset.workflowAssetId; if (id) { setLocalFocusId(id); onCurrentWorkflowItemChange(id); onFocusAsset(id); } }}>
     <div className="workflow-body" ref={queueViewportRef}>
       <section className="workflow-main">
         <section className="batch-prompt-card"><div><span>批次整体提示词</span><label className="batch-model-choice"><select aria-label="本批生成模型" value={generationProfileId || (profiles.find((item) => item.purpose === 'generation' && item.enabled && item.isDefault) ?? profiles.find((item) => item.purpose === 'generation' && item.enabled))?.id || ''} onChange={(event) => setGenerationProfileId(event.target.value)}>{!profiles.some((item) => item.purpose === 'generation' && item.enabled) && <option value="">尚未配置生成模型</option>}{profiles.filter((item) => item.purpose === 'generation' && item.enabled).map((item) => <option key={item.id} value={item.id}>{item.name}{item.isDefault ? ' · 默认' : ''}</option>)}</select></label></div><div className="batch-prompt-editor" ref={promptEditorRef}>{enablePromptItems && <><button type="button" className="template-prompt-add" aria-label="插入提示词模板" title="组合提示词模板" aria-expanded={templatePickerOpen} onClick={() => setTemplatePickerOpen((value) => !value)}><Plus size={14} /></button>{selectedPromptTemplates.length > 0 && <div className="template-prompt-chips" aria-label="已选模板">{selectedPromptTemplates.map((item) => { const name = templates.find((template) => template.id === item.id)?.name ?? item.id; return <span className="template-prompt-chip" key={item.id} title={name}><span>{name}</span><button type="button" aria-label={`移除模板 ${name}`} title={`移除模板 ${name}`} onClick={() => removePromptTemplate(item)}><X size={11} /></button></span>; })}</div>}</>}<textarea aria-label="批次整体提示词" value={globalRules.filter((item) => item.enabled).map((item) => item.text).join('\n')} onChange={(event) => onGlobalRulesChange([{ id: 'batch-prompt', text: event.target.value, enabled: true }])} placeholder="描述所有照片共有的修图要求" />{enablePromptItems && templatePickerOpen && <div className="template-prompt-picker" role="dialog" aria-label="选择提示词模板"><header><strong>组合模板</strong><select aria-label="模板排序" value={templateOrder} onChange={(event) => { const order = event.target.value as typeof templateOrder; setTemplateOrder(order); try { localStorage.setItem('photoallisai.template-picker-order', order); } catch { /* in-memory order remains */ } }}><option value="recent">最近使用</option><option value="created">创建时间</option><option value="used">使用次数</option><option value="name">名称</option></select><button type="button" aria-label="关闭模板列表" onClick={() => setTemplatePickerOpen(false)}><X size={13} /></button></header><div className="template-prompt-options">{orderedPromptTemplates.map((template) => <label key={template.id}><input type="checkbox" checked={selectedPromptTemplates.some((item) => item.id === template.id)} onChange={() => togglePromptTemplate(template)} /><span><strong>{template.name}</strong><small>{template.description || template.body}</small></span></label>)}{templates.length === 0 && <p>暂无模板</p>}</div></div>}</div></section>
@@ -6764,7 +6869,7 @@ function AiWorkflowPage({ photos: availablePhotos, focusId, workflowAssetIds, wo
               <div className="batch-queue-meta"><span>{failed.length ? <span className="batch-generation-error" role="alert">{failed.length} 个版本失败 · {generationFailureMessage(failed[0]!.errorCode)} <code>{failed[0]!.errorCode}</code></span> : `${state}${itemTasks.length ? ` · ${done}/${itemTasks.length}` : ''}`}</span><div><button type="button" aria-label="运行生图项" title="单独运行此项" disabled={busy || pending.length > 0} onClick={(event) => { event.stopPropagation(); void generatePromptItem(item); }}><Play size={12} /></button><button type="button" aria-label="再次生成生图" title="重新生成此项" disabled={busy || pending.length > 0} onClick={() => void generatePromptItem(item)}><RotateCcw size={12} /></button><button type="button" aria-label="移除生图项" title="移除队列项" onClick={() => setPromptItems((current) => current.filter((entry) => entry.id !== item.id))}><X size={12} /></button></div></div>
             </article>;
           })}</div>}
-        {referencePicker && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setReferencePicker(null); }}><section className="batch-reference-dialog" role="dialog" aria-modal="true" aria-label="添加参考图"><header><strong>添加参考图</strong><button type="button" aria-label="关闭参考图选择" onClick={() => setReferencePicker(null)}><X size={15} /></button></header><input autoFocus aria-label="搜索参考图" value={referencePicker.query} onChange={(event) => setReferencePicker({ ...referencePicker, query: event.target.value })} placeholder="搜索已关联照片的文件名" /><div className="batch-reference-options">{pickerPhotos.filter((photo) => promptItems.some((item) => item.id === referencePicker.itemId) || photo.id !== referencePicker.itemId).map((photo) => <button type="button" key={photo.id} onClick={() => { addReferences(referencePicker.itemId, [photo.id], promptItems.some((item) => item.id === referencePicker.itemId)); setReferencePicker(null); }}><img src={photo.thumbnailSrc ?? photo.src} alt="" /><span>{photo.fileName}</span></button>)}{pickerPhotos.length === 0 && <p>没有匹配的已关联照片。</p>}</div></section></div>}
+        {referencePicker && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setReferencePicker(null); }}><section className="batch-reference-dialog" role="dialog" aria-modal="true" aria-label="添加参考图"><header><strong>添加参考图</strong><button type="button" aria-label="关闭参考图选择" onClick={() => setReferencePicker(null)}><X size={15} /></button></header><input autoFocus aria-label="搜索参考图" value={referencePicker.query} onChange={(event) => setReferencePicker({ ...referencePicker, query: event.target.value })} placeholder="搜索已关联照片的文件名" /><div className="batch-reference-options">{pickerPhotos.filter((photo) => promptItems.some((item) => item.id === referencePicker.itemId) || photo.id !== referencePicker.itemId).map((photo) => <button type="button" key={photo.id} onClick={() => { addReferences(referencePicker.itemId, [photo.id], promptItems.some((item) => item.id === referencePicker.itemId)); setReferencePicker(null); }}><CatalogImage src={photo.thumbnailSrc ?? photo.src} /><span>{photo.fileName}</span></button>)}{pickerPhotos.length === 0 && <p>没有匹配的已关联照片。</p>}</div></section></div>}
         {batchContextMenu && <div className="batch-context-menu" role="menu" aria-label="批量修图操作" style={{ left: Math.min(batchContextMenu.x, window.innerWidth - 220), top: Math.min(batchContextMenu.y, window.innerHeight - 180) }} onPointerDown={(event) => event.stopPropagation()}><button type="button" role="menuitem" onClick={() => { void generate(batchContextMenu.assetId, true); setBatchContextMenu(null); }}><RotateCcw size={13} />从原图再次生成</button>{batchContextMenu.resultId && <button type="button" role="menuitem" onClick={() => { void generate(batchContextMenu.assetId, true, batchContextMenu.resultId); setBatchContextMenu(null); }}><WandSparkles size={13} />基于此版本继续修图</button>}<button type="button" role="menuitem" onClick={() => { void window.desktopApi.revealCatalogAsset(batchContextMenu.assetId); setBatchContextMenu(null); }}><FolderOpen size={13} />打开原图位置</button>{batchContextMenu.resultId && <button type="button" role="menuitem" onClick={() => { void window.desktopApi.revealGenerationResult(batchContextMenu.resultId!); setBatchContextMenu(null); }}><FolderOpen size={13} />打开生成图位置</button>}</div>}
       </section>
     </div>
@@ -6799,7 +6904,7 @@ function ShortcutSettingsPanel(): React.JSX.Element {
 }
 
 type SettingsSection = 'theme' | 'appearance' | 'models' | 'workflow' | 'transfer' | 'storage' | 'shortcuts' | 'advanced';
-type DockPanelId = 'navigation' | 'ai' | 'agent' | 'details';
+type DockPanelId = 'navigation' | 'ai' | 'agent' | 'details' | 'develop';
 type DockGroups = { left: DockPanelId[]; right: DockPanelId[]; activeLeft: DockPanelId; activeRight: DockPanelId };
 type WorkspaceLayoutNode = { kind: 'leaf'; tab: WorkspaceTab } | { kind: 'split'; orientation: 'vertical' | 'horizontal'; ratio: number; first: WorkspaceLayoutNode; second: WorkspaceLayoutNode };
 type WorkspaceSplit = { tab: WorkspaceTab; orientation: 'vertical' | 'horizontal'; side: 'before' | 'after'; ratio: number };
@@ -6807,18 +6912,19 @@ const dockPanelInfo: Record<DockPanelId, { label: string; icon: typeof Folder }>
   navigation: { label: '图库', icon: LibraryBig },
   ai: { label: 'AI', icon: Bot },
   agent: { label: 'Agent', icon: Sparkles },
-  details: { label: '详情', icon: Info }
+  details: { label: '详情', icon: Info },
+  develop: { label: '修图', icon: Aperture }
 };
-const defaultDockGroups: DockGroups = { left: ['navigation'], right: ['details', 'ai', 'agent'], activeLeft: 'navigation', activeRight: 'details' };
+const defaultDockGroups: DockGroups = { left: ['navigation'], right: ['details', 'develop', 'ai', 'agent'], activeLeft: 'navigation', activeRight: 'details' };
 
 function readDockGroups(): DockGroups {
   try {
     const saved = JSON.parse(window.localStorage.getItem('photoallisai.dock-groups.v1') ?? 'null') as Partial<DockGroups> | null;
-    const valid = (items: unknown): DockPanelId[] => Array.isArray(items) ? [...new Set(items.filter((item): item is DockPanelId => item === 'navigation' || item === 'ai' || item === 'agent' || item === 'details'))] : [];
+    const valid = (items: unknown): DockPanelId[] => Array.isArray(items) ? [...new Set(items.filter((item): item is DockPanelId => item === 'navigation' || item === 'ai' || item === 'agent' || item === 'details' || item === 'develop'))] : [];
     const left = valid(saved?.left);
     const right = valid(saved?.right);
     const assigned = new Set([...left, ...right]);
-    for (const panel of ['navigation', 'ai', 'agent', 'details'] as const) if (!assigned.has(panel)) (panel === 'navigation' ? left : right).push(panel);
+    for (const panel of ['navigation', 'ai', 'agent', 'details', 'develop'] as const) if (!assigned.has(panel)) (panel === 'navigation' ? left : right).push(panel);
     return { left, right, activeLeft: left.includes(saved?.activeLeft as DockPanelId) ? saved!.activeLeft! : left[0]!, activeRight: right.includes(saved?.activeRight as DockPanelId) ? saved!.activeRight! : right[0]! };
   } catch { return structuredClone(defaultDockGroups); }
 }
@@ -6841,7 +6947,7 @@ function DockTabs({ side, panels, active, onActivate, onDropPanel, onHidePanel, 
     window.addEventListener('keydown', close);
     return () => { window.removeEventListener('pointerdown', close); window.removeEventListener('keydown', close); };
   }, [contextMenu]);
-  const hidden = (['navigation', 'ai', 'agent', 'details'] as const).filter((panel) => !panels.includes(panel));
+  const hidden = (['navigation', 'ai', 'agent', 'details', 'develop'] as const).filter((panel) => !panels.includes(panel));
   return <div className={`dock-tabbar${draggedPanel ? ' is-dragging' : ''}${dropTarget === 'empty' ? ' is-drop-target' : ''}`} onDragOver={(event) => { if (event.dataTransfer.types.includes('application/x-photoallisai-dock-panel')) { event.preventDefault(); setDropTarget('empty'); } }} onDragLeave={(event) => { if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setDropTarget(null); }} onContextMenu={(event) => { if ((event.target as Element).closest('.dock-tab')) event.preventDefault(); }} onDrop={(event) => {
     const panel = event.dataTransfer.getData('application/x-photoallisai-dock-panel') as DockPanelId;
     if (panel) { event.preventDefault(); onDropPanel(panel, side, null); }
@@ -8099,7 +8205,19 @@ function InlinePhotoViewer({ workspace, photo: viewedPhoto, items, totalCount, o
   }}><LibraryWorkspace {...workspace} active view="viewer" availablePhotos={displayItems} selectedAssetId={photo.id} selection={selection} onSelectionChange={setSelection} onSelectedAssetChange={(id) => { const next = displayItems.find((item) => item.id === id); if (next) selectViewedPhoto(next); }} onWorkflowStageChange={(next) => { setSelection((current) => ({ selectedIds: new Set([...current.selectedIds].map((id) => id === photo.id ? next.id : id)), anchorId: current.anchorId === photo.id ? next.id : current.anchorId, focusId: current.focusId === photo.id ? next.id : current.focusId })); selectViewedPhoto(next); }} totalCount={totalCount} hasMore={false} onCloseViewer={onClose} initialResultId={resultId} initialVersionTarget={options.target} resultSequence={options.results} onSelectViewerResult={onSelectResult} onRemoveViewerResult={onRemoveResult} onDisplayedFileChange={onDisplayedFileChange} /></section>;
 }
 
-function QuickPhotoViewer({ session, photo, onPhotoChange, onClose }: { session: QuickViewSession; photo: Photo; onPhotoChange: (photo: Photo) => void; onClose: () => void }): React.JSX.Element {
+type QuickPhotoViewerProps = {
+  session: QuickViewSession;
+  photo: Photo;
+  onPhotoChange: (photo: Photo) => void;
+  onClose: () => void;
+  onOpenDevelop: (tool?: DevelopOpenShortcut, assetId?: string) => void;
+  onOpenDevelopPresets: () => void;
+  selection: SelectionState;
+  setSelection: React.Dispatch<React.SetStateAction<SelectionState>>;
+  developView: DevelopView | undefined;
+};
+
+function QuickPhotoViewer({ session, photo, onPhotoChange, onClose, onOpenDevelop, onOpenDevelopPresets, selection, setSelection, developView }: QuickPhotoViewerProps): React.JSX.Element {
   const mappedItems = useRef<{ source: QuickViewSession['items']; items: Photo[] }>({ source: [], items: [] });
   const items = useMemo(() => {
     const cache = mappedItems.current;
@@ -8114,7 +8232,6 @@ function QuickPhotoViewer({ session, photo, onPhotoChange, onClose }: { session:
     }
     return [...cache.items];
   }, [session]);
-  const [selection, setSelection] = useState<SelectionState>(() => ({ selectedIds: new Set([photo.id]), focusId: photo.id, anchorId: photo.id }));
   const [toolbarHost, setToolbarHost] = useState<HTMLDivElement | null>(null);
   const [visibleIds, setVisibleIds] = useState<string[] | null>(null);
   const panel = useRef<HTMLElement>(null);
@@ -8132,13 +8249,15 @@ function QuickPhotoViewer({ session, photo, onPhotoChange, onClose }: { session:
   }, [menu]);
   const openMenu = (event: React.MouseEvent, item: Photo, filmstrip?: FilmstripMenuOptions) => {
     event.preventDefault();
+    if (!selection.selectedIds.has(item.id)) setSelection({ selectedIds: new Set([item.id]), focusId: item.id, anchorId: item.id });
+    onPhotoChange(item);
     setMenu({ x: Math.max(4, Math.min(event.clientX, window.innerWidth - 220)), y: Math.max(4, Math.min(event.clientY, window.innerHeight - (filmstrip ? 260 : 150))), photo: item, filmstrip });
   };
   const run = (action: () => Promise<unknown>) => {
     setMenu(null);
     void action().catch((error: unknown) => setNotice(error instanceof Error ? error.message : '文件操作失败'));
   };
-  if (session.indexed && session.sessionId) return <IndexedQuickPhotoViewer session={session} photo={photo} onPhotoChange={onPhotoChange} onClose={onClose} />;
+  if (session.indexed && session.sessionId) return <IndexedQuickPhotoViewer session={session} photo={photo} onPhotoChange={onPhotoChange} onClose={onClose} onOpenDevelop={onOpenDevelop} onOpenDevelopPresets={onOpenDevelopPresets} selection={selection} setSelection={setSelection} developView={developView} />;
   return <section className="inline-photo-viewer" aria-label="临时看图" ref={panel} onKeyDown={(event) => {
     if (event.defaultPrevented || document.querySelector('[role="dialog"], [role="menu"]') || (event.target instanceof Element && event.target.closest('input, textarea, select'))) return;
     if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); onClose(); }
@@ -8152,12 +8271,13 @@ function QuickPhotoViewer({ session, photo, onPhotoChange, onClose }: { session:
     }
   }}>
     <div className="quick-view-workspace">
-      <Viewer photo={photo} results={[]} isDemo={false} trackedExportNotice="" onReview={async () => undefined} onOpenContextMenu={(event) => openMenu(event, photo)} onClose={onClose} onToolbarHostChange={setToolbarHost} />
+      <Viewer photo={photo} results={[]} isDemo={false} trackedExportNotice="" onReview={async () => undefined} onOpenContextMenu={(event) => openMenu(event, photo)} onClose={onClose} onToolbarHostChange={setToolbarHost} onOpenDevelop={onOpenDevelop} onOpenDevelopPresets={onOpenDevelopPresets} developView={developView} />
       <Filmstrip items={items} selected={photo} selection={selection} onSelect={(next, intent) => { setSelection((current) => updateSelection(current, visibleIds ?? items.map((item) => item.id), next.id, intent)); onPhotoChange(next); }} onSelectionChange={setSelection} onFocusPhoto={onPhotoChange} collectionName={session.directory.split(/[/\\\\]/u).at(-1) ?? ''} toolbarHost={toolbarHost} totalCount={items.length} favoriteOnly={false} onFavoriteOnlyChange={() => undefined} sortBy="fileName" onSortByChange={() => undefined} hasMore={false} loading={false} onLoadMore={() => undefined} onVisibleIdsChange={setVisibleIds} onOpenContextMenu={openMenu} />
       {menu && <ContextMenuSurface className="folder-context-menu" role="menu" aria-label="图片文件菜单" style={{ left: menu.x, top: menu.y }} onPointerDown={(event) => event.stopPropagation()}>
         <button role="menuitem" type="button" onClick={() => run(() => window.desktopApi.openAssetExternally(menu.photo.id))}><ExternalLink size={14} />用默认应用打开</button>
         <button role="menuitem" type="button" onClick={() => run(async () => { if (!await window.desktopApi.revealCatalogAsset(menu.photo.id)) throw new Error('图片文件不可访问'); })}><FolderOpen size={14} />{FILE_MANAGER_LABEL}</button>
         <button role="menuitem" type="button" onClick={() => run(async () => { const details = await window.desktopApi.getFileDetails(menu.photo.id); await navigator.clipboard.writeText(details.path); })}><Copy size={14} />复制文件路径</button>
+        {canDevelopPhoto(menu.photo) && <PhotoDevelopMenu selection={{ assetIds: [menu.photo.id, ...[...selection.selectedIds].filter((id) => id !== menu.photo.id)] }} onClose={() => setMenu(null)} onNotice={setNotice} />}
         {menu.filmstrip && <FilmstripMenu options={menu.filmstrip} onClose={() => setMenu(null)} />}
       </ContextMenuSurface>}
       {notice && <div role="status" className="operation-toast">{notice}<button aria-label="关闭提示" type="button" onClick={() => setNotice('')}><X size={13} /></button></div>}
@@ -8165,7 +8285,7 @@ function QuickPhotoViewer({ session, photo, onPhotoChange, onClose }: { session:
   </section>;
 }
 
-function IndexedQuickPhotoViewer({ session, photo, onPhotoChange, onClose }: { session: QuickViewSession; photo: Photo; onPhotoChange: (photo: Photo) => void; onClose: () => void }): React.JSX.Element {
+function IndexedQuickPhotoViewer({ session, photo, onPhotoChange, onClose, onOpenDevelop, onOpenDevelopPresets, selection, setSelection, developView }: QuickPhotoViewerProps): React.JSX.Element {
   const viewport = useRef<HTMLDivElement>(null);
   const pendingPosition = useRef<number | null>(null);
   const navigationRequest = useRef(0);
@@ -8174,6 +8294,14 @@ function IndexedQuickPhotoViewer({ session, photo, onPhotoChange, onClose }: { s
   const [selectedPosition, setSelectedPosition] = useState<number | null>(null);
   const resolvingPosition = useRef(false);
   const [toolbarHost, setToolbarHost] = useState<HTMLDivElement | null>(null);
+  const [notice, setNotice] = useTransientNotice();
+  const openMenu = (event: React.MouseEvent, item: Photo) => {
+    event.preventDefault();
+    if (!selection.selectedIds.has(item.id)) setSelection({ selectedIds: new Set([item.id]), focusId: item.id, anchorId: item.id });
+    onPhotoChange(item);
+    setMenu({ x: event.clientX, y: event.clientY, photo: item });
+  };
+
   const [menu, setMenu] = useState<{ x: number; y: number; photo: Photo } | null>(null);
   useEffect(() => {
     if (!menu) return;
@@ -8229,7 +8357,10 @@ function IndexedQuickPhotoViewer({ session, photo, onPhotoChange, onClose }: { s
           void window.desktopApi.listTemporaryMediaPage({ sessionId: session.sessionId!, offset: target, limit: 1 }).then((nextPage) => {
             if (request !== navigationRequest.current) return;
             const next = nextPage.items[0];
-            if (next) onPhotoChange({ ...mapCatalogAssets([next])[0]!, temporary: true });
+            if (next) {
+              setSelection({ selectedIds: new Set([next.id]), focusId: next.id, anchorId: next.id });
+              onPhotoChange({ ...mapCatalogAssets([next])[0]!, temporary: true });
+            }
           });
         }
       }).catch(() => { resolvingPosition.current = false; });
@@ -8242,37 +8373,65 @@ function IndexedQuickPhotoViewer({ session, photo, onPhotoChange, onClose }: { s
     void window.desktopApi.listTemporaryMediaPage({ sessionId: session.sessionId, offset: target, limit: 1 }).then((result) => {
       if (request !== navigationRequest.current) return;
       const next = result.items[0];
-      if (next) onPhotoChange({ ...mapCatalogAssets([next])[0]!, temporary: true });
+      if (next) {
+              setSelection({ selectedIds: new Set([next.id]), focusId: next.id, anchorId: next.id });
+              onPhotoChange({ ...mapCatalogAssets([next])[0]!, temporary: true });
+            }
     });
   };
   useEffect(() => {
     const handle = (event: KeyboardEvent) => {
       if (event.defaultPrevented || menu || !['ArrowLeft', 'ArrowRight'].includes(event.key)) return;
-      if (event.target instanceof Element && event.target.closest('input, textarea, select, [role="menu"], [role="dialog"]')) return;
+      if (event.target instanceof Element && event.target.closest('input, textarea, select, .photo-develop, [role="menu"], [role="dialog"]')) return;
       event.preventDefault();
       navigate(event.key === 'ArrowRight' ? 1 : -1);
     };
     window.addEventListener('keydown', handle, true);
     return () => window.removeEventListener('keydown', handle, true);
   });
+  const selectItem = async (item: Photo, position: number, event: React.MouseEvent) => {
+    const request = ++navigationRequest.current;
+    const sessionId = session.sessionId;
+    const intent = event.shiftKey ? 'range' : event.metaKey || event.ctrlKey ? 'toggle' : 'replace';
+    if (intent === 'range' && selection.anchorId && sessionId) {
+      const anchor = await window.desktopApi.listTemporaryMediaPage({ sessionId, offset: 0, limit: 1, selectedId: selection.anchorId });
+      if (request !== navigationRequest.current) return;
+      if (anchor.selectedPosition != null) {
+        const start = Math.min(anchor.selectedPosition, position);
+        const end = Math.max(anchor.selectedPosition, position);
+        const ids: string[] = [];
+        for (let offset = start; offset <= end; offset += 500) {
+          const result = await window.desktopApi.listTemporaryMediaPage({ sessionId, offset, limit: Math.min(500, end - offset + 1) });
+          if (request !== navigationRequest.current) return;
+          ids.push(...result.items.map(({ id }) => id));
+        }
+        setSelection({ selectedIds: new Set(ids), focusId: item.id, anchorId: selection.anchorId });
+        onPhotoChange(item);
+        return;
+      }
+    }
+    setSelection((current) => updateSelection(current, page.items.map(({ id }) => id), item.id, intent === 'range' ? 'replace' : intent));
+    onPhotoChange(item);
+  };
   const selectedIndex = selectedPosition ?? page.selectedPosition;
   return <section className="inline-photo-viewer" aria-label="临时看图" data-session-id={session.sessionId} onKeyDown={(event) => {
     if (event.defaultPrevented || menu || document.querySelector('[role="menu"], [role="dialog"]') || (event.target instanceof Element && event.target.closest('input, textarea, select'))) return;
     if (event.key === 'Escape') { event.preventDefault(); onClose(); }
   }}>
     <div className="quick-view-workspace">
-      <Viewer photo={photo} results={[]} isDemo={false} trackedExportNotice="" onReview={async () => undefined} onOpenContextMenu={(event) => { event.preventDefault(); setMenu({ x: event.clientX, y: event.clientY, photo }); }} onClose={onClose} onToolbarHostChange={setToolbarHost} />
+      <Viewer photo={photo} results={[]} isDemo={false} trackedExportNotice="" onReview={async () => undefined} onOpenContextMenu={(event) => openMenu(event, photo)} onClose={onClose} onToolbarHostChange={setToolbarHost} onOpenDevelop={onOpenDevelop} onOpenDevelopPresets={onOpenDevelopPresets} developView={developView} />
       {toolbarHost && createPortal(<span className="filmstrip-count">{page.total} 张</span>, toolbarHost)}
-      <div className="filmstrip indexed-filmstrip" role="listbox" aria-label="照片" ref={viewport} tabIndex={0} onScroll={(event) => { const top = event.currentTarget.scrollTop; setView((current) => current.top === top ? current : { ...current, top }); }}>
+      <div className="filmstrip indexed-filmstrip" role="listbox" aria-label="照片" aria-multiselectable="true" ref={viewport} tabIndex={0} onScroll={(event) => { const top = event.currentTarget.scrollTop; setView((current) => current.top === top ? current : { ...current, top }); }}>
         <div className="indexed-filmstrip-track" style={{ height: Math.ceil(page.total / columns) * 96, position: 'relative' }}>
           {page.items.map((item, index) => {
             const position = page.offset + index;
-            return <button key={item.id} className={`thumb${item.id === photo.id ? ' is-selected' : ''}`} role="option" aria-selected={item.id === photo.id} aria-label={item.fileName} data-asset-id={item.id} type="button" style={{ position: 'absolute', top: Math.floor(position / columns) * 96, left: (position % columns) * (100 / columns) + '%', width: `calc(${100 / columns}% - 8px)`, height: 88 }} onClick={() => onPhotoChange(item)} onContextMenu={(event) => { event.preventDefault(); setMenu({ x: event.clientX, y: event.clientY, photo: item }); }}><span className="raw-placeholder"><Image size={22} /><small>{item.format}</small></span><CatalogImage src={item.thumbnailSrc ?? item.src} /></button>;
+            return <button key={item.id} className={`thumb${item.id === photo.id ? ' is-selected' : ''}${selection.selectedIds.has(item.id) ? ' is-chosen' : ''}`} role="option" aria-selected={selection.selectedIds.has(item.id)} aria-label={item.fileName} data-asset-id={item.id} type="button" style={{ position: 'absolute', top: Math.floor(position / columns) * 96, left: (position % columns) * (100 / columns) + '%', width: `calc(${100 / columns}% - 8px)`, height: 88 }} onClick={(event) => void selectItem(item, position, event).catch(() => setNotice('无法选择照片'))} onContextMenu={(event) => openMenu(event, item)}><span className="raw-placeholder"><Image size={22} /><small>{item.format}</small></span><CatalogImage src={item.thumbnailSrc ?? item.src} /><PhotoDevelopBadge id={item.id} /></button>;
           })}
         </div>
       </div>
       {selectedIndex !== null && <span className="indexed-position">{selectedIndex + 1} / {page.total}</span>}
-      {menu && <ContextMenuSurface className="folder-context-menu" role="menu" aria-label="图片文件菜单" style={{ left: menu.x, top: menu.y }} onPointerDown={(event) => event.stopPropagation()}><button role="menuitem" type="button" onClick={() => { void window.desktopApi.openAssetExternally(menu.photo.id); setMenu(null); }}><ExternalLink size={14} />用默认应用打开</button><button role="menuitem" type="button" onClick={() => { void window.desktopApi.revealCatalogAsset(menu.photo.id); setMenu(null); }}><FolderOpen size={14} />{FILE_MANAGER_LABEL}</button><button role="menuitem" type="button" onClick={() => { void window.desktopApi.getFileDetails(menu.photo.id).then((details) => navigator.clipboard.writeText(details.path)); setMenu(null); }}><Copy size={14} />复制文件路径</button></ContextMenuSurface>}
+      {menu && <ContextMenuSurface className="folder-context-menu" role="menu" aria-label="图片文件菜单" style={{ left: menu.x, top: menu.y }} onPointerDown={(event) => event.stopPropagation()}><button role="menuitem" type="button" onClick={() => { void window.desktopApi.openAssetExternally(menu.photo.id); setMenu(null); }}><ExternalLink size={14} />用默认应用打开</button><button role="menuitem" type="button" onClick={() => { void window.desktopApi.revealCatalogAsset(menu.photo.id); setMenu(null); }}><FolderOpen size={14} />{FILE_MANAGER_LABEL}</button><button role="menuitem" type="button" onClick={() => { void window.desktopApi.getFileDetails(menu.photo.id).then((details) => navigator.clipboard.writeText(details.path)); setMenu(null); }}><Copy size={14} />复制文件路径</button>{canDevelopPhoto(menu.photo) && <PhotoDevelopMenu selection={{ assetIds: [menu.photo.id, ...[...selection.selectedIds].filter((id) => id !== menu.photo.id)] }} onClose={() => setMenu(null)} onNotice={setNotice} />}</ContextMenuSurface>}
+      {notice && <div role="status" className="operation-toast">{notice}<button aria-label="关闭提示" type="button" onClick={() => setNotice('')}><X size={13} /></button></div>}
     </div>
   </section>;
 }
@@ -8332,6 +8491,18 @@ export function App(): React.JSX.Element {
     try { window.localStorage.setItem('photoallisai.dock-groups.v1', JSON.stringify(dockGroups)); } catch { /* Keep the in-memory dock layout. */ }
   }, [dockGroups]);
   const activateDockPanel = (side: 'left' | 'right', panel: DockPanelId) => setDockGroups((current) => ({ ...current, [side === 'left' ? 'activeLeft' : 'activeRight']: panel }));
+  const [developToolRequest, setDevelopToolRequest] = useState<{ tool: DevelopOpenShortcut; assetId: string }>();
+  const clearDevelopToolRequest = useCallback(() => setDevelopToolRequest(undefined), []);
+  const openDevelopDock = useCallback((tool?: DevelopOpenShortcut, assetId?: string) => {
+    setDevelopToolRequest(tool && assetId ? { tool, assetId } : undefined);
+    setPanelVisibility((current) => current.right ? current : { ...current, right: true });
+    setDockGroups((current) => {
+      if (current.right.includes('develop')) return current.activeRight === 'develop' ? current : { ...current, activeRight: 'develop' };
+      const left = current.left.filter((panel) => panel !== 'develop');
+      const activeLeft = current.activeLeft === 'develop' ? left[0] ?? 'navigation' : current.activeLeft;
+      return { left, activeLeft, right: [...current.right, 'develop'], activeRight: 'develop' };
+    });
+  }, []);
   const moveDockPanel = (panel: DockPanelId, side: 'left' | 'right', target: DockPanelId | null) => setDockGroups((current) => {
     const sourceSide = current.left.includes(panel) ? 'left' : 'right';
     if (sourceSide === side && target === panel) return current;
@@ -8458,9 +8629,23 @@ export function App(): React.JSX.Element {
   const [editorAsset, setEditorAsset] = useState<Photo | null>(null);
   const viewerPhotoRef = useRef<Photo | null>(null);
   viewerPhotoRef.current = viewerPhoto;
+  const [developedView, setDevelopedView] = useState<{ assetId: string; view: DevelopView } | null>(null);
+  const lastEditedView = useRef<{ assetId: string; view: DevelopView } | null>(null);
+  const [passiveDevelopView, setPassiveDevelopView] = useState<{ assetId: string; view: DevelopView } | null>(null);
+  const onDevelopViewChange = useCallback((assetId: string, view: DevelopView) => {
+    if (view.preview && view.normal && !view.pending) {
+      const { preview, format, raw } = view;
+      lastEditedView.current = { assetId, view: { preview, compare: false, pending: false,
+        ...(format ? { format, raw: Boolean(raw) } : {}) } };
+    }
+    setDevelopedView({ assetId, view });
+  }, []);
   const [viewerDisplayedFile, setViewerDisplayedFile] = useState<ViewerDisplayedFile | null>(null);
   const [quickSession, setQuickSession] = useState<QuickViewSession | null>(null);
   const [quickPhoto, setQuickPhoto] = useState<Photo | null>(null);
+  const [quickSelection, setQuickSelection] = useState<SelectionState>({ selectedIds: new Set(), focusId: null, anchorId: null });
+  const [developPresetsOpen, setDevelopPresetsOpen] = useState(false);
+  const openDevelopPresets = useCallback(() => { openDevelopDock(); setDevelopPresetsOpen(true); }, [openDevelopDock]);
   const quickSessionRef = useRef<QuickViewSession | null>(null);
   const pendingQuickProgress = useRef(new Map<string, QuickViewSession[]>());
   const quickProgressTimer = useRef<number | null>(null);
@@ -8482,6 +8667,7 @@ export function App(): React.JSX.Element {
     quickSessionRef.current = next;
     setQuickSession(next);
     setQuickPhoto({ ...photo, temporary: true });
+    setQuickSelection({ selectedIds: new Set([photo.id]), focusId: photo.id, anchorId: photo.id });
     setViewerPhoto(null);
     setTaskDrawerOpen(false);
   }, [mergeQuickProgress]);
@@ -9595,10 +9781,92 @@ export function App(): React.JSX.Element {
       }
     });
   };
+  const developPanelVisible = (panelVisibility.right && dockGroups.activeRight === 'develop')
+    || (panelVisibility.left && dockGroups.activeLeft === 'develop');
+  const viewedDevelopPhoto = quickPhoto ?? viewerPhoto;
+  const viewedDevelopId = viewedDevelopPhoto && (viewedDevelopPhoto.temporary || !isDemo) && canDevelopPhoto(viewedDevelopPhoto)
+    && (viewedDevelopPhoto.temporary || !viewerResultId) ? viewedDevelopPhoto.id : undefined;
+  const viewerDevelopActive = useRef(false);
+  useEffect(() => {
+    if (!viewedDevelopPhoto) viewerDevelopActive.current = false;
+    else if (developPanelVisible && viewedDevelopId) viewerDevelopActive.current = true;
+  }, [developPanelVisible, viewedDevelopId, viewedDevelopPhoto]);
+  const [developReload, setDevelopReload] = useState(0);
+  useEffect(() => {
+    if (!viewedDevelopId || developPanelVisible) return;
+    return window.desktopApi.onPhotoDevelopChanged((ids, refresh) => {
+      if (refresh && ids.includes(viewedDevelopId)) {
+        if (lastEditedView.current?.assetId === viewedDevelopId) lastEditedView.current = null;
+        setPassiveDevelopView(null);
+        setDevelopReload((value) => value + 1);
+      }
+    });
+  }, [developPanelVisible, viewedDevelopId]);
+  useEffect(() => {
+    if (developPanelVisible) { setPassiveDevelopView(null); return; }
+    if (!viewedDevelopId) return;
+    let active = true;
+    let sessionId: string | undefined;
+    const load = async () => {
+      const session = await window.desktopApi.openPhotoDevelop(viewedDevelopId);
+      sessionId = session.sessionId;
+      try {
+        if (!active) return;
+        const source = session.sources[0];
+        if (!source || !viewerDevelopActive.current && !isPhotoDevelopEdited(source.adjustments)) return;
+        const cached = lastEditedView.current?.assetId === viewedDevelopId;
+        const request = { sessionId, sourceId: source.id, adjustments: source.adjustments ?? DEFAULT_PHOTO_DEVELOP };
+        let fullReady = false;
+        const update = (preview: DevelopView['preview'], pending: boolean) => {
+          if (active) setPassiveDevelopView({ assetId: viewedDevelopId, view: {
+            preview, compare: false, pending, format: source.format, raw: source.raw
+          } });
+        };
+        if (!cached) update(undefined, true);
+        const draft = cached ? undefined : window.desktopApi.previewPhotoDevelop({ ...request, draft: true })
+          .then((result) => { if (result && !fullReady) update(result, true); }).catch(() => undefined);
+        try {
+          const result = await window.desktopApi.previewPhotoDevelop(request);
+          if (result) {
+            fullReady = true;
+            update(result, false);
+          }
+        } finally {
+          await draft;
+        }
+      } finally {
+        await window.desktopApi.closePhotoDevelop(session.sessionId);
+      }
+    };
+    void load().catch(() => {
+      if (!active || lastEditedView.current?.assetId === viewedDevelopId) return;
+      setPassiveDevelopView((current) => current?.assetId === viewedDevelopId
+        ? { assetId: viewedDevelopId, view: { ...current.view, pending: false } }
+        : viewerDevelopActive.current ? { assetId: viewedDevelopId, view: { preview: undefined, compare: false, pending: false } } : current);
+    });
+    return () => {
+      active = false;
+      if (sessionId) void window.desktopApi.closePhotoDevelop(sessionId).catch(() => undefined);
+    };
+  }, [developPanelVisible, developReload, viewedDevelopId]);
+
+  const developViewFor = (photo: Photo | null): DevelopView | undefined => {
+    if (!photo || (!photo.temporary && isDemo) || !canDevelopPhoto(photo)) return undefined;
+    if (developPanelVisible) return developedView?.assetId === photo.id ? developedView.view
+      : { preview: undefined, pending: true, compare: false, panelOpen: true };
+    if (viewedDevelopId !== photo.id) return undefined;
+    if (passiveDevelopView?.assetId === photo.id) return passiveDevelopView.view;
+    if (lastEditedView.current?.assetId === photo.id) return lastEditedView.current.view;
+    return viewerDevelopActive.current ? { preview: undefined, pending: true, compare: false } : undefined;
+  };
   const workspaceProps: LibraryWorkspaceProps = {
     view: 'library',
     active: !viewerPhoto && !quickPhoto,
     onOpenViewer: (assetId, assetIds) => void openViewer(assetId, assetIds),
+    onDevelopPhoto: (assetId, assetIds) => { openDevelopDock(); void openViewer(assetId, assetIds); },
+    onOpenDevelop: openDevelopDock,
+    onOpenDevelopPresets: openDevelopPresets,
+    developView: developViewFor(viewerPhoto),
     onNavigateViewerBoundary: navigateViewerBoundary,
     availablePhotos: relationPhotos ?? availablePhotos,
     relationGroups,
@@ -9824,7 +10092,41 @@ export function App(): React.JSX.Element {
   };
 
   const navigationPanel = <Sidebar folders={catalogFolders} albums={catalogAlbums} smartCollections={catalogSmartCollections} totalCount={catalogTotal} selectedFolderId={selectedFolderId} selectedFolderIds={selectedFolderIds} selectedAlbumId={selectedAlbumId} selectedSmartCollection={selectedSmartCollection} allPhotosSelected={!selectedFolderId && !selectedAlbumId && !selectedSmartCollection && !selectedTagId && !favoriteOnly && !searchDraft.trim() && photoFilters.mediaType === 'all' && !photoFilters.minimumRating && photoFilters.flags.length === 0 && photoFilters.colors.length === 0} tags={catalogTags} selectedTagId={selectedTagId} navigationLoading={navigationLoading} onFolderNavigationRead={readSidebarFolders} onSelectFolder={workspaceProps.onSelectFolder} onSelectFolders={workspaceProps.onSelectFolders} onSelectAlbum={workspaceProps.onSelectAlbum} onSelectSmartCollection={workspaceProps.onSelectSmartCollection} onSmartCollectionChanged={updateSmartCollection} onSelectAllPhotos={() => { workspaceProps.onSelectFolder(null); setSelectedTagId(null); setFavoriteOnly(false); setSearchDraft(''); setSearchQuery(''); setPhotoFilters((current) => ({ ...current, mediaType: 'all', minimumRating: null, flags: [], colors: [] })); }} onRefreshAlbums={refreshCatalog} onFolderChanged={(folder, previousId) => setCatalogFolders((current) => [...current.filter((item) => item.id !== folder.id && item.id !== previousId), folder])} onImportFolders={importFolders} onRelinkFolder={relinkFolder} onSynchronizeFolder={synchronizeFolder} onSyncXmp={syncFolderXmp} onStartSmartAnalysis={(text) => workspaceProps.onStartSmartAnalysis?.(text)} onRevealFolder={revealFolder} onUnregisterFolder={unregisterFromNavigation} onTrashFolders={trashFoldersFromNavigation} onMoveFolder={moveFolder} onDropAssets={dropAssetsFromNavigation} onImportExternalMedia={async (paths, folderId) => importExternalMedia(paths, folderId)} onSelectTag={setSelectedTagId} isDemo={isDemo} />;
+  const selectDockPanel = (side: 'left' | 'right', panel: DockPanelId) => {
+    activateDockPanel(side, panel);
+    if (panel === 'develop' && activeTab === 'library' && !viewerPhoto && !quickPhoto && !isDemo
+      && globalFocusPhoto && canDevelopPhoto(globalFocusPhoto)) {
+      void openViewer(globalFocusPhoto.id);
+    }
+  };
+
+  const developNeighborId = (photo: Photo): string | undefined => {
+    if (photo.temporary) {
+      const index = quickSession?.items.findIndex((item) => item.id === photo.id) ?? -1;
+      return index >= 0 ? quickSession?.items[index + 1]?.id : undefined;
+    }
+    const photos = viewerSourcePhotos.current;
+    const index = photos.findIndex((item) => item.id === photo.id);
+    return index >= 0 && canDevelopPhoto(photos[index + 1] ?? photo) ? photos[index + 1]?.id : undefined;
+  };
+
   const renderDockPanel = (panel: DockPanelId) => {
+    if (panel === 'develop') return globalFocusPhoto && (globalFocusPhoto.temporary || !isDemo) && canDevelopPhoto(globalFocusPhoto)
+      ? <PhotoDevelop assetId={globalFocusPhoto.id}
+          requestedTool={developToolRequest?.assetId === globalFocusPhoto.id ? developToolRequest.tool : undefined} onToolOpened={clearDevelopToolRequest}
+          onShowBackgroundResult={(result) => {
+            const side = dockGroups.left.includes('develop') ? 'left' : 'right';
+            activateDockPanel(side, dockGroups[side].find((item) => item !== 'develop') ?? 'details');
+            void openViewer(result.assetId, viewerSourcePhotos.current.map((photo) => photo.id), { resultId: result.id, results: [result] });
+          }}
+          selectedIds={globalFocusPhoto.temporary
+            ? (quickSelection.selectedIds.has(globalFocusPhoto.id) ? [...quickSelection.selectedIds] : [])
+            : (sharedSelection.selectedIds.has(globalFocusPhoto.id) ? [...sharedSelection.selectedIds] : [])}
+          neighborId={developNeighborId(globalFocusPhoto)}
+          presetsOpen={developPresetsOpen} onClosePresets={() => setDevelopPresetsOpen(false)} onViewChange={onDevelopViewChange}
+          onClose={() => activateDockPanel(dockGroups.left.includes('develop') ? 'left' : 'right',
+            (dockGroups.left.includes('develop') ? dockGroups.left : dockGroups.right).find((item) => item !== 'develop') ?? 'details')} />
+      : <div className="dock-empty">选择照片开始修图</div>;
     if (panel === 'navigation') return navigationPanel;
     if (panel === 'agent') return <AgentDockPanel selectedIds={contextSelectedIds} photos={contextPhotos} launchRequest={agentLaunchRequest} onOpenResult={(result, results, assetIds) => { void openViewer(result.assetId, assetIds, { resultId: result.id, results }); }} onOpenAsset={(assetId, assetIds) => { void openViewer(assetId, assetIds); }} onClose={() => hideDockPanel('agent')} onCollapse={() => setPanelVisibility((current) => ({ ...current, [dockGroups.left.includes('agent') ? 'left' : 'right']: false }))} onMove={() => moveDockPanel('agent', 'right', 'details')} />;
     if (panel === 'details') return (catalogReady || viewerPhoto || quickPhoto) && globalFocusPhoto ? <GlobalDetailsPanel photo={globalFocusPhoto} displayedFile={viewerPhoto && viewerDisplayedFile && (viewerDisplayedFile.kind === 'result' ? viewerDisplayedFile.result.assetId === viewerPhoto.id : viewerDisplayedFile.photo.id === viewerPhoto.id || viewerPhoto.workflow?.members.some((member) => member.asset.id === viewerDisplayedFile.photo.id)) ? viewerDisplayedFile : undefined} /> : null;
@@ -9940,7 +10242,7 @@ export function App(): React.JSX.Element {
       {!sessionReady ? <main className="workspace-loading" role="status"><LoaderCircle size={14} className="loading-spinner" /><span>正在恢复工作区</span></main>
         : <div className="global-workspace-shell" style={{ gridTemplateColumns: `${panelVisibility.left ? globalLayout.leftWidth : 0}px ${panelVisibility.left ? 5 : 0}px minmax(0, 1fr) ${panelVisibility.right ? 5 : 0}px ${panelVisibility.right ? globalLayout.rightWidth : 0}px` }}>
               <div className="workspace-side-panel dock-panel-shell" hidden={!panelVisibility.left}>
-                <DockTabs side="left" panels={dockGroups.left} active={dockGroups.activeLeft} onActivate={(panel) => activateDockPanel('left', panel)} onDropPanel={moveDockPanel} onHidePanel={hideDockPanel} onAddPanel={addDockPanel} />
+                <DockTabs side="left" panels={dockGroups.left} active={dockGroups.activeLeft} onActivate={(panel) => selectDockPanel('left', panel)} onDropPanel={moveDockPanel} onHidePanel={hideDockPanel} onAddPanel={addDockPanel} />
                 <div className="dock-panel-content">{(dockGroups.left.includes(dockGroups.activeLeft) ? dockGroups.activeLeft : dockGroups.left[0]) ? renderDockPanel((dockGroups.left.includes(dockGroups.activeLeft) ? dockGroups.activeLeft : dockGroups.left[0])!) : <div className="dock-empty">拖入面板，或用 + 添加</div>}</div>
               </div>
               <div className="workspace-side-splitter" hidden={!panelVisibility.left}><PaneSplitter orientation="vertical" value={globalLayout.leftWidth} minimum={160} maximum={420} label="调整左侧目录栏宽度" onChange={(value) => setGlobalLayout('leftWidth', value)} /></div>
@@ -9960,12 +10262,12 @@ export function App(): React.JSX.Element {
                 if (viewerPaging.current?.before && sourceIndex < VIEWER_WINDOW_MARGIN) void fetchViewerEdge('before');
                 if (viewerPaging.current?.after && sourceIndex >= viewerSourcePhotos.current.length - VIEWER_WINDOW_MARGIN) void fetchViewerEdge('after');
               }} onClose={closeViewer} resultId={viewerResultId} options={viewerOptions} onSelectResult={selectViewerResult} onRemoveResult={removeViewerResult} onDisplayedFileChange={setViewerDisplayedFile} />}
-              {quickSession && quickPhoto && <QuickPhotoViewer key={quickSession.selectedId} session={quickSession} photo={quickPhoto} onPhotoChange={setQuickPhoto} onClose={() => { quickSessionRef.current = null; setQuickSession(null); setQuickPhoto(null); }} />}
+              {quickSession && quickPhoto && <QuickPhotoViewer key={quickSession.selectedId} session={quickSession} photo={quickPhoto} onPhotoChange={setQuickPhoto} onOpenDevelop={openDevelopDock} onOpenDevelopPresets={openDevelopPresets} selection={quickSelection} setSelection={setQuickSelection} developView={developViewFor(quickPhoto)} onClose={() => { quickSessionRef.current = null; setQuickSession(null); setQuickPhoto(null); }} />}
               {viewerPreloading && <div className="viewer-preload-indicator" role="status"><LoaderCircle size={14} className="loading-spinner" />正在准备预览</div>}
               </div>
               <div className="workspace-side-splitter" hidden={!panelVisibility.right}><PaneSplitter orientation="vertical" value={globalLayout.rightWidth} minimum={240} maximum={520} label="调整右侧 AI 面板宽度" invert onChange={(value) => setGlobalLayout('rightWidth', value)} /></div>
               <div hidden={!panelVisibility.right} className="workspace-side-panel dock-panel-shell">
-                <DockTabs side="right" panels={dockGroups.right} active={dockGroups.activeRight} onActivate={(panel) => activateDockPanel('right', panel)} onDropPanel={moveDockPanel} onHidePanel={hideDockPanel} onAddPanel={addDockPanel} />
+                <DockTabs side="right" panels={dockGroups.right} active={dockGroups.activeRight} onActivate={(panel) => selectDockPanel('right', panel)} onDropPanel={moveDockPanel} onHidePanel={hideDockPanel} onAddPanel={addDockPanel} />
                 <div className="dock-panel-content">{(dockGroups.right.includes(dockGroups.activeRight) ? dockGroups.activeRight : dockGroups.right[0]) ? renderDockPanel((dockGroups.right.includes(dockGroups.activeRight) ? dockGroups.activeRight : dockGroups.right[0])!) : <div className="dock-empty">拖入面板，或用 + 添加</div>}</div>
               </div>
               {navigationNotice && <div className="operation-toast global-navigation-notice" role="status">{navigationNotice}<button type="button" aria-label="关闭提示" onClick={() => setNavigationNotice('')}><X size={13} /></button></div>}
