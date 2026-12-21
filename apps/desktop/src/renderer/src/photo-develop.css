@@ -19,12 +19,33 @@
 .develop-slider { display: grid; gap: 3px; margin: 6px 0; }
 .develop-slider span { display: flex; justify-content: space-between; color: var(--muted); }
 .develop-slider output { font-variant-numeric: tabular-nums; }
-.develop-slider input { width: 100%; margin: 0; accent-color: var(--accent); }
+.develop-slider input { margin: 0; }
+.develop-slider > input[type="range"] {
+  appearance: none;
+  width: 100%;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+.develop-slider > input[type="range"]::-webkit-slider-runnable-track {
+  height: 100%;
+  background: linear-gradient(to right, var(--accent) var(--develop-slider-fill), var(--line-strong) var(--develop-slider-fill))
+    center / 100% 3px no-repeat;
+}
+.develop-slider > input[type="range"]::-webkit-slider-thumb {
+  appearance: none;
+  width: 12px;
+  height: 12px;
+  margin-top: 2px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+.develop-slider > input[type="range"]:disabled { opacity: .55; }
 .photo-develop button {
   display: inline-flex; align-items: center; justify-content: center; gap: 5px; padding: 4px 7px; border-radius: 5px;
   border: 1px solid var(--line-strong); background: var(--surface-3); color: inherit; font: inherit;
 }
-.photo-develop button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
 .photo-develop button:disabled { opacity: .55; }
 .develop-footer { border-top: 1px solid var(--line); min-height: 42px; }
 .develop-footer > div { min-width: 0; }
@@ -94,9 +115,11 @@
 .develop-mask-overlay :is(line, ellipse) { stroke: white; stroke-width: 1.5; vector-effect: non-scaling-stroke; }
 
 .develop-group { position: relative; }
-.develop-group-controls { position: absolute; top: 0; right: 0; display: inline-flex; gap: 3px; z-index: 1; }
+.develop-group > legend { width: 100%; }
+.develop-group-heading { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.develop-group-controls { display: inline-flex; gap: 3px; }
 .develop-group > details > summary { padding-right: 58px; }
-.develop-group:has(> details) > .develop-group-controls { top: 5px; }
+.develop-group > .develop-group-controls { position: absolute; top: 5px; right: 0; z-index: 1; }
 .develop-group-controls > button { min-width: 23px; min-height: 20px; padding: 1px 4px; }
 .develop-mask-operation { display: flex; align-items: center; gap: 8px; }
 .develop-mask-components { margin: 4px 0; padding-inline-start: 20px; }
@@ -109,6 +132,15 @@
 .develop-background-form textarea { box-sizing: border-box; width: 100%; resize: vertical; }
 .develop-crop-panel { display: grid; gap: 7px; }
 .develop-crop-panel > label:first-of-type { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.develop-crop-panel select {
+  padding: 4px 6px;
+  border: 1px solid var(--line-strong);
+  border-radius: 5px;
+  background: var(--surface-3);
+  color: var(--text);
+  font: inherit;
+}
+.develop-crop-panel option { background: var(--surface-2); color: var(--text); }
 .develop-crop-overlay { position: absolute; inset: 0; z-index: 3; width: 100%; height: 100%; touch-action: none; cursor: crosshair; }
 .develop-crop-frame { fill: transparent; stroke: white; cursor: move; vector-effect: non-scaling-stroke; }
 .develop-crop-grid { fill: none; stroke: white; opacity: .68; pointer-events: none; vector-effect: non-scaling-stroke; }
@@ -121,10 +153,13 @@
 .develop-toolbar button, .photo-develop .develop-quiet-button { border-color: transparent; background: transparent; }
 .develop-toolbar button { min-height: 26px; padding-inline: 6px; }
 .develop-view-tools button { width: 28px; padding-inline: 0; }
-.develop-toolbar button[aria-pressed="true"], .photo-develop .develop-quiet-button[aria-pressed="true"] {
-  border-color: transparent; background: var(--surface-3); color: var(--accent);
+.develop-toolbar button:not([aria-pressed="true"]):hover,
+.photo-develop .develop-quiet-button:not([aria-pressed="true"]):hover { background: var(--surface-3); }
+:is(.photo-develop, .develop-preset-page) button[aria-pressed="true"] {
+  border-color: color-mix(in srgb, var(--accent) 60%, var(--text));
+  background: color-mix(in srgb, var(--accent) 12%, var(--surface-3));
+  color: var(--text);
 }
-.develop-toolbar button:hover, .photo-develop .develop-quiet-button:hover { background: var(--surface-3); }
 .develop-controls { grid-row: 2; gap: 11px; min-width: 0; overflow-x: hidden; overscroll-behavior: contain; scrollbar-gutter: stable; }
 .develop-footer { grid-row: 3; padding: 4px 10px; min-height: 0; color: var(--muted); }
 .develop-slider { margin: 4px 0; gap: 1px; }

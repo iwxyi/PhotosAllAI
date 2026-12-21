@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react';
-import type { PointerEvent } from 'react';
+import type { CSSProperties, PointerEvent } from 'react';
 
 type DevelopSliderProps = {
   label: string;
@@ -22,6 +22,7 @@ export function DevelopSlider({ label, name = label, value, min, max, step, neut
   const range = useRef<HTMLInputElement>(null);
   const precision = (step * scale).toFixed(8).replace(/0+$/u, '').split('.')[1]?.length ?? 0;
   const formatted = (value * scale).toFixed(precision);
+  const fill = ((value - min) / (max - min)) * 100;
   const commit = (text: string) => {
     setDraft(undefined);
     const normalized = text.trim().replace(',', '.');
@@ -54,7 +55,8 @@ export function DevelopSlider({ label, name = label, value, min, max, step, neut
         {suffix && <span aria-hidden="true">{suffix}</span>}
       </label>
     </div>
-    <input ref={range} aria-label={name} type="range" min={min} max={max} step={step} value={value} title={title} onPointerDown={onPointerDown}
+    <input ref={range} aria-label={name} type="range" min={min} max={max} step={step} value={value} title={title}
+      style={{ '--develop-slider-fill': `${fill}%` } as CSSProperties} onPointerDown={onPointerDown}
       onChange={(event) => onChange(event.currentTarget.valueAsNumber)} />
   </div>;
 }

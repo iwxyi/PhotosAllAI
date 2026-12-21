@@ -541,21 +541,27 @@ function DevelopSourcePanel({ assetId, selectedIds, neighborId, presetsOpen, onC
             onShowResult={onShowBackgroundResult} />}
         </fieldset>}
         {!maskMode && !cropMode && <>
-        {source && <fieldset className="develop-group" disabled={finishing}>
-          <legend onClick={(event) => altReset(event, 'light')}>光线</legend>
-          {groupControls('light', '光线')}
+        {source && <fieldset className="develop-group" aria-label="光线" disabled={finishing}>
+          <legend><span className="develop-group-heading">
+            <span onClick={(event) => altReset(event, 'light')}>光线</span>
+            {groupControls('light', '光线')}
+          </span></legend>
           {slider('exposure', '曝光', -4, 4, 0.1, 1, 'EV')}
           {LIGHT_SLIDERS.map(([key, label]) => slider(key, label, -100, 100, 1))}
         </fieldset>}
-        {source && <fieldset className="develop-group" disabled={finishing}>
-          <legend onClick={(event) => altReset(event, 'whiteBalance')}>白平衡</legend>
-          {groupControls('whiteBalance', '白平衡')}
+        {source && <fieldset className="develop-group" aria-label="白平衡" disabled={finishing}>
+          <legend><span className="develop-group-heading">
+            <span onClick={(event) => altReset(event, 'whiteBalance')}>白平衡</span>
+            {groupControls('whiteBalance', '白平衡')}
+          </span></legend>
           {slider('temperature', '色温', -1, 1, 0.02, 100)}
           {slider('tint', '色调', -1, 1, 0.02, 100)}
         </fieldset>}
-        {source && <fieldset className="develop-group" disabled={finishing}>
-          <legend onClick={(event) => altReset(event, 'color')}>基础色彩</legend>
-          {groupControls('color', '基础色彩')}
+        {source && <fieldset className="develop-group" aria-label="基础色彩" disabled={finishing}>
+          <legend><span className="develop-group-heading">
+            <span onClick={(event) => altReset(event, 'color')}>基础色彩</span>
+            {groupControls('color', '基础色彩')}
+          </span></legend>
           {([['vibrance', '自然饱和度'], ['saturation', '饱和度']] as const).map(([key, label]) => <DevelopSlider key={key}
             label={label} name={key === 'saturation' ? '全局饱和度' : label} min={-100} max={100} step={1}
             neutral={0} value={edit.color?.[key] ?? 0}
