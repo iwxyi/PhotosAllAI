@@ -1,7 +1,11 @@
+import { PhotoArtworkEditor } from './photo-artwork-editor';
+import { formatVideoHighlightTime, VideoAdviceList, VideoHighlights } from './video-highlights';
+import { FilmComposer, FilmWorkspace, latestVideoProject } from './film-workspace';
+import type { AutoFilmProgress, VideoProject } from '@photoallisai/contracts';
 import { Fragment, memo, startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { ViewerToolbar } from './viewer-toolbar';
-import { VideoEditor } from './video-editor';
+import { openSourceVideoProject, VideoEditor } from './video-editor';
 import { PhotoDevelop, type DevelopView } from './photo-develop';
 import { DEFAULT_PHOTO_DEVELOP, isPhotoDevelopEdited } from '../../shared/photo-develop-settings';
 import { DevelopMaskOverlay } from './photo-develop-mask';
@@ -158,6 +162,7 @@ const SHOOTING_DETAILS_OPEN_KEY = 'photoallisai.shooting-details-open';
 const SIDEBAR_SCROLL_KEY = 'photoallisai.sidebar-scroll.v1';
 const CATALOG_SCROLL_KEY = 'photoallisai.catalog-scroll.v1';
 const CATALOG_SELECTION_KEY = 'photoallisai.catalog-selection.v1';
+type CatalogSelection = SelectionState & { automatic?: boolean };
 const CATALOG_FILTERS_KEY = 'photoallisai.catalog-filters.v1';
 const OPEN_TASK_DRAWER_EVENT = 'photoallisai-open-task-drawer';
 const OPERATION_NOTICE_EVENT = 'photoallisai-operation-notice';
@@ -1101,6 +1106,8 @@ type CatalogColumn = typeof catalogColumns[number]['id'];
 const tabs: { id: Exclude<WorkspaceTab, `task:${string}`>; label: string; icon: typeof Image }[] = [
   { id: 'library', label: '图库', icon: LibraryBig },
   { id: 'video-editor', label: '视频编辑', icon: Clapperboard },
+  { id: 'video-projects', label: '项目', icon: LibraryBig },
+  { id: 'auto-films', label: '自动成片', icon: WandSparkles },
   { id: 'batch', label: '图片生成', icon: Sparkles },
   { id: 'templates', label: '提示词模板', icon: WandSparkles },
   { id: 'tasks', label: '任务中心', icon: Clock3 },
@@ -2678,7 +2685,7 @@ function Viewer({
   onDisplayedFileChange,
   onOpenDevelop,
   onOpenDevelopPresets,
-  developView
+  developView, artworkDock
 }: {
   photo: Photo;
   results: GenerationResult[];
@@ -2700,6 +2707,7 @@ function Viewer({
   onOpenDevelop?: ((tool?: DevelopOpenShortcut, assetId?: string) => void) | undefined;
   onOpenDevelopPresets?: (() => void) | undefined;
   developView?: DevelopView | undefined;
+  artworkDock?: HTMLElement | null | undefined;
 }): React.JSX.Element {
   const canDevelop = !isDemo && canDevelopPhoto(photo) && Boolean(onOpenDevelop);
   const [versionTarget, setVersionTarget] = useState<string>(() => {
@@ -3023,7 +3031,7 @@ function Viewer({
     const videoSource = `photovideo://${photo.temporary ? 'temporary' : 'asset'}/${photo.id}?v=${photo.modifiedAt}-${photo.sizeBytes}`;
     return <section className="viewer video-viewer" data-label-color={photo.labelColor ?? undefined}><div className="canvas-wrap video-canvas-wrap background-neutral" ref={videoCanvasRef}>
       <div className="viewer-title">{onClose && <IconButton label="关闭看图" onClick={onClose}><ChevronLeft size={16} /></IconButton>}<span title={photo.fileName}>{photo.fileName}</span><i>视频</i></div>
-      <video ref={videoRef} key={photo.id} className="viewer-video-player" src={videoSource} poster={photo.thumbnailSrc} playsInline autoPlay preload="auto" aria-label={`播放 ${photo.fileName}`} onLoadStart={() => setVideoStatus('loading')} onLoadedMetadata={(event) => { setVideoStatus('ready'); setVideoDuration(Number.isFinite(event.currentTarget.duration) ? event.currentTarget.duration : 0); }} onDurationChange={(event) => setVideoDuration(Number.isFinite(event.currentTarget.duration) ? event.currentTarget.duration : 0)} onTimeUpdate={(event) => { if (!videoSeekingRef.current) setVideoTime(event.currentTarget.currentTime); }} onPlay={() => setVideoPaused(false)} onPause={() => setVideoPaused(true)} onCanPlay={(event) => { setVideoStatus('ready'); void event.currentTarget.play().catch(() => undefined); }} onError={() => setVideoStatus('error')} onKeyDown={(event) => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); onClose?.(); } }} />
+      <video ref={videoRef} key={photo.id} className="viewer-video-player" src={videoSource} poster={photo.thumbnailSrc} playsInline autoPlay preload="auto" aria-label={`播放 ${photo.fileName}`} onLoadStart={() => setVideoStatus('loading')} onLoadedMetadata={(event) => { setVideoStatus('ready'); setVideoDuration(Number.isFinite(event.currentTarget.duration) ? event.currentTarget.duration : 0); }} onDurationChange={(event) => setVideoDuration(Number.isFinite(event.currentTarget.duration) ? event.currentTarget.duration : 0)} onTimeUpdate={(event) => { if (!videoSeekingRef.current) setVideoTime(event.currentTarget.currentTime); }} onPlay={() => setVideoPaused(false)} onPause={() => setVideoPaused(true)} onCanPlay={() => setVideoStatus('ready')} onError={() => setVideoStatus('error')} onKeyDown={(event) => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); onClose?.(); } }} />
       <div className="video-controls" role="group" aria-label="视频播放控件" onPointerDown={(event) => event.stopPropagation()}>
         <input className="video-seek" type="range" min={0} max={Math.max(videoDuration, .01)} step={.01} value={Math.min(videoTime, videoDuration || 0)} style={{ '--video-progress': `${videoDuration ? videoTime / videoDuration * 100 : 0}%` } as React.CSSProperties} aria-label="播放进度" onPointerDown={() => { videoSeekingRef.current = true; }} onPointerUp={() => { videoSeekingRef.current = false; }} onPointerCancel={() => { videoSeekingRef.current = false; }} onBlur={() => { videoSeekingRef.current = false; }} onChange={(event) => { const nextTime = Number(event.target.value); const video = videoRef.current; if (video) video.currentTime = nextTime; setVideoTime(nextTime); }} />
         <div className="video-control-row">
@@ -3033,6 +3041,7 @@ function Viewer({
           <button className="video-control-button" type="button" aria-label={videoMuted ? '取消静音' : '静音'} title={videoMuted ? '取消静音' : '静音'} onClick={() => { const next = !videoMuted; setVideoMuted(next); if (videoRef.current) videoRef.current.muted = next; }}>{videoMuted || videoVolume === 0 ? <VolumeX size={16} /> : <Volume2 size={16} />}</button>
           <input className="video-volume" type="range" min={0} max={1} step={.01} value={videoMuted ? 0 : videoVolume} aria-label="音量" onChange={(event) => { const value = Number(event.target.value); setVideoVolume(value); setVideoMuted(value === 0); if (videoRef.current) { videoRef.current.volume = value; videoRef.current.muted = value === 0; } }} />
           <button className="video-control-button" type="button" aria-label={videoFullscreen ? '退出视频全屏' : '视频全屏'} title={videoFullscreen ? '退出全屏' : '全屏'} onClick={toggleVideoFullscreen}>{videoFullscreen ? <Minimize2 size={16} /> : <Maximize2 size={16} />}</button>
+          {!photo.temporary && <VideoHighlights key={photo.id} assetId={photo.id} duration={videoDuration} video={videoRef} />}
           {!photo.temporary && <button className="video-control-button" type="button" aria-label="编辑视频" title="编辑视频 (D)" onClick={() => window.dispatchEvent(new CustomEvent('photoallisai:edit-video', { detail: photo.id }))}><Clapperboard size={16} /></button>}
         </div>
       </div>
@@ -3043,7 +3052,7 @@ function Viewer({
   if (photo.liveMotionUrl) {
     return <section className="viewer video-viewer live-photo-viewer" data-label-color={photo.labelColor ?? undefined}><div className="canvas-wrap video-canvas-wrap background-neutral">
       <div className="viewer-title">{onClose && <IconButton label="关闭看图" onClick={onClose}><ChevronLeft size={16} /></IconButton>}<span title={photo.fileName}>{photo.fileName}</span><i>实况</i></div>
-      <video key={photo.id} className="live-photo-motion" src={photo.liveMotionUrl} poster={photo.thumbnailSrc ?? photo.src} autoPlay muted loop playsInline preload="auto" aria-label={`${photo.fileName}实况片段`} onCanPlay={(event) => { setVideoStatus('ready'); void event.currentTarget.play().catch(() => undefined); }} onError={() => setVideoStatus('error')} />
+      <video key={photo.id} className="live-photo-motion" src={photo.liveMotionUrl} poster={photo.thumbnailSrc ?? photo.src} autoPlay muted loop playsInline preload="auto" aria-label={`${photo.fileName}实况片段`} onCanPlay={() => setVideoStatus('ready')} onError={() => setVideoStatus('error')} />
       {videoStatus === 'error' && <div className="viewer-video-status is-error" role="status"><CircleAlert size={16} />实况片段暂不可用，仍可查看静态照片。</div>}
     </div></section>;
   }
@@ -3152,7 +3161,7 @@ function Viewer({
           <VersionTargetSelect stages={workflowStages} value={versionTarget} onChange={changeVersionTarget} label="切换目标版本" rawAvailable={Boolean(availableRaw)} />
         </div>}
         <div
-          draggable={!isDemo && zoom <= 1 && !developView?.compare && !developView?.cropCanvas && !developView?.maskCanvas}
+          draggable={!artworkDock && !isDemo && zoom <= 1 && !developView?.compare && !developView?.cropCanvas && !developView?.maskCanvas}
           onDragStart={dragViewedPhoto}
           className={`photo-canvas${canCompare && compareMode === 'split' ? ' is-comparing' : ''}${displayedGeneratedSource && !showOriginal && !holdPreviousVersion && compareMode === 'single' ? ' is-showing-generated' : ''}`}
           style={{ width: fittedSize.width, height: fittedSize.height, visibility: fittedSize.height > 0 ? 'visible' : 'hidden', transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})` }}
@@ -3162,6 +3171,9 @@ function Viewer({
           {developed ? <img className="base-image developed-preview-image" src={developed.url} alt={developView?.compare ? '原图默认显影' : '修图预览'} draggable={false} />
             : developView ? <div className="preview-unavailable" role="status"><span>{developView.pending ? '正在显影…' : '修图预览暂不可用'}</span></div>
             : baseSource ? <BufferedPreviewImage className="base-image" src={baseSource} previewSrc={basePreviewSource} fastPreviewSrc={baseThumbnailSource} rapidNavigation={rapidNavigation} alt={photo.fileName} onReady={(image) => captureAspectRatio(baseSource, image)} /> : null}
+          {!isDemo && canDevelopPhoto(photo) && <PhotoArtworkEditor key={photo.id} assetId={photo.id} dock={artworkDock}
+            width={fittedSize.width} height={fittedSize.height}
+            visible={!developView?.compare && !developView?.cropCanvas && !developView?.maskCanvas && (!displayedGeneratedSource || showOriginal || holdPreviousVersion)} />}
           {developed && developView?.maskCanvas && <DevelopMaskOverlay key={developView.maskCanvasKey}
             canvas={developView.maskCanvas} width={developed.width} height={developed.height} frame={developed.frame} />}
           {developed && developView?.cropCanvas && <DevelopCropOverlay key={photo.id}
@@ -3272,6 +3284,7 @@ function AiPanel({
   isDemo,
   notice,
   onAnalyze,
+  onAnalysisEdited,
   analyzing,
   analysisTaskStatus,
   analysisErrorCode,
@@ -3281,6 +3294,7 @@ function AiPanel({
   workflowQueueCount,
   workflowPosition,
   selectionCount,
+  selectionIncludesVideo,
   hasCurrentWorkflowItem,
   referenceNotice
 }: {
@@ -3291,6 +3305,7 @@ function AiPanel({
   isDemo: boolean;
   notice: string;
   onAnalyze: () => void;
+  onAnalysisEdited: (revision: AnalysisRevision) => void;
   analyzing: boolean;
   analysisTaskStatus: PersistedTask['status'] | undefined;
   analysisErrorCode: string | null;
@@ -3306,6 +3321,7 @@ function AiPanel({
   workflowQueueCount: number;
   workflowPosition: number | null;
   selectionCount: number;
+  selectionIncludesVideo: boolean;
   hasCurrentWorkflowItem: boolean;
   referenceNotice: string;
   workflowRules: WorkflowRule[];
@@ -3315,10 +3331,29 @@ function AiPanel({
   onOpenAgent?: () => void;
 }): React.JSX.Element {
   const result = revision?.result;
+  const videoAsset = mediaTypeForFormat(photo.format) === 'video';
+  const selectionUnit = selectionIncludesVideo ? '个素材' : '张';
   const developerMode = useDeveloperMode();
   const [analysisDetailsOpen, setAnalysisDetailsOpen] = useState(() => {
     try { return localStorage.getItem(ANALYSIS_DETAILS_OPEN_KEY) === 'true'; } catch { return false; }
   });
+  const [analysisDraft, setAnalysisDraft] = useState<{ revisionId: string; textEditedAt: number | undefined;
+    summary: string; report: string; momentDescriptions: string[] }>();
+  const [savingAnalysis, setSavingAnalysis] = useState(false);
+  const [analysisEditError, setAnalysisEditError] = useState('');
+  const draft = revision?.id === analysisDraft?.revisionId && revision?.assetId === photo.id ? analysisDraft : undefined;
+  const saveAnalysis = async () => {
+    if (!draft || savingAnalysis) return;
+    setSavingAnalysis(true);
+    setAnalysisEditError('');
+    try {
+      const updated = await window.desktopApi.editAnalysisText({ assetId: photo.id, ...draft });
+      onAnalysisEdited(updated);
+      setAnalysisDraft(undefined);
+    } catch (error) {
+      setAnalysisEditError(error instanceof Error ? error.message : '无法保存分析');
+    } finally { setSavingAnalysis(false); }
+  };
   const analysisQueued = analysisTaskStatus === 'queued' || analysisTaskStatus === 'paused';
   const analysisRunning = analysisTaskStatus !== undefined && ['preparing', 'uploading', 'processing', 'downloading', 'saving'].includes(analysisTaskStatus);
   const analysisSyncing = analysisTaskStatus === 'completed' && !result;
@@ -3330,27 +3365,53 @@ function AiPanel({
 
   return (
     <div className="ai-panel-content">
-        <header className="ai-selection-scope"><strong>{selectionCount > 1 ? `${selectionCount} 张图片` : photo.fileName}</strong></header>
+        <header className="ai-selection-scope"><strong>{selectionCount > 1 ? `${selectionCount} ${selectionIncludesVideo ? '个素材' : '张图片'}` : photo.fileName}</strong></header>
         <section className="ai-purpose-card" aria-label="视觉分析">
         {selectionCount > 1 && <p className="ai-current-preview">当前查看：{photo.fileName}</p>}
         <div className="analysis-head">
           <div className="analysis-meta">
           <div className="analysis-score" data-level={scoreLevel}><span>AI 评分</span><strong title={scoreHint} aria-label={`AI 评分：${score}，${scoreHint}`}>{score}</strong></div>
-          <IconButton label={analyzing ? '正在提交' : selectionCount > 1 ? `分析选中的 ${selectionCount} 张` : analysisRunning ? '正在分析' : analysisQueued ? '等待分析' : analysisSyncing ? '正在同步' : isDemo || result ? '重新分析本图' : '分析本图'} onClick={onAnalyze} disabled={isDemo || analyzing || (selectionCount === 1 && analysisPending)}><RefreshCw size={14} className={analyzing || analysisRunning || analysisSyncing ? 'is-spinning' : undefined} /></IconButton>
+          <IconButton label={analyzing ? '正在提交' : selectionCount > 1 ? `分析选中的 ${selectionCount} ${selectionUnit}` : analysisRunning ? '正在分析' : analysisQueued ? '等待分析' : analysisSyncing ? '正在同步' : isDemo || result ? (videoAsset ? '重新分析视频' : '重新分析本图') : (videoAsset ? '分析视频' : '分析本图')} onClick={onAnalyze} disabled={isDemo || analyzing || (selectionCount === 1 && analysisPending)}><RefreshCw size={14} className={analyzing || analysisRunning || analysisSyncing ? 'is-spinning' : undefined} /></IconButton>
           </div>
-          <div className="analysis-head-content"><strong>{summary}</strong></div>
+          <div className="analysis-head-content">{draft
+            ? <textarea className="analysis-text-field" aria-label="分析摘要" rows={2} maxLength={1000} value={draft.summary} onChange={(event) => setAnalysisDraft({ ...draft, summary: event.target.value })} />
+            : <strong>{summary}</strong>}</div>
+          {!isDemo && revision?.assetId === photo.id && result && (draft
+            ? <div className="analysis-text-actions">
+              <button type="button" className="secondary-action compact" disabled={savingAnalysis || !draft.summary.trim() || !draft.report.trim()
+                || draft.momentDescriptions.some((description) => !description.trim())} onClick={() => void saveAnalysis()}>{savingAnalysis ? '保存中' : '保存分析'}</button>
+              <button type="button" className="quiet-button compact" disabled={savingAnalysis} onClick={() => setAnalysisDraft(undefined)}>取消</button>
+            </div>
+            : <button type="button" className="quiet-button compact" onClick={() => {
+              setAnalysisEditError('');
+              setAnalysisDetailsOpen(true);
+              setAnalysisDraft({ revisionId: revision.id, textEditedAt: revision.textEditedAt, summary: result.summary, report: result.report,
+                momentDescriptions: result.video?.moments.map(({ description }) => description) ?? [] });
+            }}>编辑分析</button>)}
+          {draft && analysisEditError && <p className="analysis-notice" role="alert">{analysisEditError}</p>}
           {!isDemo && notice && <p className="analysis-notice" aria-live="polite">{notice}</p>}
           {!isDemo && analysisTaskStatus === 'failed' && <AnalysisFailure code={analysisErrorCode} />}
         </div>
-
-        {(isDemo || result) && <details className="analysis-details" open={analysisDetailsOpen} onToggle={(event) => {
+        {(isDemo || result) && <details className="analysis-details" open={Boolean(draft) || analysisDetailsOpen} onToggle={(event) => {
+          if (draft) return;
           const open = event.currentTarget.open;
           setAnalysisDetailsOpen(open);
           try { localStorage.setItem(ANALYSIS_DETAILS_OPEN_KEY, String(open)); } catch { /* storage may be unavailable */ }
         }}>
-          <summary><ChevronRight size={14} /><span>详细分析</span></summary>
+          <summary onClick={(event) => { if (draft) event.preventDefault(); }}><ChevronRight size={14} /><span>详细分析</span></summary>
           <div className="analysis-details-content">
-          <p className="analysis-copy">{isDemo ? '柔和侧光塑造了自然肤色。建议保留浅景深和发丝细节，同时清理右后方路人并轻微提亮面部。' : result?.report}</p>
+          {result?.video && <>
+            {result.catalog.keywords.length > 0 && <p className="analysis-copy">{result.catalog.keywords.join(' · ')}</p>}
+            {result.video.moments.map((moment, index) => <div className="analysis-video-moment" key={index}>
+              <span>{formatVideoHighlightTime(moment.start)}–{formatVideoHighlightTime(moment.end)} · {({ atmosphere: '氛围', gesture: '表情与反应', event: '瞬间', action: '动作' } as const)[moment.kind]}{moment.confidence === 'low' ? ' · 待复核' : ''}</span>
+              {draft ? <textarea className="analysis-text-field" aria-label={`片段 ${index + 1} 描述`} rows={2} maxLength={350} value={draft.momentDescriptions[index] ?? ''}
+                onChange={(event) => setAnalysisDraft({ ...draft, momentDescriptions: draft.momentDescriptions.map((value, position) => position === index ? event.target.value : value) })} /> : <p>{moment.description}</p>}
+            </div>)}
+            {result.video.advice && <VideoAdviceList advice={result.video.advice} />}
+          </>}
+          {draft ? <textarea className="analysis-text-field" aria-label="分析报告" rows={5} maxLength={20_000} value={draft.report}
+            onChange={(event) => setAnalysisDraft({ ...draft, report: event.target.value })} />
+            : <p className="analysis-copy">{isDemo ? '柔和侧光塑造了自然肤色。建议保留浅景深和发丝细节，同时清理右后方路人并轻微提亮面部。' : result?.report}</p>}
           {isDemo ? <><div className="issue-row"><i className="severity high" /><span>背景路人分散注意力</span><em>严重</em></div><div className="issue-row"><i className="severity medium" /><span>面部中间调略暗</span><em>中等</em></div></> : result?.quality.issues.map((issue) => <div className="issue-row" key={`${issue.type}-${issue.description}`}><i className={`severity ${issue.severity >= 0.7 ? 'high' : 'medium'}`} /><span>{issue.description}</span><em title="识别置信度">{Math.round(issue.confidence * 100)}%</em></div>)}
           </div>
         </details>}
@@ -3364,12 +3425,12 @@ function AiPanel({
           }} />}
         </>}
         </section>
-        <section className="ai-purpose-card ai-batch-destination" aria-label="批量修图">
+        {!videoAsset && <section className="ai-purpose-card ai-batch-destination" aria-label="批量修图">
           <header className="ai-purpose-heading"><Image size={15} /><strong>批量修图</strong><span>{workflowQueueCount} 张图片</span><IconButton label="打开批量修图" onClick={onOpenBatch}><ChevronRight size={14} /></IconButton></header>
           <span className="ai-batch-selection-count">已选择 {selectionCount} 张</span>
           <div className="ai-batch-actions"><button className="secondary-action compact" type="button" onClick={workflowPosition !== null && selectionCount <= 1 ? onOpenBatch : onAddToWorkflow}>{workflowPosition !== null && selectionCount <= 1 ? <Check size={14} /> : <Plus size={14} />}添加到 AI 修图</button><button className="secondary-action compact" type="button" disabled={!hasCurrentWorkflowItem} onClick={onAddAsReferences}><Plus size={14} />添加为参考图</button></div>
           {referenceNotice && <p className="ai-reference-warning" role="status">{referenceNotice}</p>}
-        </section>
+        </section>}
     </div>
   );
 }
@@ -3377,6 +3438,7 @@ function AiPanel({
 function GlobalAiPanel({
   photo,
   selectedIds,
+  selectionIncludesVideo,
   isDemo,
   workspaceTab,
   onOpenTemplates,
@@ -3394,6 +3456,7 @@ function GlobalAiPanel({
 }: {
   photo: Photo | undefined;
   selectedIds: ReadonlySet<string>;
+  selectionIncludesVideo: boolean;
   isDemo: boolean;
   workspaceTab: WorkspaceTab;
   onOpenTemplates: () => void;
@@ -3485,10 +3548,10 @@ function GlobalAiPanel({
     try {
       const batchId = crypto.randomUUID();
       const ids = await getOriginalIds();
-      if (!ids.length) { setNotice('无法读取所选照片的原始输入。'); return; }
+      if (!ids.length) { setNotice('无法读取所选素材的原始输入。'); return; }
       const settled = await Promise.allSettled(ids.map((assetId) => window.desktopApi.enqueueTask({ kind: 'analysis', assetId, payload: { providerProfileId: profile.id, mode: 'full', batchId, locale: getLocale() } })));
       const succeeded = settled.filter((item) => item.status === 'fulfilled').length;
-      setNotice(succeeded === ids.length ? `已将 ${succeeded} 张照片加入分析队列。` : succeeded ? `已加入 ${succeeded} 张；${ids.length - succeeded} 张加入失败，请重试。` : '加入分析队列失败，请检查模型配置或连接后重试。');
+      setNotice(succeeded === ids.length ? `已将 ${succeeded} 个素材加入分析队列。` : succeeded ? `已加入 ${succeeded} 个素材；${ids.length - succeeded} 个加入失败，请重试。` : '加入分析队列失败，请检查模型配置或连接后重试。');
     } finally {
       setAnalyzing(false);
     }
@@ -3499,7 +3562,7 @@ function GlobalAiPanel({
     let skipped = 0;
     let filteredSuggestions = 0;
     const ids = await getOriginalIds();
-    if (!ids.length) return '无法读取所选照片的原始输入。';
+    if (!ids.length) return '无法读取所选素材的原始输入。';
     for (const assetId of ids) {
       const revisions = assetId === photo.id && revision ? [revision] : await window.desktopApi.listAnalysisRevisions(assetId);
       const current = revisions[0];
@@ -3527,7 +3590,7 @@ function GlobalAiPanel({
   const latestAnalysisTask = tasks
     .filter((task) => task.kind === 'analysis' && task.assetId === photo.id && task.status !== 'canceled')
     .sort((left, right) => right.createdAt - left.createdAt)[0];
-  return <AiPanel photo={photo} results={results} trashedResults={trashedResults} revision={revision} isDemo={isDemo} notice={notice} onAnalyze={() => void analyze()} analyzing={analyzing} analysisTaskStatus={latestAnalysisTask?.status} analysisErrorCode={latestAnalysisTask?.errorCode ?? null} generationProfiles={profiles.filter((item) => item.purpose === 'generation' && item.enabled)} templates={templates} onOpenTemplates={onOpenTemplates} onGenerate={generate} onTrashResult={trash} onRestoreResult={restore} onOpenBatch={onOpenBatch} onAddToWorkflow={() => onAddAssetsToWorkflow(targetIds)} onAddAsReferences={() => onAddAssetsAsReferences(targetIds)} workflowQueueCount={workflowAssetIds.length} workflowPosition={workflowIndex >= 0 ? workflowIndex + 1 : null} selectionCount={targetIds.length} hasCurrentWorkflowItem={currentWorkflowItemId !== null} referenceNotice={referenceNotice} workflowRules={workflowRules} onWorkflowRulesChange={onWorkflowRulesChange} workflowTemplateId={workflowTemplateId} onWorkflowTemplateChange={onWorkflowTemplateChange} />;
+  return <AiPanel photo={photo} onAnalysisEdited={(updated) => setRevision((current) => current?.assetId === updated.assetId ? updated : current)} results={results} trashedResults={trashedResults} revision={revision} isDemo={isDemo} notice={notice} onAnalyze={() => void analyze()} analyzing={analyzing} analysisTaskStatus={latestAnalysisTask?.status} analysisErrorCode={latestAnalysisTask?.errorCode ?? null} generationProfiles={profiles.filter((item) => item.purpose === 'generation' && item.enabled)} templates={templates} onOpenTemplates={onOpenTemplates} onGenerate={generate} onTrashResult={trash} onRestoreResult={restore} onOpenBatch={onOpenBatch} onAddToWorkflow={() => onAddAssetsToWorkflow(targetIds)} onAddAsReferences={() => onAddAssetsAsReferences(targetIds)} workflowQueueCount={workflowAssetIds.length} workflowPosition={workflowIndex >= 0 ? workflowIndex + 1 : null} selectionCount={targetIds.length} selectionIncludesVideo={selectionIncludesVideo} hasCurrentWorkflowItem={currentWorkflowItemId !== null} referenceNotice={referenceNotice} workflowRules={workflowRules} onWorkflowRulesChange={onWorkflowRulesChange} workflowTemplateId={workflowTemplateId} onWorkflowTemplateChange={onWorkflowTemplateChange} />;
 }
 
 function InspectorInfo({ photo, revision, displayedFile }: { photo: Photo; revision: AnalysisRevision | undefined; displayedFile?: ViewerDisplayedFile | undefined }): React.JSX.Element {
@@ -3819,6 +3882,7 @@ type LibraryWorkspaceProps = {
   onOpenDevelop?: ((tool?: DevelopOpenShortcut, assetId?: string) => void) | undefined;
   onOpenDevelopPresets?: (() => void) | undefined;
   developView?: DevelopView | undefined;
+  artworkDock?: HTMLElement | null | undefined;
   availablePhotos: Photo[];
   relationGroups?: Map<string, { group: number; count: number }> | undefined;
   relationGroupingStatus?: ReturnType<typeof useCatalogGrouping>['status'];
@@ -3870,8 +3934,8 @@ type LibraryWorkspaceProps = {
   searchQuery: string;
   selectedAssetId: string | null;
   onSelectedAssetChange: (assetId: string | null) => void;
-  selection: SelectionState;
-  onSelectionChange: React.Dispatch<React.SetStateAction<SelectionState>>;
+  selection: CatalogSelection;
+  onSelectionChange: React.Dispatch<React.SetStateAction<CatalogSelection>>;
   onRefreshCatalog: () => Promise<void>;
   onOpenTaskCenter: () => void;
   onDisplayedFileChange?: ((file: ViewerDisplayedFile) => void) | undefined;
@@ -4537,7 +4601,7 @@ function CatalogWorkspace(props: LibraryWorkspaceProps & { onOpenPhotoContextMen
 
   const selectPhoto = (photo: Photo, intent: SelectionIntent) => {
     if (intent === 'replace' && selection.selectedIds.has(photo.id)) {
-      setSelection({ ...selection, focusId: photo.id });
+      setSelection({ ...selection, focusId: photo.id, automatic: false });
       props.onSelectedAssetChange(photo.id);
       return;
     }
@@ -5143,7 +5207,7 @@ function PopulatedLibraryWorkspace(props: PopulatedLibraryWorkspaceProps): React
     if (!first) return;
     setSelectedId(first.id);
     onSelectedAssetChange(first.id);
-    setSelection({ selectedIds: new Set([first.id]), anchorId: first.id, focusId: first.id });
+    setSelection({ selectedIds: new Set([first.id]), anchorId: first.id, focusId: first.id, automatic: true });
   }, [availablePhotos, onSelectedAssetChange, selectedAssetId, selectedId, setSelection]);
 
   useEffect(() => {
@@ -5382,7 +5446,7 @@ function PopulatedLibraryWorkspace(props: PopulatedLibraryWorkspaceProps): React
     setSelectedId(photo.id);
     onSelectedAssetChange(photo.id);
     if (intent === 'replace' && selection.selectedIds.has(photo.id)) {
-      setSelection({ ...selection, anchorId: photo.id, focusId: photo.id });
+      setSelection({ ...selection, anchorId: photo.id, focusId: photo.id, automatic: false });
       return;
     }
     setSelection((current) => updateSelection(current, orderedIds, photo.id, intent));
@@ -5434,14 +5498,14 @@ function PopulatedLibraryWorkspace(props: PopulatedLibraryWorkspaceProps): React
     }
     const candidates = selection.selectedIds.size > 0 ? [...selection.selectedIds] : [selected.id];
     const targetIds = await originalAiAssetIds(candidates, readVersionTarget() === 'raw').catch(() => []);
-    if (!targetIds.length) { setOperationNotice('无法读取所选照片的原始输入。'); return; }
+    if (!targetIds.length) { setOperationNotice('无法读取所选素材的原始输入。'); return; }
     const batchId = crypto.randomUUID();
     await Promise.all(targetIds.map((assetId) => window.desktopApi.enqueueTask({
       kind: 'analysis',
       assetId,
       payload: { providerProfileId: profile.id, mode: 'full', batchId, locale: getLocale() }
     })));
-    setOperationNotice(`已将 ${targetIds.length} 张照片加入分析队列。`);
+    setOperationNotice(`已将 ${targetIds.length} 个素材加入分析队列。`);
   }, [selected.id, selection.selectedIds, setOperationNotice, visionProfiles, importEditLocked]);
 
   const rateSelection = async (rating: number) => {
@@ -5479,7 +5543,7 @@ function PopulatedLibraryWorkspace(props: PopulatedLibraryWorkspaceProps): React
     if (importEditLocked) return importEditMessage;
     const candidates = selection.selectedIds.size > 0 ? [...selection.selectedIds] : [selected.id];
     const targetIds = await originalAiAssetIds(candidates, readVersionTarget() === 'raw').catch(() => []);
-    if (!targetIds.length) return '无法读取所选照片的原始输入。';
+    if (!targetIds.length) return '无法读取所选素材的原始输入。';
     const batchId = crypto.randomUUID();
     let queued = 0;
     let skipped = 0;
@@ -5855,7 +5919,7 @@ function PopulatedLibraryWorkspace(props: PopulatedLibraryWorkspaceProps): React
     <div className="workspace viewer-workspace">
       {view === 'library' ? <CatalogWorkspace {...props} onOpenPhotoContextMenu={(event, photo) => openPhotoContextMenu(event, photo)} /> :
       <main className="library-main" style={{ gridTemplateRows: `minmax(0, 1fr) 5px ${viewerLayout.filmstripHeight}px` }}>
-        <Viewer resultSequence={props.resultSequence} photo={selected} results={currentGenerationResults} resultsLoading={generationAssetId !== selected.id && currentGenerationResults.length === 0} rapidNavigation={lastNavigation.current.rapidAssetId === selected.id} initialVersionTarget={props.initialVersionTarget} onVersionTargetChange={setFilmstripVersionTarget} rawCompanion={rawCompanion} isDemo={isDemo} trackedExportNotice={trackedExport?.surface === 'viewer' ? trackedExport.notice : ''} onReview={reviewResult} onOpenContextMenu={(event, resultId) => openPhotoContextMenu(event, selected, true, undefined, resultId)} onClose={props.onCloseViewer} initialResultId={props.initialResultId} onToolbarHostChange={setViewerToolbarHost} onWorkflowStageChange={props.onWorkflowStageChange} onDisplayedFileChange={props.onDisplayedFileChange} onOpenDevelop={props.onOpenDevelop} onOpenDevelopPresets={props.onOpenDevelopPresets} developView={props.developView} />
+        <Viewer resultSequence={props.resultSequence} photo={selected} results={currentGenerationResults} resultsLoading={generationAssetId !== selected.id && currentGenerationResults.length === 0} rapidNavigation={lastNavigation.current.rapidAssetId === selected.id} initialVersionTarget={props.initialVersionTarget} onVersionTargetChange={setFilmstripVersionTarget} rawCompanion={rawCompanion} isDemo={isDemo} trackedExportNotice={trackedExport?.surface === 'viewer' ? trackedExport.notice : ''} onReview={reviewResult} onOpenContextMenu={(event, resultId) => openPhotoContextMenu(event, selected, true, undefined, resultId)} onClose={props.onCloseViewer} initialResultId={props.initialResultId} onToolbarHostChange={setViewerToolbarHost} onWorkflowStageChange={props.onWorkflowStageChange} onDisplayedFileChange={props.onDisplayedFileChange} onOpenDevelop={props.onOpenDevelop} onOpenDevelopPresets={props.onOpenDevelopPresets} developView={props.developView} artworkDock={props.artworkDock} />
         <PaneSplitter orientation="horizontal" value={viewerLayout.filmstripHeight} minimum={72} maximum={320} label="调整大图和胶片带高度" invert onChange={(value) => setViewerLayout('filmstripHeight', value)} />
         {props.resultSequence && props.onSelectViewerResult ? <ResultFilmstrip results={props.resultSequence} selectedId={props.initialResultId} onSelect={props.onSelectViewerResult} /> : <Filmstrip versionTarget={isDemo ? undefined : filmstripVersionTarget} rawCompanions={filmstripRawCompanions} activeGenerationResults={generationAssetId === selected.id ? currentGenerationResults : undefined} toolbarHost={viewerToolbarHost} items={availablePhotos} selected={selected} selection={selection} onSelect={selectPhoto} onSelectionChange={setSelection} onFocusPhoto={(photo) => { setSelectedId(photo.id); onSelectedAssetChange(photo.id); }} collectionName={collectionName} totalCount={totalCount} favoriteOnly={favoriteOnly} onFavoriteOnlyChange={onFavoriteOnlyChange} sortBy={sortBy} onSortByChange={onSortByChange} hasMore={hasMore} loading={loadingMore} onLoadMore={onLoadMore} onVisibleIdsChange={setFilmstripVisibleIds} onOpenContextMenu={(event, photo, options) => openPhotoContextMenu(event, photo, false, options)} />}
       </main>}
@@ -6904,7 +6968,7 @@ function ShortcutSettingsPanel(): React.JSX.Element {
 }
 
 type SettingsSection = 'theme' | 'appearance' | 'models' | 'workflow' | 'transfer' | 'storage' | 'shortcuts' | 'advanced';
-type DockPanelId = 'navigation' | 'ai' | 'agent' | 'details' | 'develop';
+type DockPanelId = 'navigation' | 'ai' | 'agent' | 'details' | 'develop' | 'edit' | 'artwork';
 type DockGroups = { left: DockPanelId[]; right: DockPanelId[]; activeLeft: DockPanelId; activeRight: DockPanelId };
 type WorkspaceLayoutNode = { kind: 'leaf'; tab: WorkspaceTab } | { kind: 'split'; orientation: 'vertical' | 'horizontal'; ratio: number; first: WorkspaceLayoutNode; second: WorkspaceLayoutNode };
 type WorkspaceSplit = { tab: WorkspaceTab; orientation: 'vertical' | 'horizontal'; side: 'before' | 'after'; ratio: number };
@@ -6913,18 +6977,28 @@ const dockPanelInfo: Record<DockPanelId, { label: string; icon: typeof Folder }>
   ai: { label: 'AI', icon: Bot },
   agent: { label: 'Agent', icon: Sparkles },
   details: { label: '详情', icon: Info },
-  develop: { label: '修图', icon: Aperture }
+  develop: { label: '修图', icon: Aperture },
+  edit: { label: '剪辑', icon: Clapperboard },
+  artwork: { label: '素材', icon: Layers3 }
 };
-const defaultDockGroups: DockGroups = { left: ['navigation'], right: ['details', 'develop', 'ai', 'agent'], activeLeft: 'navigation', activeRight: 'details' };
+const dockPanelIds = Object.keys(dockPanelInfo) as DockPanelId[];
+const defaultDockGroups: DockGroups = { left: ['navigation'], right: ['details', 'develop', 'edit', 'artwork', 'ai', 'agent'], activeLeft: 'navigation', activeRight: 'details' };
 
 function readDockGroups(): DockGroups {
   try {
     const saved = JSON.parse(window.localStorage.getItem('photoallisai.dock-groups.v1') ?? 'null') as Partial<DockGroups> | null;
-    const valid = (items: unknown): DockPanelId[] => Array.isArray(items) ? [...new Set(items.filter((item): item is DockPanelId => item === 'navigation' || item === 'ai' || item === 'agent' || item === 'details' || item === 'develop'))] : [];
+    if (!saved) return structuredClone(defaultDockGroups);
+    const valid = (items: unknown): DockPanelId[] => Array.isArray(items) ? [...new Set(items.filter((item): item is DockPanelId => dockPanelIds.includes(item)))] : [];
     const left = valid(saved?.left);
     const right = valid(saved?.right);
     const assigned = new Set([...left, ...right]);
-    for (const panel of ['navigation', 'ai', 'agent', 'details', 'develop'] as const) if (!assigned.has(panel)) (panel === 'navigation' ? left : right).push(panel);
+    for (const panel of dockPanelIds) {
+      if (panel !== 'artwork' && !assigned.has(panel)) (panel === 'navigation' ? left : right).push(panel);
+    }
+    if (!assigned.has('artwork')) {
+      const editSide = left.includes('edit') ? left : right;
+      editSide.splice(editSide.indexOf('edit') + 1, 0, 'artwork');
+    }
     return { left, right, activeLeft: left.includes(saved?.activeLeft as DockPanelId) ? saved!.activeLeft! : left[0]!, activeRight: right.includes(saved?.activeRight as DockPanelId) ? saved!.activeRight! : right[0]! };
   } catch { return structuredClone(defaultDockGroups); }
 }
@@ -6936,6 +7010,33 @@ function DockTabs({ side, panels, active, onActivate, onDropPanel, onHidePanel, 
   onHidePanel: (panel: DockPanelId) => void;
   onAddPanel: (panel: DockPanelId, side: 'left' | 'right') => void;
 }): React.JSX.Element {
+  const tabBar = useRef<HTMLDivElement>(null);
+  const [iconOnly, setIconOnly] = useState(false);
+  useLayoutEffect(() => {
+    const bar = tabBar.current;
+    if (!bar) return;
+    const measure = () => {
+      if (!bar.clientWidth) return;
+      // Measure the full labels even when the visible row already uses icons.
+      const wasCompact = bar.classList.contains('is-icon-only');
+      bar.classList.remove('is-icon-only');
+      const styles = getComputedStyle(bar);
+      const available = bar.clientWidth - parseFloat(styles.paddingLeft) - parseFloat(styles.paddingRight);
+      const tabs = Array.from(bar.children).filter((child) => child.matches('.dock-tab, .dock-tab-add-wrap'));
+      const gap = parseFloat(styles.columnGap) || 0;
+      const required = tabs.reduce((width, child) => width + child.getBoundingClientRect().width, 0) + gap * Math.max(0, tabs.length - 1);
+      bar.classList.toggle('is-icon-only', wasCompact);
+      setIconOnly(required > available);
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(bar);
+    document.fonts.addEventListener('loadingdone', measure);
+    return () => {
+      observer.disconnect();
+      document.fonts.removeEventListener('loadingdone', measure);
+    };
+  }, [panels]);
   const [addOpen, setAddOpen] = useState(false);
   const [draggedPanel, setDraggedPanel] = useState<DockPanelId | null>(null);
   const [dropTarget, setDropTarget] = useState<DockPanelId | 'empty' | null>(null);
@@ -6947,8 +7048,8 @@ function DockTabs({ side, panels, active, onActivate, onDropPanel, onHidePanel, 
     window.addEventListener('keydown', close);
     return () => { window.removeEventListener('pointerdown', close); window.removeEventListener('keydown', close); };
   }, [contextMenu]);
-  const hidden = (['navigation', 'ai', 'agent', 'details', 'develop'] as const).filter((panel) => !panels.includes(panel));
-  return <div className={`dock-tabbar${draggedPanel ? ' is-dragging' : ''}${dropTarget === 'empty' ? ' is-drop-target' : ''}`} onDragOver={(event) => { if (event.dataTransfer.types.includes('application/x-photoallisai-dock-panel')) { event.preventDefault(); setDropTarget('empty'); } }} onDragLeave={(event) => { if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setDropTarget(null); }} onContextMenu={(event) => { if ((event.target as Element).closest('.dock-tab')) event.preventDefault(); }} onDrop={(event) => {
+  const hidden = dockPanelIds.filter((panel) => !panels.includes(panel));
+  return <div ref={tabBar} className={`dock-tabbar${iconOnly ? ' is-icon-only' : ''}${draggedPanel ? ' is-dragging' : ''}${dropTarget === 'empty' ? ' is-drop-target' : ''}`} onDragOver={(event) => { if (event.dataTransfer.types.includes('application/x-photoallisai-dock-panel')) { event.preventDefault(); setDropTarget('empty'); } }} onDragLeave={(event) => { if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setDropTarget(null); }} onContextMenu={(event) => { if ((event.target as Element).closest('.dock-tab')) event.preventDefault(); }} onDrop={(event) => {
     const panel = event.dataTransfer.getData('application/x-photoallisai-dock-panel') as DockPanelId;
     if (panel) { event.preventDefault(); onDropPanel(panel, side, null); }
     setDraggedPanel(null); setDropTarget(null);
@@ -6956,12 +7057,41 @@ function DockTabs({ side, panels, active, onActivate, onDropPanel, onHidePanel, 
     {panels.map((panel) => {
       const { label, icon: Icon } = dockPanelInfo[panel];
       return <div key={panel} className={`dock-tab${panel === active ? ' is-active' : ''}${draggedPanel === panel ? ' is-dragging' : ''}${dropTarget === panel ? ' is-drop-before' : ''}`} draggable onDragStart={(event) => { setDraggedPanel(panel); event.dataTransfer.effectAllowed = 'move'; event.dataTransfer.setData('application/x-photoallisai-dock-panel', panel); }} onDragEnd={() => { setDraggedPanel(null); setDropTarget(null); }} onDragOver={(event) => { if (event.dataTransfer.types.includes('application/x-photoallisai-dock-panel')) { event.preventDefault(); event.stopPropagation(); setDropTarget(panel); } }} onDrop={(event) => { const dragged = event.dataTransfer.getData('application/x-photoallisai-dock-panel') as DockPanelId; if (dragged) { event.preventDefault(); event.stopPropagation(); onDropPanel(dragged, side, panel); } setDraggedPanel(null); setDropTarget(null); }} onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); setContextMenu({ panel, x: event.clientX, y: event.clientY }); }}>
-        <button type="button" className="dock-tab-main" aria-pressed={panel === active} onClick={() => onActivate(panel)}><Icon size={13} /><span>{label}</span></button>
+        <button type="button" className="dock-tab-main" title={label} aria-label={label} aria-pressed={panel === active} onClick={() => onActivate(panel)}><Icon size={13} /><span>{label}</span></button>
       </div>;
     })}
     <div className="dock-tab-add-wrap"><button className="dock-tab-add" type="button" title="添加面板" aria-label="添加面板" aria-expanded={addOpen} onClick={() => setAddOpen((value) => !value)}><Plus size={13} /></button>{addOpen && <div className="dock-tab-add-menu" role="menu">{hidden.map((panel) => { const { label, icon: Icon } = dockPanelInfo[panel]; return <button key={panel} role="menuitem" type="button" onClick={() => { onAddPanel(panel, side); setAddOpen(false); }}><Icon size={13} />{label}</button>; })}</div>}</div>
     {contextMenu && <div className="dock-context-menu" role="menu" style={{ left: Math.min(contextMenu.x, Math.max(8, window.innerWidth - 168)), top: Math.min(contextMenu.y, Math.max(8, window.innerHeight - 48)) }} onPointerDown={(event) => event.stopPropagation()}><button type="button" role="menuitem" onClick={() => { onHidePanel(contextMenu.panel); setContextMenu(null); }}>关闭“{dockPanelInfo[contextMenu.panel].label}”</button></div>}
   </div>;
+}
+
+function VideoProjectStorageSettings(): React.JSX.Element {
+  const [directory, setDirectory] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState('');
+  useEffect(() => {
+    void window.desktopApi.getVideoProjectDirectory().then(setDirectory).catch((error: unknown) => setNotice(String(error)));
+  }, []);
+  const move = async () => {
+    setBusy(true);
+    setNotice('');
+    try {
+      const result = await window.desktopApi.chooseVideoProjectDirectory();
+      if (!result) return;
+      setDirectory(result.path);
+      if (result.path !== directory) setNotice(result.cleanupPending ? '已切换目录，旧目录仍有副本。' : '视频工程已迁移');
+    } catch (error) {
+      setNotice(String(error).replace(/^Error invoking remote method .*?: (?:Error: )?/u, ''));
+    } finally { setBusy(false); }
+  };
+  return <section className="settings-section" aria-label="视频工程目录">
+    <div className="settings-heading"><div><h2>视频工程目录</h2><p>工程自动保存到这里。更换目录时，工程、配乐、LUT 和受管成片会一起迁移。</p></div></div>
+    {directory && <code className="project-directory-path">{directory}</code>}
+    <div className="cache-actions">
+      <button className="secondary-action" type="button" disabled={busy || !directory} onClick={() => void move()}>更换工程目录</button>
+      <span role="status">{busy ? '正在选择或迁移工程目录…' : notice}</span>
+    </div>
+  </section>;
 }
 
 function SettingsPage({ onExportPresetsChange, settingsSection, onSettingsSectionChange }: {
@@ -7383,6 +7513,7 @@ function SettingsPage({ onExportPresetsChange, settingsSection, onSettingsSectio
         </section>
         </>}
         {settingsSection === 'storage' && <>
+        <VideoProjectStorageSettings />
         <section className="settings-section storage-section">
           <div className="settings-heading"><div><h2>生成结果存储</h2></div></div>
           <div className="storage-options" aria-label="生成结果存储策略">
@@ -8626,7 +8757,46 @@ export function App(): React.JSX.Element {
     return () => window.removeEventListener('keydown', handleConfigurableShortcut, true);
   }, [shortcutMap.clearSelection]);
   const [viewerPhoto, setViewerPhoto] = useState<Photo | null>(null);
-  const [editorAsset, setEditorAsset] = useState<Photo | null>(null);
+  const [clipDock, setClipDock] = useState<HTMLDivElement | null>(null);
+  const [artworkDock, setArtworkDock] = useState<HTMLDivElement | null>(null);
+  const sourceProjectRequest = useRef(0);
+  const [editorProject, setEditorProject] = useState<VideoProject | null>(null);
+  const noteEditorSaved = useCallback((project: VideoProject) => {
+    setEditorProject((current) => current?.id === project.id && project.revision > current.revision ? project : current);
+  }, []);
+  const [videoProjects, setVideoProjects] = useState<VideoProject[]>([]);
+  const [videoProjectKind, setVideoProjectKind] = useState<VideoProject['kind']>('manual');
+  const [filmRequirement, setFilmRequirement] = useState('');
+  const [filmProgress, setFilmProgress] = useState<AutoFilmProgress>({ active: false, text: '' });
+  const [renderingFilms, setRenderingFilms] = useState<Set<string>>(() => new Set());
+  const filmStarting = useRef(false);
+  const refreshVideoProjects = useCallback(async () => {
+    setVideoProjects(await window.desktopApi.listVideoProjects());
+  }, []);
+  useEffect(() => {
+    if (activeTab !== 'auto-films' && activeTab !== 'video-projects') return;
+    void refreshVideoProjects().catch((error: unknown) => setFilmProgress((current) => ({ ...current, error: String(error) })));
+  }, [activeTab, refreshVideoProjects]);
+  useEffect(() => {
+    void window.desktopApi.getAutoFilmProgress().then(setFilmProgress).catch(() => undefined);
+  }, []);
+  useEffect(() => {
+    if (!filmProgress.active && !filmProgress.externalPending) return;
+    let current = true;
+    let reading = false;
+    const timer = window.setInterval(() => {
+      if (reading) return;
+      reading = true;
+      void window.desktopApi.getAutoFilmProgress().then(async (progress) => {
+        if (current) setFilmProgress(progress);
+        if (current && ((filmProgress.active && !progress.active) || (filmProgress.externalPending && !progress.externalPending)
+          || (progress.active && (activeTab === 'auto-films' || activeTab === 'video-projects')))) await refreshVideoProjects();
+      }).catch((error: unknown) => {
+        if (current) setFilmProgress({ active: false, text: '', error: String(error) });
+      }).finally(() => { reading = false; });
+    }, 1000);
+    return () => { current = false; window.clearInterval(timer); };
+  }, [filmProgress.active, filmProgress.externalPending, activeTab, refreshVideoProjects]);
   const viewerPhotoRef = useRef<Photo | null>(null);
   viewerPhotoRef.current = viewerPhoto;
   const [developedView, setDevelopedView] = useState<{ assetId: string; view: DevelopView } | null>(null);
@@ -8751,12 +8921,12 @@ export function App(): React.JSX.Element {
   }, []);
   const [savedSelection] = useState(() => {
     try {
-      const value = JSON.parse(localStorage.getItem(CATALOG_SELECTION_KEY) ?? '{}') as { scope?: string; ids?: unknown; anchorId?: unknown; focusId?: unknown };
+      const value = JSON.parse(localStorage.getItem(CATALOG_SELECTION_KEY) ?? '{}') as { scope?: string; ids?: unknown; anchorId?: unknown; focusId?: unknown; automatic?: unknown };
       return { scope: value.scope ?? '', ids: Array.isArray(value.ids) ? value.ids.filter((id): id is string => typeof id === 'string').slice(0, 5_000) : [],
-        anchorId: typeof value.anchorId === 'string' ? value.anchorId : null, focusId: typeof value.focusId === 'string' ? value.focusId : null };
-    } catch { return { scope: '', ids: [] as string[], anchorId: null, focusId: null }; }
+        anchorId: typeof value.anchorId === 'string' ? value.anchorId : null, focusId: typeof value.focusId === 'string' ? value.focusId : null, automatic: value.automatic === true };
+    } catch { return { scope: '', ids: [] as string[], anchorId: null, focusId: null, automatic: false }; }
   });
-  const [sharedSelection, setSharedSelection] = useState<SelectionState>({ selectedIds: new Set(), anchorId: null, focusId: null });
+  const [sharedSelection, setSharedSelection] = useState<CatalogSelection>({ selectedIds: new Set(), anchorId: null, focusId: null });
   const selectionScopeRef = useRef<string | null>(null);
   const [workflowAssetIds, setWorkflowAssetIds] = useState<string[]>(() => loadWorkflowDraft().workflowAssetIds);
   const [workflowAssetMeta, setWorkflowAssetMeta] = useState<Record<string, WorkflowAssetMeta>>(() => loadWorkflowDraft().workflowAssetMeta);
@@ -8937,19 +9107,30 @@ export function App(): React.JSX.Element {
     let active = true;
     void window.desktopApi.getWorkspaceSession().then(async (session) => {
       if (!active) return;
-      let editor: Photo | null = null;
+      let project: VideoProject | null = null;
       if (session.openTabs.includes('video-editor')) {
+        const projectId = window.localStorage.getItem('photoallisai.video-editor.active-project');
+        if (projectId) {
+          const projects = await window.desktopApi.listVideoProjects().catch(() => []);
+          project = projects.find((item) => item.id === projectId) ?? null;
+        }
         const assetId = window.localStorage.getItem('photoallisai.video-editor.active-asset');
-        if (assetId) {
-          const page = await window.desktopApi.listCatalogAssetPage({ assetIds: [assetId], limit: 1 }).catch(() => null);
-          const asset = page?.items[0];
-          if (asset && mediaTypeForFormat(asset.format) === 'video') editor = mapCatalogAssets([asset])[0] ?? null;
+        if (!project && !projectId && assetId) {
+          project = await openSourceVideoProject(assetId).catch((error: unknown) => {
+            if (active) setNavigationNotice(String(error));
+            return null;
+          });
+          if (active && project) {
+            window.localStorage.setItem('photoallisai.video-editor.active-project', project.id);
+            window.localStorage.removeItem('photoallisai.video-editor.active-asset');
+          }
         }
       }
       if (!active) return;
-      setEditorAsset(editor);
-      setOpenTabs(editor ? session.openTabs : session.openTabs.filter((tab) => tab !== 'video-editor'));
-      setActiveTab(!editor && session.activeTab === 'video-editor' ? 'library' : session.activeTab);
+      setEditorProject(project);
+      if (project) setVideoProjectKind(project.kind);
+      setOpenTabs(project ? session.openTabs : session.openTabs.filter((tab) => tab !== 'video-editor'));
+      setActiveTab(!project && session.activeTab === 'video-editor' ? 'library' : session.activeTab);
       setSelectedFolderId(session.library.selectedFolderId);
       setSelectedFolderIds(session.library.selectedFolderIds.length ? session.library.selectedFolderIds : session.library.selectedFolderId ? [session.library.selectedFolderId] : []);
       setSelectedAlbumId(session.library.selectedAlbumId);
@@ -8974,11 +9155,14 @@ export function App(): React.JSX.Element {
       activeTab,
       library: { selectedFolderId, selectedFolderIds, selectedAlbumId, selectedSmartCollection, selectedTagId, selectedAssetId, favoriteOnly, sortBy, ...(sortDirection ? { sortDirection } : {}), searchQuery: searchDraft.trim() }
     };
-    const timeout = window.setTimeout(() => {
-      void window.desktopApi.saveWorkspaceSession(session).catch(() => undefined);
-    }, 400);
+    const saveSession = () => { void window.desktopApi.saveWorkspaceSession(session).catch(() => undefined); };
+    if (activeTab === 'video-editor' && editorProject) {
+      saveSession();
+      return;
+    }
+    const timeout = window.setTimeout(saveSession, 400);
     return () => window.clearTimeout(timeout);
-  }, [activeTab, favoriteOnly, openTabs, searchDraft, selectedAlbumId, selectedAssetId, selectedFolderId, selectedFolderIds, selectedSmartCollection, selectedTagId, sessionReady, sortBy, sortDirection]);
+  }, [activeTab, editorProject, favoriteOnly, openTabs, searchDraft, selectedAlbumId, selectedAssetId, selectedFolderId, selectedFolderIds, selectedSmartCollection, selectedTagId, sessionReady, sortBy, sortDirection]);
 
   const refreshCatalog = useCallback(async function refresh(
     folderId: string | null = selectedFolderId, preserveLoaded = false, refreshNavigation = true, preparedPage?: CatalogAssetPage, external = false
@@ -9056,7 +9240,7 @@ export function App(): React.JSX.Element {
           const resolveSelection = (id: string | null) => id === null ? null : representatives.get(id) ?? id;
           setSelectedAssetId(resolveSelection);
           setSharedSelection((current) => ({
-            selectedIds: new Set([...current.selectedIds].map((id) => representatives.get(id) ?? id)),
+            ...current, selectedIds: new Set([...current.selectedIds].map((id) => representatives.get(id) ?? id)),
             anchorId: resolveSelection(current.anchorId), focusId: resolveSelection(current.focusId)
           }));
         }
@@ -9403,19 +9587,92 @@ export function App(): React.JSX.Element {
     setActiveTab(tab);
   }, [setActiveTab]);
 
+  const openVideoProject = useCallback((project: VideoProject, panel: 'edit' | 'artwork' = 'edit') => {
+    if (videoExportBusyRef.current) return;
+    setEditorProject(project);
+    setVideoProjectKind(project.kind);
+    setViewerPhoto(null);
+    window.localStorage.removeItem('photoallisai.video-editor.active-asset');
+    window.localStorage.setItem('photoallisai.video-editor.active-project', project.id);
+    openWorkspaceTab('video-editor');
+    const side = dockGroups.left.includes(panel) ? 'left' : 'right';
+    setDockGroups((current) => ({
+      ...current, [side]: current[side].includes(panel) ? current[side] : [...current[side], panel],
+      [side === 'left' ? 'activeLeft' : 'activeRight']: panel
+    }));
+    setPanelVisibility((current) => ({ ...current, [side]: true }));
+  }, [dockGroups.left, dockGroups.right, openWorkspaceTab]);
+
+  const editSourceVideo = useCallback(async (photo: Photo, panel?: 'edit' | 'artwork') => {
+    if (videoExportBusyRef.current || photo.temporary || mediaTypeForFormat(photo.format) !== 'video') return;
+    const request = ++sourceProjectRequest.current;
+    try {
+      const project = await openSourceVideoProject(photo.id);
+      if (request === sourceProjectRequest.current) await latestVideoProject(project).then((latest) => {
+        if (request === sourceProjectRequest.current) openVideoProject(latest, panel);
+      });
+    } catch (error) {
+      if (request === sourceProjectRequest.current) setNavigationNotice(String(error));
+    }
+  }, [openVideoProject, setNavigationNotice]);
+
+  const editVideoProject = (project: VideoProject) => {
+    void latestVideoProject(project).then(openVideoProject).catch((error: unknown) => {
+      setFilmProgress((current) => ({ ...current, error: String(error) }));
+    });
+  };
+
+  const createVideoProject = async (title: string) => {
+    openVideoProject(await window.desktopApi.createVideoProject({ title }));
+    await refreshVideoProjects();
+  };
+
+  const deleteVideoProject = async (project: VideoProject) => {
+    await latestVideoProject(project);
+    if (!await window.desktopApi.deleteVideoProject(project.id)) return;
+    if (editorProject?.id === project.id) {
+      setEditorProject(null);
+      window.localStorage.removeItem('photoallisai.video-editor.active-project');
+    }
+    await refreshVideoProjects();
+  };
+
+  const renderVideoProject = async (project: VideoProject) => {
+    setRenderingFilms((current) => new Set([...current, project.id]));
+    try {
+      await latestVideoProject(project);
+      await window.desktopApi.renderAutoFilm(project.id);
+    } finally {
+      setRenderingFilms((current) => new Set([...current].filter((id) => id !== project.id)));
+      await refreshVideoProjects();
+    }
+  };
+
+  const filmSelection = catalogDataScope === selectionScope && !sharedSelection.automatic ? sharedSelection.selectedIds : new Set<string>();
+  const startFolderFilm = (external = false) => {
+    if ((!selectedFolderId && !filmSelection.size) || isDemo || filmStarting.current || filmProgress.active || videoExportBusyRef.current) return;
+    filmStarting.current = true;
+    setFilmProgress({ active: true, text: external ? '正在准备外部剪辑指令' : '正在准备自动成片' });
+    if (!external) openWorkspaceTab('auto-films');
+    const input = { ...(selectedFolderId ? { folderId: selectedFolderId } : {}),
+      ...(filmSelection.size ? { assetIds: [...filmSelection] } : {}), requirement: filmRequirement };
+    const start = external ? window.desktopApi.copyAutoFilmHandoff(input) : window.desktopApi.startAutoFilms(input);
+    void start
+      .then(() => window.desktopApi.getAutoFilmProgress()).then(setFilmProgress)
+      .catch((error: unknown) => setFilmProgress({ active: false, text: '', error: String(error) }))
+      .finally(() => { filmStarting.current = false; });
+  };
+
   useEffect(() => {
     const openEditor = (event: Event) => {
       if (videoExportBusyRef.current) return;
       const photo = viewerPhotoRef.current;
       if (!photo || photo.id !== (event as CustomEvent<string>).detail || photo.temporary) return;
-      setEditorAsset(photo);
-      window.localStorage.setItem('photoallisai.video-editor.active-asset', photo.id);
-      setViewerPhoto(null);
-      openWorkspaceTab('video-editor');
+      void editSourceVideo(photo);
     };
     window.addEventListener('photoallisai:edit-video', openEditor);
     return () => window.removeEventListener('photoallisai:edit-video', openEditor);
-  }, [openWorkspaceTab]);
+  }, [editSourceVideo]);
 
   const reorderWorkspaceTabs = useCallback((source: WorkspaceTab, targetIndex: number) => {
     if (videoExportBusyRef.current) return;
@@ -9440,7 +9697,12 @@ export function App(): React.JSX.Element {
       return remove(current) ?? { kind: 'leaf', tab: 'library' };
     });
     if (tab === 'settings') setSettingsSection('models');
-    if (tab === 'video-editor') { setEditorAsset(null); window.localStorage.removeItem('photoallisai.video-editor.active-asset'); }
+    if (tab === 'video-editor') {
+      sourceProjectRequest.current++;
+      setEditorProject(null);
+      window.localStorage.removeItem('photoallisai.video-editor.active-asset');
+      window.localStorage.removeItem('photoallisai.video-editor.active-project');
+    }
   }, [setActiveTab]);
 
   useEffect(() => {
@@ -9716,7 +9978,7 @@ export function App(): React.JSX.Element {
     const visibleIds = new Set(availablePhotos.map((photo) => photo.id));
     setSharedSelection((current) => {
       const restored = scopeChanged && savedSelection.scope === selectionScope;
-      const base = restored ? { selectedIds: new Set(savedSelection.ids), anchorId: savedSelection.anchorId, focusId: savedSelection.focusId }
+      const base: CatalogSelection = restored ? { selectedIds: new Set(savedSelection.ids), anchorId: savedSelection.anchorId, focusId: savedSelection.focusId, automatic: savedSelection.automatic }
         : scopeChanged ? { selectedIds: new Set<string>(), anchorId: null, focusId: null } : current;
       const pending = nextCursor !== null && (!scopeChanged || restored);
       const retained = [...base.selectedIds].filter((id) => visibleIds.has(id) || pending);
@@ -9725,13 +9987,14 @@ export function App(): React.JSX.Element {
         : base.focusId && (visibleIds.has(base.focusId) || pending) ? base.focusId : retained.at(-1) ?? availablePhotos[0]?.id ?? null;
       if (!scopeChanged && retained.length === current.selectedIds.size && current.focusId === preferred) return current;
       const selectedIds = new Set(retained.length > 0 ? retained : preferred ? [preferred] : []);
-      return { selectedIds, anchorId: selectedIds.has(base.anchorId ?? '') ? base.anchorId : preferred, focusId: preferred };
+      return { selectedIds, anchorId: selectedIds.has(base.anchorId ?? '') ? base.anchorId : preferred, focusId: preferred,
+        automatic: base.automatic === true || (retained.length === 0 && selectedIds.size > 0) };
     });
   }, [availablePhotos, catalogReady, catalogDataScope, nextCursor, savedSelection, selectedAssetId, selectionScope]);
   useEffect(() => {
     if (!catalogReady || catalogDataScope !== selectionScope || selectionScopeRef.current !== selectionScope) return;
     const save = () => {
-      try { localStorage.setItem(CATALOG_SELECTION_KEY, JSON.stringify({ scope: selectionScope, ids: [...sharedSelection.selectedIds].slice(0, 5_000), anchorId: sharedSelection.anchorId, focusId: sharedSelection.focusId })); }
+      try { localStorage.setItem(CATALOG_SELECTION_KEY, JSON.stringify({ scope: selectionScope, ids: [...sharedSelection.selectedIds].slice(0, 5_000), anchorId: sharedSelection.anchorId, focusId: sharedSelection.focusId, automatic: sharedSelection.automatic })); }
       catch { /* restricted storage */ }
     };
     const timeout = window.setTimeout(save, 250);
@@ -9867,6 +10130,7 @@ export function App(): React.JSX.Element {
     onOpenDevelop: openDevelopDock,
     onOpenDevelopPresets: openDevelopPresets,
     developView: developViewFor(viewerPhoto),
+    artworkDock: viewerPhoto ? artworkDock : null,
     onNavigateViewerBoundary: navigateViewerBoundary,
     availablePhotos: relationPhotos ?? availablePhotos,
     relationGroups,
@@ -10094,7 +10358,7 @@ export function App(): React.JSX.Element {
   const navigationPanel = <Sidebar folders={catalogFolders} albums={catalogAlbums} smartCollections={catalogSmartCollections} totalCount={catalogTotal} selectedFolderId={selectedFolderId} selectedFolderIds={selectedFolderIds} selectedAlbumId={selectedAlbumId} selectedSmartCollection={selectedSmartCollection} allPhotosSelected={!selectedFolderId && !selectedAlbumId && !selectedSmartCollection && !selectedTagId && !favoriteOnly && !searchDraft.trim() && photoFilters.mediaType === 'all' && !photoFilters.minimumRating && photoFilters.flags.length === 0 && photoFilters.colors.length === 0} tags={catalogTags} selectedTagId={selectedTagId} navigationLoading={navigationLoading} onFolderNavigationRead={readSidebarFolders} onSelectFolder={workspaceProps.onSelectFolder} onSelectFolders={workspaceProps.onSelectFolders} onSelectAlbum={workspaceProps.onSelectAlbum} onSelectSmartCollection={workspaceProps.onSelectSmartCollection} onSmartCollectionChanged={updateSmartCollection} onSelectAllPhotos={() => { workspaceProps.onSelectFolder(null); setSelectedTagId(null); setFavoriteOnly(false); setSearchDraft(''); setSearchQuery(''); setPhotoFilters((current) => ({ ...current, mediaType: 'all', minimumRating: null, flags: [], colors: [] })); }} onRefreshAlbums={refreshCatalog} onFolderChanged={(folder, previousId) => setCatalogFolders((current) => [...current.filter((item) => item.id !== folder.id && item.id !== previousId), folder])} onImportFolders={importFolders} onRelinkFolder={relinkFolder} onSynchronizeFolder={synchronizeFolder} onSyncXmp={syncFolderXmp} onStartSmartAnalysis={(text) => workspaceProps.onStartSmartAnalysis?.(text)} onRevealFolder={revealFolder} onUnregisterFolder={unregisterFromNavigation} onTrashFolders={trashFoldersFromNavigation} onMoveFolder={moveFolder} onDropAssets={dropAssetsFromNavigation} onImportExternalMedia={async (paths, folderId) => importExternalMedia(paths, folderId)} onSelectTag={setSelectedTagId} isDemo={isDemo} />;
   const selectDockPanel = (side: 'left' | 'right', panel: DockPanelId) => {
     activateDockPanel(side, panel);
-    if (panel === 'develop' && activeTab === 'library' && !viewerPhoto && !quickPhoto && !isDemo
+    if ((panel === 'develop' || panel === 'artwork') && activeTab === 'library' && !viewerPhoto && !quickPhoto && !isDemo
       && globalFocusPhoto && canDevelopPhoto(globalFocusPhoto)) {
       void openViewer(globalFocusPhoto.id);
     }
@@ -10110,7 +10374,24 @@ export function App(): React.JSX.Element {
     return index >= 0 && canDevelopPhoto(photos[index + 1] ?? photo) ? photos[index + 1]?.id : undefined;
   };
 
+  const filmComposer = {
+    folder: !isDemo && selectedFolderId ? catalogFolders.find((folder) => folder.id === selectedFolderId)?.name ?? '当前文件夹' : undefined,
+    selectionCount: isDemo ? 0 : filmSelection.size, requirement: filmRequirement, setRequirement: setFilmRequirement, progress: filmProgress, start: () => startFolderFilm(), handoff: () => startFolderFilm(true)
+  };
+  const containsVideoEditor = (node: WorkspaceLayoutNode): boolean => node.kind === 'leaf'
+    ? node.tab === 'video-editor' : containsVideoEditor(node.first) || containsVideoEditor(node.second);
   const renderDockPanel = (panel: DockPanelId) => {
+    if (panel === 'edit' || panel === 'artwork') {
+      const videoOpen = editorProject && containsVideoEditor(workspaceLayout) && !viewerPhoto && !quickPhoto;
+      const photoOpen = viewerPhoto && !quickPhoto && canDevelopPhoto(viewerPhoto) && !isDemo;
+      if (panel === 'artwork' && (photoOpen || videoOpen)) {
+        return <div key={photoOpen ? 'photo-artwork-dock' : 'video-artwork-dock'} className="clip-dock-mount" ref={setArtworkDock} />;
+      }
+      if (panel === 'edit' && videoOpen) return <div key="active-clip-dock" className="clip-dock-mount" ref={setClipDock} />;
+      return <div key="inactive-clip-dock" className="dock-empty">{globalFocusPhoto && !isDemo && !globalFocusPhoto.temporary && mediaTypeForFormat(globalFocusPhoto.format) === 'video'
+        ? <button type="button" className="secondary-action compact" onClick={() => void editSourceVideo(globalFocusPhoto, panel)}>编辑所选视频</button>
+        : panel === 'artwork' ? '打开照片或视频工程添加素材' : '打开视频工程开始剪辑'}</div>;
+    }
     if (panel === 'develop') return globalFocusPhoto && (globalFocusPhoto.temporary || !isDemo) && canDevelopPhoto(globalFocusPhoto)
       ? <PhotoDevelop assetId={globalFocusPhoto.id}
           requestedTool={developToolRequest?.assetId === globalFocusPhoto.id ? developToolRequest.tool : undefined} onToolOpened={clearDevelopToolRequest}
@@ -10130,10 +10411,20 @@ export function App(): React.JSX.Element {
     if (panel === 'navigation') return navigationPanel;
     if (panel === 'agent') return <AgentDockPanel selectedIds={contextSelectedIds} photos={contextPhotos} launchRequest={agentLaunchRequest} onOpenResult={(result, results, assetIds) => { void openViewer(result.assetId, assetIds, { resultId: result.id, results }); }} onOpenAsset={(assetId, assetIds) => { void openViewer(assetId, assetIds); }} onClose={() => hideDockPanel('agent')} onCollapse={() => setPanelVisibility((current) => ({ ...current, [dockGroups.left.includes('agent') ? 'left' : 'right']: false }))} onMove={() => moveDockPanel('agent', 'right', 'details')} />;
     if (panel === 'details') return (catalogReady || viewerPhoto || quickPhoto) && globalFocusPhoto ? <GlobalDetailsPanel photo={globalFocusPhoto} displayedFile={viewerPhoto && viewerDisplayedFile && (viewerDisplayedFile.kind === 'result' ? viewerDisplayedFile.result.assetId === viewerPhoto.id : viewerDisplayedFile.photo.id === viewerPhoto.id || viewerPhoto.workflow?.members.some((member) => member.asset.id === viewerDisplayedFile.photo.id)) ? viewerDisplayedFile : undefined} /> : null;
-    return <GlobalAiPanel onOpenBatch={() => openWorkspaceTab('batch')} photo={globalFocusPhoto} selectedIds={contextSelectedIds} isDemo={isDemo} workspaceTab={activeTab} onOpenTemplates={() => openWorkspaceTab('templates')} onAddAssetsToWorkflow={addAssetsToWorkflow} onAddAssetsAsReferences={addAssetsAsReferences} currentWorkflowItemId={currentWorkflowItemId && (workflowAssetIds.includes(currentWorkflowItemId) || workflowPromptItems.some((item) => item.id === currentWorkflowItemId)) ? currentWorkflowItemId : null} referenceNotice={referenceNotice} workflowAssetIds={workflowAssetIds} tasks={globalTasks} workflowRules={workflowRules} onWorkflowRulesChange={setWorkflowRules} workflowTemplateId={workflowTemplateId} onWorkflowTemplateChange={setWorkflowTemplateId} />;
+    return <div className="ai-dock-with-films"><div className="video-ai-dock"><FilmComposer {...filmComposer} open={() => openWorkspaceTab('auto-films')} /></div><GlobalAiPanel onOpenBatch={() => openWorkspaceTab('batch')} photo={globalFocusPhoto} selectedIds={contextSelectedIds}
+      selectionIncludesVideo={contextPhotos.some((photo) => contextSelectedIds.has(photo.id) && mediaTypeForFormat(photo.format) === 'video')}
+      isDemo={isDemo} workspaceTab={activeTab} onOpenTemplates={() => openWorkspaceTab('templates')} onAddAssetsToWorkflow={addAssetsToWorkflow} onAddAssetsAsReferences={addAssetsAsReferences} currentWorkflowItemId={currentWorkflowItemId && (workflowAssetIds.includes(currentWorkflowItemId) || workflowPromptItems.some((item) => item.id === currentWorkflowItemId)) ? currentWorkflowItemId : null} referenceNotice={referenceNotice} workflowAssetIds={workflowAssetIds} tasks={globalTasks} workflowRules={workflowRules} onWorkflowRulesChange={setWorkflowRules} workflowTemplateId={workflowTemplateId} onWorkflowTemplateChange={setWorkflowTemplateId} /></div>;
   };
   const renderWorkspaceTab = (tab: WorkspaceTab): React.ReactNode => {
-    if (tab === 'video-editor') return <VideoEditor key={editorAsset?.id ?? 'empty'} initialAsset={editorAsset} onClose={() => setActiveTab('library')} onExportStateChange={setVideoExportState} />;
+    if (tab === 'video-editor') return editorProject
+      ? <VideoEditor key={editorProject.id} project={editorProject} clipDock={!viewerPhoto && !quickPhoto ? clipDock : null}
+          artworkDock={!viewerPhoto && !quickPhoto ? artworkDock : null} onSaved={noteEditorSaved}
+          onClose={() => openWorkspaceTab('video-projects')} onExportStateChange={setVideoExportState} />
+      : <main className="video-editor-empty"><Clapperboard size={26} /><h2>没有正在编辑的工程</h2>
+          <button className="secondary-action" type="button" onClick={() => openWorkspaceTab('video-projects')}>返回项目</button></main>;
+    if (tab === 'video-projects' || tab === 'auto-films') return <FilmWorkspace key={tab} page={tab} projects={videoProjects}
+      kind={videoProjectKind} setKind={setVideoProjectKind} composer={filmComposer} openProject={editVideoProject} createProject={createVideoProject} deleteProject={deleteVideoProject}
+      renderProject={renderVideoProject} rendering={renderingFilms} />;
     if (tab === 'library') return !catalogReady
       ? <main className="workspace-loading" role="status"><LoaderCircle size={14} className="loading-spinner" /><span>正在读取图库</span></main>
       : catalogLoadError ? <main className="workspace-loading" role="alert"><span>图库读取失败：{catalogLoadError}</span><button type="button" className="primary-action compact" onClick={() => void refreshCatalog()}>重试</button></main>

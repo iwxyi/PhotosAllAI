@@ -36,6 +36,26 @@ test('opens the video editor from the viewer and lays out appended clips on the 
     await expect(page.getByRole('main', { name: '视频编辑' })).toBeVisible();
     await expect(page.locator('.video-editor-clip')).toHaveCount(1);
     await expect(page.locator('.video-editor-frame video')).toHaveJSProperty('readyState', 4);
+    const sourceProject = (await page.evaluate(() => window.desktopApi.listVideoProjects()))[0]!;
+    expect(sourceProject).toMatchObject({ title: 'first.mp4', kind: 'manual', sourceAssetId: expect.any(String), id: expect.stringMatching(/^[a-f0-9-]{36}$/) });
+    await expect(page.getByRole('button', { name: '保存为工程' })).toHaveCount(0);
+    const name = page.getByRole('textbox', { name: '工程名称' });
+    const nameEditIcon = page.locator('.film-editor-name svg');
+    await expect(name).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
+    await expect(nameEditIcon).toHaveCSS('opacity', '0');
+    await name.hover();
+    await expect(nameEditIcon).toHaveCSS('opacity', '1');
+    await name.fill('已重命名的剪辑');
+    await name.press('Enter');
+    await expect(page.locator('.video-editor-save-status')).toHaveText('已保存');
+    await expect(page.locator('.video-editor-save-status')).toHaveText('');
+    await page.getByRole('button', { name: '关闭视频编辑标签页' }).click();
+    await page.locator('.catalog-card').filter({ hasText: 'first.mp4' }).dblclick();
+    await page.getByRole('button', { name: '编辑视频', exact: true }).click();
+    await expect(page.getByRole('textbox', { name: '工程名称' })).toHaveValue('已重命名的剪辑');
+    expect((await page.evaluate(() => window.desktopApi.listVideoProjects())).map(({ id }) => id)).toEqual([sourceProject.id]);
+    await expect(page.locator('.video-editor-frame video')).toHaveJSProperty('readyState', 4);
+
     await test.step('keeps playback running during new export while protecting edits and closing', async () => {
       const releaseDialog = 'releaseVideoEditorTestDialog';
       const started = app.waitForEvent('console', { predicate: (message) => message.text() === 'video-editor test export is pending' });
@@ -52,6 +72,7 @@ test('opens the video editor from the viewer and lays out appended clips on the 
       const video = page.locator('.video-editor-frame video');
       await video.evaluate((element) => { (element as HTMLVideoElement).playbackRate = .25; });
       await page.getByRole('button', { name: '播放', exact: true }).click();
+      await expect(video).toHaveJSProperty('paused', false);
       await page.getByRole('button', { name: '导出', exact: true }).click();
       await started;
       const closeTab = page.getByRole('button', { name: '关闭视频编辑标签页' });
@@ -207,12 +228,8 @@ test('opens the video editor from the viewer and lays out appended clips on the 
     await page.getByRole('button', { name: '适配整段时间线' }).click();
     await expect(page.locator('.video-editor-time-scale').getByText('00:01.0', { exact: true })).toBeVisible();
     await expect(page.getByRole('button', { name: '时间线吸附' })).toHaveAttribute('aria-pressed', 'true');
-    const mediaControlOrder = await page.evaluate(() => {
-      const snap = document.querySelector('[aria-label="时间线吸附"]')!;
-      const media = document.querySelector('.video-editor-timeline-view-tools [aria-label="图库素材"]')!;
-      return { sameGroup: snap.parentElement === media.parentElement, followsSnap: Boolean(snap.compareDocumentPosition(media) & Node.DOCUMENT_POSITION_FOLLOWING) };
-    });
-    expect(mediaControlOrder).toEqual({ sameGroup: true, followsSnap: true });
+    await expect(page.locator('.dock-tabbar').getByRole('button', { name: '剪辑', exact: true })).toBeVisible();
+    await expect(page.getByRole('main', { name: '视频编辑' }).getByRole('complementary', { name: '剪辑' })).toHaveCount(0);
     await page.getByRole('button', { name: '时间线吸附' }).click();
     await expect(page.getByRole('button', { name: '时间线吸附' })).toHaveAttribute('aria-pressed', 'false');
     await page.getByRole('button', { name: '时间线吸附' }).click();
@@ -293,9 +310,18 @@ test('opens the video editor from the viewer and lays out appended clips on the 
     await page.mouse.move(scaleHandle.x + scaleHandle.width / 2 + 30, scaleHandle.y + scaleHandle.height / 2 + 30, { steps: 6 });
     await page.mouse.up();
     await expect.poll(() => page.locator('.video-editor-content').evaluate((content) => content.getBoundingClientRect().width)).toBeGreaterThan(contentBeforeScale.width);
-    await page.getByRole('button', { name: '图库素材' }).click();
-    await expect(page.getByRole('complementary', { name: '图库素材' })).toBeVisible();
-    await page.locator('.video-editor-media-item').filter({ hasText: 'still.png' }).dragTo(page.locator('.video-editor-timeline'));
+    await expect(page.getByRole('complementary', { name: '剪辑' })).toBeVisible();
+    const files = await page.evaluate(async () => (await window.desktopApi.listCatalogAssetPage({ limit: 20 })).items);
+    const dropAsset = async (fileName: string) => {
+      const asset = files.find((item) => item.fileName === fileName);
+      expect(asset).toBeDefined();
+      await page.locator('.video-editor-timeline').evaluate((timeline, id) => {
+        const dataTransfer = new DataTransfer();
+        dataTransfer.setData('application/x-photoallisai-assets', JSON.stringify([id]));
+        timeline.dispatchEvent(new DragEvent('drop', { dataTransfer, bubbles: true, cancelable: true }));
+      }, asset!.id);
+    };
+    await dropAsset('still.png');
     await expect(page.locator('.video-editor-clip[data-kind="image"]')).toHaveCount(1);
     await expect(page.locator('.video-editor-still')).toBeVisible();
     await expect(page.locator('.video-editor-clip[data-kind="image"] .video-editor-clip-duration')).toHaveText('00:03.0');
@@ -312,20 +338,7 @@ test('opens the video editor from the viewer and lays out appended clips on the 
     await page.getByRole('button', { name: '撤销', exact: true }).click();
     await page.getByRole('button', { name: '撤销', exact: true }).click();
     await expect(page.locator('.video-editor-clip[data-kind="image"]')).toHaveCount(0);
-    await page.locator('.video-editor-media-item').filter({ hasText: 'second.mp4' }).click({ button: 'right' });
-    const galleryMenu = page.getByRole('menu', { name: '图库素材操作' });
-    const appendFromMenu = galleryMenu.getByRole('menuitem', { name: '追加到时间轴' });
-    await expect(appendFromMenu).toBeFocused();
-    await page.keyboard.press('ArrowDown');
-    await expect(galleryMenu.getByRole('menuitem', { name: '复制文件名' })).toBeFocused();
-    await page.keyboard.press('Escape');
-    await expect(page.getByRole('menu', { name: '图库素材操作' })).toHaveCount(0);
-    await page.locator('.video-editor-media-item').filter({ hasText: 'second.mp4' }).click({ button: 'right' });
-    await page.getByRole('menu', { name: '图库素材操作' }).getByRole('menuitem', { name: '追加到时间轴' }).click();
-    await expect(page.locator('.video-editor-clip')).toHaveCount(3);
-    await page.getByRole('button', { name: '撤销', exact: true }).click();
-    await expect(page.locator('.video-editor-clip')).toHaveCount(2);
-    await page.locator('.video-editor-media-item').filter({ hasText: 'second.mp4' }).dragTo(page.locator('.video-editor-timeline'));
+    await dropAsset('second.mp4');
     await expect(page.locator('.video-editor-clip')).toHaveCount(3);
     await page.getByRole('button', { name: '适配整段时间线' }).click();
     const widths = await page.locator('.video-editor-clip').evaluateAll((items) => items.map((item) => item.getBoundingClientRect().width));
@@ -395,7 +408,7 @@ test('opens the video editor from the viewer and lays out appended clips on the 
     await expect(page.locator('.video-editor-clip')).toHaveCount(3);
     await page.getByRole('button', { name: '撤销', exact: true }).click();
     await expect(page.locator('.video-editor-ruler-playhead')).toBeVisible();
-    for (let index = 0; index < 10; index += 1) await page.keyboard.press('-');
+    for (let index = 0; index < 16; index += 1) await page.keyboard.press('-');
     await expect.poll(() => page.locator('.video-editor-clip').first().evaluate((item) => item.getBoundingClientRect().width)).toBeLessThanOrEqual(45);
     await expect(page.locator('.video-editor-clip-delete')).toHaveCount(0);
     await page.locator('.video-editor-clip').first().click({ button: 'right', position: { x: 14, y: 40 } });
@@ -432,6 +445,48 @@ test('opens the video editor from the viewer and lays out appended clips on the 
     await page.mouse.up();
     await expect.poll(() => timeline.evaluate((element) => element.getBoundingClientRect().height)).toBeGreaterThan(initialTimelineHeight + 30);
     await expect.poll(() => page.evaluate(() => Number(localStorage.getItem('photoallisai.video-edit.timeline-height')))).toBeGreaterThan(.34);
+    await page.locator('[data-workspace-tab="video-editor"]').evaluate((pane) => {
+      const dataTransfer = new DataTransfer();
+      dataTransfer.setData('application/x-photoallisai-workspace-tab', 'library');
+      const bounds = pane.getBoundingClientRect();
+      pane.dispatchEvent(new DragEvent('drop', { dataTransfer, clientX: bounds.left + 8, clientY: bounds.top + bounds.height / 2, bubbles: true, cancelable: true }));
+    });
+    const gallery = page.locator('[data-workspace-tab="library"]');
+    await expect(gallery).toBeVisible();
+    const secondVideo = gallery.locator('.catalog-card').filter({ hasText: 'second.mp4' });
+    // Playwright cannot carry an AppKit drag. Exercise the gallery's native handoff
+    // and deliver the same file payload to the visible timeline.
+    await secondVideo.click();
+    await app.evaluate(({ BrowserWindow }) => {
+      const contents = BrowserWindow.getAllWindows()[0]!.webContents;
+      const startDrag = contents.startDrag;
+      contents.startDrag = () => { contents.startDrag = startDrag; };
+    });
+    const filesFromGallery = await secondVideo.evaluate((card) => new Promise<string[]>((resolve) => {
+      const unsubscribe = window.desktopApi.onDisplayedFilesDrag((_id, paths) => { unsubscribe(); resolve(paths); });
+      card.dispatchEvent(new DragEvent('dragstart', { dataTransfer: new DataTransfer(), bubbles: true, cancelable: true }));
+    }));
+    expect(filesFromGallery.map((file) => path.basename(file))).toEqual(['second.mp4']);
+    await page.evaluate(() => {
+      const input = document.createElement('input');
+      input.id = 'test-gallery-drop';
+      input.type = 'file';
+      input.hidden = true;
+      document.body.append(input);
+    });
+    const fileInput = page.locator('#test-gallery-drop');
+    await fileInput.setInputFiles(filesFromGallery);
+    const transfer = await fileInput.evaluateHandle((input) => {
+      const dataTransfer = new DataTransfer();
+      for (const file of (input as HTMLInputElement).files ?? []) dataTransfer.items.add(file);
+      return dataTransfer;
+    });
+    await timeline.dispatchEvent('dragover', { dataTransfer: transfer });
+    await expect(timeline).toHaveClass(/is-drop-target/);
+    await timeline.dispatchEvent('drop', { dataTransfer: transfer });
+    await expect(page.locator('.video-editor-clip')).toHaveCount(4);
+    await transfer.dispose();
+
   } finally {
     await app.close();
     await rm(directory, { recursive: true, force: true });

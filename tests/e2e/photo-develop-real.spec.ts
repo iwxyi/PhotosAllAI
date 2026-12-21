@@ -323,7 +323,7 @@ test('develops a real catalog RAW pair and exports a full-resolution edit', asyn
     const editedRaw = await preview.getAttribute('src');
     await viewer.locator('.canvas-wrap').press('Backslash');
     await expect(preview).toHaveAttribute('src', rawDefault!);
-    await page.locator('.dock-tab-main').getByText('详情', { exact: true }).click();
+    await page.locator('.dock-tabbar').getByRole('button', { name: '详情', exact: true }).click();
     await expect(editor).toBeHidden();
     await expect(viewer).toBeVisible();
     await expect(sourceLabel).toHaveText('RAW');

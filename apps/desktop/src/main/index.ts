@@ -1,3 +1,9 @@
+import { readFilmVideo } from './auto-film-media';
+import { videoHighlightEditSchema } from '@photoallisai/contracts';
+import { AutoFilms } from './auto-films';
+import { ExternalFilms } from './external-films';
+import { VideoProjects, videoProjectId } from './video-projects';
+import { autoFilmInputSchema, mediaTypeForFormat, saveVideoProjectSchema, videoProjectTimelineSchema } from '@photoallisai/contracts';
 import { preparePhotoDevelopBackground, registerPhotoDevelop } from './photo-develop';
 import { CatalogImportLocks } from './catalog-import-locks';
 import { measureCatalogSync } from './catalog-sync-measurement';
@@ -56,6 +62,7 @@ import {
   exportPresetSchema,
   imageCacheStatsSchema,
   pruneImageCacheInputSchema,
+  editAnalysisTextInputSchema,
   listAnalysisInputSchema,
   listCatalogAssetsInputSchema,
   listTaskPageInputSchema,
@@ -218,6 +225,9 @@ let exportPresets: ExportPresetService;
 let fileOperations: FileOperationService;
 let taskRunner: TaskRunner;
 let agentRuntime: AgentRuntime;
+let videoProjects: VideoProjects;
+let autoFilms: AutoFilms;
+let externalFilms: ExternalFilms;
 let agentMcp: AgentMcpServer;
 let workspace: WorkspaceService;
 let appSettings: AppSettingsService;
@@ -236,13 +246,14 @@ let shutdownFinished = false;
 const videoExportWindows = new Set<number>();
 let videoExportCloseNoticeOpen = false;
 
-function showVideoExportCloseNotice(): void {
+function showVideoExportCloseNotice(movingProjects = false): void {
   if (videoExportCloseNoticeOpen) return;
   videoExportCloseNoticeOpen = true;
   void dialog.showMessageBox({
-    type: 'info', title: '正在导出视频', message: '请等视频导出完成后再关闭。',
-    detail: '正在写入视频。导出完成或失败后，可以正常关闭窗口或退出应用。',
-    buttons: ['继续导出'], noLink: true,
+    type: 'info', title: movingProjects ? '正在迁移视频工程' : '正在导出视频',
+    message: movingProjects ? '请等工程迁移完成后再关闭。' : '请等视频导出完成后再关闭。',
+    detail: movingProjects ? '迁移完成后可以关闭窗口或退出应用。' : '正在写入视频。导出完成或失败后，可以正常关闭窗口或退出应用。',
+    buttons: [movingProjects ? '继续迁移' : '继续导出'], noLink: true,
   }).catch((error) => console.error('[video export] close notice failed', error)).finally(() => { videoExportCloseNoticeOpen = false; });
 }
 let mainWindow: BrowserWindow | null = null;
@@ -931,7 +942,7 @@ function registerIpc(databasePath: string): void {
       destination = selected.filePath.toLowerCase().endsWith(`.${outputExtension}`) ? selected.filePath : `${selected.filePath}.${outputExtension}`;
       if (edit.segments.some((segment) => catalog.resolveAssetFile(segment.assetId)?.path === destination)) throw new Error('导出位置不能覆盖来源视频');
     }
-    const exportResult = await exportVideoEdit(edit, (id) => catalog.resolveAssetFile(id)?.path ?? null, destination);
+    const exportResult = await exportVideoEdit(edit, (id) => catalog.resolveAssetFile(id)?.path ?? null, destination, videoProjects.resource);
     await catalog.synchronizeExportedFiles([destination], (file, info) => catalogWatcher.noteIndexedExport(file, info));
     if (edit.mode === 'replace') await imageCache.clearAssets([edit.segments[0]!.assetId]);
     const updated = edit.mode === 'replace' ? catalog.listAssetPage({ assetIds: [edit.segments[0]!.assetId], limit: 1 }).items : undefined;
@@ -943,10 +954,86 @@ function registerIpc(databasePath: string): void {
   };
   ipcMain.handle('video.edit.export.v1', async (event, input: unknown) => {
     const senderId = event.sender.id;
-    if (shuttingDown || videoExportWindows.has(senderId)) throw new Error('当前无法开始新的视频导出');
+    if (shuttingDown || videoProjects.moving || videoExportWindows.has(senderId)) throw new Error('当前无法开始新的视频导出');
     videoExportWindows.add(senderId);
     try { return await runVideoExport(event, input); }
     finally { videoExportWindows.delete(senderId); }
+  });
+  ipcMain.handle('video.projects.list', () => videoProjects.list());
+  ipcMain.handle('video.projects.directory', () => videoProjects.directory);
+  ipcMain.handle('video.projects.choose-directory', async (event) => {
+    const choice = await dialog.showOpenDialog(BrowserWindow.fromWebContents(event.sender)!, {
+      title: '选择视频工程目录', defaultPath: videoProjects.directory, properties: ['openDirectory', 'createDirectory']
+    });
+    if (choice.canceled || !choice.filePaths[0]) return null;
+    if (shuttingDown || videoExportWindows.size || autoFilms.progress.active || videoProjects.rendering.size) {
+      throw new Error('请等待视频导出或自动成片完成后再迁移工程');
+    }
+    return videoProjects.moveDirectory(choice.filePaths[0]);
+  });
+  ipcMain.handle('video.projects.open-source', async (_event, input: unknown) => {
+    const { assetId, draft } = z.object({ assetId: z.string().min(1), draft: videoProjectTimelineSchema.optional() }).parse(input);
+    await videoProjects.ready();
+    const existing = videoProjects.findSource(assetId);
+    if (existing) return existing;
+    const source = catalog.resolveAssetFile(assetId);
+    if (!source || mediaTypeForFormat(extname(source.path)) !== 'video') throw new Error('找不到原视频');
+    const timeline = draft ?? {
+      ratio: 'original' as const,
+      clips: [{ key: randomUUID(), assetId, start: 0, end: (await readFilmVideo(source.path)).duration, crop: { x: 0, y: 0, width: 1, height: 1 } }]
+    };
+    await videoProjects.ready();
+    if (shuttingDown) throw new Error('应用正在退出');
+    return videoProjects.findSource(assetId) ?? videoProjects.create(source.fileName.slice(0, 100), timeline, undefined, assetId);
+  });
+  ipcMain.handle('video.projects.create', async (_event, input: unknown) => {
+    await videoProjects.ready();
+    const { title, timeline } = z.object({ title: z.string().trim().min(1).max(100), timeline: videoProjectTimelineSchema.optional() }).parse(input);
+    return videoProjects.create(title, timeline);
+  });
+  ipcMain.handle('video.projects.save', async (_event, input: unknown) => {
+    await videoProjects.ready();
+    return videoProjects.save(saveVideoProjectSchema.parse(input));
+  });
+  ipcMain.handle('video.projects.delete', async (event, input: unknown) => {
+    const id = videoProjectId.parse(input);
+    const project = videoProjects.get(id);
+    const answer = await dialog.showMessageBox(BrowserWindow.fromWebContents(event.sender)!, {
+      type: 'warning', message: `删除工程「${project.title}」？`, detail: '工程时间线将被移除，原素材和已渲染的视频文件保留。',
+      buttons: ['取消', '删除工程'], defaultId: 0, cancelId: 0, noLink: true
+    });
+    if (answer.response !== 1) return false;
+    await videoProjects.ready();
+    videoProjects.delete(id);
+    return true;
+  });
+  ipcMain.handle('video.projects.render', async (_event, input: unknown) => {
+    await videoProjects.ready();
+    if (shuttingDown) throw new Error('应用正在退出');
+    return videoProjects.render(videoProjectId.parse(input));
+  });
+  ipcMain.handle('video.projects.auto-start', (_event, input: unknown) => {
+    if (shuttingDown) throw new Error('应用正在退出');
+    autoFilms.start(autoFilmInputSchema.parse(input));
+  });
+  ipcMain.handle('video.projects.auto-handoff', async (_event, input: unknown) => {
+    if (shuttingDown) throw new Error('应用正在退出');
+    clipboard.writeText(await externalFilms.handoff(autoFilmInputSchema.parse(input)));
+  });
+  ipcMain.handle('video.projects.auto-progress', () => ({ ...autoFilms.progress, externalPending: externalFilms.pending }));
+  ipcMain.handle('video.projects.resource', async (_event, input: unknown) => {
+    const kind = z.enum(['lut', 'music']).parse(input);
+    const selected = await dialog.showOpenDialog({
+      title: kind === 'lut' ? '为当前片段选择 LUT' : '选择项目配乐',
+      properties: ['openFile'],
+      filters: kind === 'lut' ? [{ name: '3D LUT', extensions: ['cube'] }]
+        : [{ name: '音频', extensions: ['mp3', 'm4a', 'wav', 'ogg', 'aac'] }]
+    });
+    const file = selected.filePaths[0];
+    if (selected.canceled || !file) return null;
+    if (kind === 'lut' && (await stat(file)).size > 25 * 1024 * 1024) throw new Error('LUT 文件过大');
+    await videoProjects.ready();
+    return videoProjects.importResource(kind, file, basename(file));
   });
   ipcMain.handle('video.edit.restore.v1', async (_event, input: unknown) => {
     const parsed = videoEditRestoreInputSchema.parse(input);
@@ -1728,6 +1815,19 @@ function registerIpc(databasePath: string): void {
     if (!/^[0-9a-f-]{36}$/iu.test(templateId)) throw new Error('INVALID_TEMPLATE_ID');
     templates.archive(templateId);
   });
+  ipcMain.handle('video.highlights.list', (_event, input: unknown) => {
+    return analysis.listVideoHighlights(z.string().min(1).parse(input));
+  });
+  ipcMain.handle('video.highlights.edit', async (_event, input: unknown) => {
+    const edit = videoHighlightEditSchema.parse(input);
+    const asset = catalog.resolveAssetFile(edit.assetId);
+    if (!asset || identifyMediaFormat(asset.path)?.kind !== 'video') throw new Error('找不到已入库的原视频');
+    const duration = edit.action === 'remove' ? undefined : (await readFilmVideo(asset.path)).duration;
+    return analysis.editVideoHighlight(edit, duration);
+  });
+  ipcMain.handle('analysis.text.edit.v1', (_event, input: unknown) => {
+    return analysis.editText(editAnalysisTextInputSchema.parse(input));
+  });
   ipcMain.handle('analysis.list.v1', (_event, input: unknown) => {
     const { assetId } = listAnalysisInputSchema.parse(input);
     return analysis.list(assetId);
@@ -1950,9 +2050,9 @@ function createWindow(): BrowserWindow {
     }
   });
   window.on('close', (event) => {
-    if (videoExportWindows.has(window.webContents.id)) {
+    if (videoExportWindows.has(window.webContents.id) || videoProjects?.moving) {
       event.preventDefault();
-      showVideoExportCloseNotice();
+      showVideoExportCloseNotice(videoProjects?.moving);
       return;
     }
     closing = true;
@@ -2136,6 +2236,13 @@ app.whenReady().then(async () => {
   analysis = new AnalysisService(databasePath, providers, imageCache, async () => (await appSettings.get()).locale, (assetId) => {
     const asset = catalog.resolveAssetFile(assetId);
     return asset ? `${asset.modifiedAt}:${asset.sizeBytes}` : undefined;
+  }, (assetId) => {
+    const path = catalog.resolveAssetFile(assetId)?.path;
+    return path && identifyMediaFormat(path)?.kind === 'video' ? path : undefined;
+  }, (assetId) => {
+    for (const window of BrowserWindow.getAllWindows()) {
+      if (!window.webContents.isDestroyed()) window.webContents.send('video.analysis.changed', assetId);
+    }
   });
   let countRefresh = Promise.resolve();
   generation = new GenerationService(
@@ -2218,6 +2325,10 @@ app.whenReady().then(async () => {
   }, new AgentProcessor({ catalog: { listAssets: catalog.listAssets.bind(catalog), updateMetadata: catalog.updateMetadata.bind(catalog), updateTags: catalog.updateTags.bind(catalog), removeFromCatalog: (input) => fileOperations.removeFromCatalog(input) }, files: { move: (input) => fileOperations.move(input) }, generation, providers }));
   enterStartupStage('初始化 Agent');
   const agentVision = new AgentVision(providers, imageCache, generation);
+  videoProjects = new VideoProjects(join(libraryDirectory, 'video-projects'), (id) => catalog.resolveAssetFile(id)?.path ?? null,
+    join(app.getPath('userData'), 'settings', 'video-project-directory'));
+  autoFilms = new AutoFilms(catalog, videoProjects, agentVision, analysis);
+  externalFilms = new ExternalFilms(autoFilms);
   localImages = new LocalImageAnalysis(imageCache);
   catalogGrouping = new CatalogGroupingService(join(libraryDirectory, 'grouping-cache.sqlite'),
     (input) => fileWorkflows.page({ ...input, mergeRawPairs: !input.assetIds }),
@@ -2403,15 +2514,24 @@ app.whenReady().then(async () => {
     if (shuttingDown) return new Response('Shutting down', { status: 503 });
     try {
       const url = new URL(request.url);
-      if (url.host !== 'temporary' && url.host !== 'asset') return new Response('Not found', { status: 404 });
+      if (!['temporary', 'asset', 'project', 'poster', 'music'].includes(url.host)) return new Response('Not found', { status: 404 });
       const assetId = url.pathname.slice(1);
       if (!/^[0-9a-f-]{20,40}$/i.test(assetId)) return new Response('Invalid asset', { status: 400 });
-      const source = url.host === 'asset' ? catalog.resolveAssetFile(assetId)?.path ?? null : imageFiles.resolve(assetId);
-      if (!source || identifyMediaFormat(source)?.kind !== 'video') return new Response('Not found', { status: 404 });
+      const isProjectMedia = ['project', 'poster', 'music'].includes(url.host);
+      if (isProjectMedia && !videoProjectId.safeParse(assetId).success) return new Response('Invalid project media', { status: 400 });
+      let source: string | null;
+      try {
+        source = url.host === 'asset' ? catalog.resolveAssetFile(assetId)?.path ?? null
+          : url.host === 'temporary' ? imageFiles.resolve(assetId)
+            : url.host === 'music' ? videoProjects.resource('music', assetId) : videoProjects.outputFile(assetId, url.host === 'poster');
+      } catch { return new Response('Not found', { status: 404 }); }
+      if (!source || (!isProjectMedia && identifyMediaFormat(source)?.kind !== 'video')) return new Response('Not found', { status: 404 });
       let size: number;
       try { size = statSync(source).size; } catch { return new Response('Not found', { status: 404 }); }
       const extension = extname(source).toLowerCase();
-      const contentType = extension === '.mov' ? 'video/quicktime' : extension === '.webm' ? 'video/webm' : extension === '.m4v' ? 'video/x-m4v' : 'video/mp4';
+      const contentTypes: Record<string, string> = { '.mov': 'video/quicktime', '.webm': 'video/webm', '.m4v': 'video/x-m4v',
+        '.jpg': 'image/jpeg', '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4', '.wav': 'audio/wav', '.ogg': 'audio/ogg', '.aac': 'audio/aac' };
+      const contentType = contentTypes[extension] ?? 'video/mp4';
       const headers = new Headers({ 'Accept-Ranges': 'bytes', 'Content-Type': contentType });
       const range = request.headers.get('range');
       if (range) {
@@ -2478,8 +2598,8 @@ app.on('before-quit', (event) => {
   if (shutdownFinished || !hasLock) return;
   event.preventDefault();
   if (shutdownStarted) return;
-  if (videoExportWindows.size) {
-    showVideoExportCloseNotice();
+  if (videoExportWindows.size || autoFilms?.progress.active || videoProjects?.moving || videoProjects?.rendering.size) {
+    showVideoExportCloseNotice(videoProjects?.moving);
     return;
   }
   shutdownStarted = true;
@@ -2512,6 +2632,7 @@ app.on('before-quit', (event) => {
         ...(taskRunner ? [taskRunner.stop()] : []),
         ...(agentRuntime ? [agentRuntime.stop()] : []),
         ...(agentMcp ? [agentMcp.stop()] : []),
+        ...(externalFilms ? [externalFilms.stop()] : []),
         ...(contentHashPass ? [contentHashPass] : [])
       ], 9_000);
       traceCrash(`services-stop-${result}`);

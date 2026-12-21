@@ -1,13 +1,20 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDownToLine, ArrowLeft, ArrowLeftToLine, ArrowRight, ArrowRightToLine, ArrowUpToLine, Check, ChevronDown, Copy, Crop, Film, LoaderCircle, Magnet, Move, Pause, Play, Redo2, Scan, Scissors, Trash2, Undo2, Volume2, VolumeX } from 'lucide-react';
-import type { CatalogAssetCursor, VideoEditInput } from '@photoallisai/contracts';
+import { ArtworkCanvas, ArtworkPanel, type ArtworkTool } from './artwork-editor';
+import type { ArtworkLayer } from '@photoallisai/contracts';
+import { createPortal } from 'react-dom';
+import { persistVideoProject } from './film-workspace';
+import { videoClipTiming, videoOutputToSource, videoPlaybackRateAt, videoProjectTimelineSchema, videoSourceToOutput, videoSpeedMaximum, videoSpeedMinimum } from '@photoallisai/contracts';
+import type { VideoProject, VideoProjectTimeline } from '@photoallisai/contracts';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { ArrowDownToLine, ArrowLeft, ArrowLeftToLine, ArrowRight, ArrowRightToLine, ArrowUpToLine, Check, ChevronDown, Copy, Crop, LoaderCircle, Magnet, Move, Pause, Pencil, Play, Redo2, Scan, Scissors, Trash2, Undo2, Volume2, VolumeX } from 'lucide-react';
+import type { VideoEditInput } from '@photoallisai/contracts';
 import { mediaTypeForFormat, videoEditInputSchema } from '@photoallisai/contracts';
-import { ASSET_DRAG_TYPE, droppedAssetIds, hasAssetDrag } from './asset-drag-session';
+import { droppedAssetIds, hasAssetDrag } from './asset-drag-session';
 
 type VideoAsset = { id: string; fileName: string; format: string; modifiedAt?: number; sizeBytes?: number; thumbnailUrl?: string; previewUrl?: string };
 type CropArea = VideoEditInput['segments'][number]['crop'];
 type Transform = { scale: number; x: number; y: number };
-type Clip = { key: string; assetId: string; kind?: 'image' | 'video' | undefined; start: number; end: number; crop: CropArea; transform: Transform };
+type Clip = VideoProjectTimeline['clips'][number] & { transform: Transform };
+type Music = VideoProjectTimeline['music'];
 type EditSnapshot = { clips: Clip[]; ratio: string };
 type MediaInfo = { duration: number; width: number; height: number };
 const fullCrop: CropArea = { x: 0, y: 0, width: 1, height: 1 };
@@ -51,13 +58,14 @@ function readVideoMuted(): boolean {
   try { return localStorage.getItem(videoMutedKey) === 'true'; } catch { return false; }
 }
 
-function readDraft(id: string): { clips: Clip[]; ratio: string } | null {
+export async function openSourceVideoProject(assetId: string): Promise<VideoProject> {
+  let draft: VideoProjectTimeline | undefined;
   try {
-    const stored = JSON.parse(localStorage.getItem(draftKey(id)) ?? 'null') as { clips?: Clip[]; ratio?: string } | null;
-    const parsed = videoEditInputSchema.safeParse({ mode: 'new', segments: stored?.clips });
-    if (!parsed.success || !stored?.clips?.every((clip) => typeof clip.key === 'string' && clip.key.length > 0)) return null;
-    return { clips: parsed.data.segments.map((clip, index) => ({ ...clip, ...(clip.kind ? { kind: clip.kind } : {}), key: stored.clips![index]!.key, transform: clip.transform ?? defaultTransform })), ratio: canvasRatios.some((item) => item.value === stored.ratio) ? stored.ratio! : 'original' };
-  } catch { return null; }
+    draft = videoProjectTimelineSchema.safeParse(JSON.parse(localStorage.getItem(draftKey(assetId)) ?? 'null')).data;
+  } catch { /* The source can still start a new project. */ }
+  const project = await window.desktopApi.openSourceVideoProject({ assetId, ...(draft ? { draft } : {}) });
+  try { localStorage.removeItem(draftKey(assetId)); } catch { /* The project is already saved. */ }
+  return project;
 }
 
 function cropToAspect(info: MediaInfo, desiredAspect: number): CropArea {
@@ -67,8 +75,8 @@ function cropToAspect(info: MediaInfo, desiredAspect: number): CropArea {
   return { x: (1 - width) / 2, y: (1 - height) / 2, width, height };
 }
 
-function timelineClipWidth(clip: Clip, pixelsPerSecond: number): number {
-  return Math.max(28, (clip.end - clip.start) * pixelsPerSecond);
+function timelineClipWidth(duration: number, pixelsPerSecond: number): number {
+  return Math.max(28, duration * pixelsPerSecond);
 }
 
 function nearestSnap(value: number, candidates: number[], threshold: number): number {
@@ -79,27 +87,33 @@ function nearestSnap(value: number, candidates: number[], threshold: number): nu
   return closest?.value ?? value;
 }
 
-export function VideoEditor({ initialAsset, onClose, onExportStateChange }: {
-  initialAsset: VideoAsset | null; onClose: () => void; onExportStateChange: (busy: boolean) => void;
+export function VideoEditor({ project, clipDock, artworkDock, onSaved, onClose, onExportStateChange }: {
+  project: VideoProject; clipDock: HTMLElement | null; artworkDock: HTMLElement | null; onSaved: (project: VideoProject) => void;
+  onClose: () => void; onExportStateChange: (busy: boolean) => void;
 }): React.JSX.Element {
-  const [assets, setAssets] = useState<VideoAsset[]>(() => initialAsset ? [initialAsset] : []);
-  const [showMediaBin, setShowMediaBin] = useState(false);
-  const [mediaQuery, setMediaQuery] = useState('');
-  const [mediaAssets, setMediaAssets] = useState<VideoAsset[]>([]);
-  const [mediaCursor, setMediaCursor] = useState<CatalogAssetCursor | null>(null);
-  const [loadingMedia, setLoadingMedia] = useState(false);
-  const mediaRequest = useRef(0);
+  const [assets, setAssets] = useState<VideoAsset[]>([]);
+  const [editingSection, setEditingSection] = useState<'adjust' | 'transition' | 'audio'>('adjust');
+  const [artworkTool, setArtworkTool] = useState<ArtworkTool>('text');
+  const [selectedArtworkId, setSelectedArtworkId] = useState<string | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const [thumbnails, setThumbnails] = useState<Record<string, { signature: string; frames: string[] }>>({});
   const [trimVisual, setTrimVisual] = useState<{ key: string; start: number; end: number; sourceStart: number; sourceEnd: number } | null>(null);
   const [thumbnailRefresh, setThumbnailRefresh] = useState(0);
-  const [clips, setClips] = useState<Clip[]>(() => initialAsset ? readDraft(initialAsset.id)?.clips ?? [{ key: crypto.randomUUID(), assetId: initialAsset.id, start: 0, end: 0, crop: fullCrop, transform: defaultTransform }] : []);
+  const [title, setTitle] = useState(project.title);
+  const [saveState, setSaveState] = useState('');
+  const [saveAttempt, setSaveAttempt] = useState(0);
+  const lastSave = useRef(project);
+  const savedDraft = useRef('');
+  const saveRequest = useRef(0);
+  const [music, setMusic] = useState<Music>(() => project.timeline.music);
+  const musicRef = useRef<HTMLAudioElement>(null);
+  const [clips, setClips] = useState<Clip[]>(() => project.timeline.clips.map((clip) => ({ ...clip, transform: clip.transform ?? defaultTransform })));
   const [selectedKey, setSelectedKey] = useState<string | null>(() => clips[0]?.key ?? null);
   const [selectedKeys, setSelectedKeys] = useState<string[]>(() => clips[0] ? [clips[0].key] : []);
   const selectionAnchor = useRef<string | null>(clips[0]?.key ?? null);
   const [marquee, setMarquee] = useState<{ startX: number; currentX: number; top: number; bottom: number } | null>(null);
   const [info, setInfo] = useState<Record<string, MediaInfo>>({});
-  const [ratio, setRatio] = useState(() => initialAsset ? readDraft(initialAsset.id)?.ratio ?? 'original' : 'original');
+  const [ratio, setRatio] = useState<string>(() => project.timeline.ratio);
   const [previewZoom, setPreviewZoom] = useState('fit');
   const [pixelsPerSecond, setPixelsPerSecond] = useState(readTimelineZoom);
   const [timelineHeight, setTimelineHeight] = useState(readTimelineHeight);
@@ -112,7 +126,7 @@ export function VideoEditor({ initialAsset, onClose, onExportStateChange }: {
   const [mode, setMode] = useState<'new' | 'replace'>('new');
   const [encoding, setEncoding] = useState<'h264' | 'ffv1'>('ffv1');
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
-  const [contextMenu, setContextMenu] = useState<{ kind: 'clip'; id: string; x: number; y: number } | { kind: 'asset'; id: string; x: number; y: number } | null>(null);
+  const [contextMenu, setContextMenu] = useState<{ id: string; x: number; y: number } | null>(null);
   const [busy, setBusy] = useState(false);
   const exporting = useRef(false);
   const [message, setMessage] = useState('');
@@ -140,9 +154,9 @@ export function VideoEditor({ initialAsset, onClose, onExportStateChange }: {
   const [timelineViewportWidth, setTimelineViewportWidth] = useState(0);
   const [timelineScrollLeft, setTimelineScrollLeft] = useState(0);
   const selected = clips.find((clip) => clip.key === selectedKey) ?? clips[0];
-  const selectedAsset = assets.find((asset) => asset.id === selected?.assetId) ?? initialAsset;
+  const selectedAsset = assets.find((asset) => asset.id === selected?.assetId);
   const selectedIsImage = selected?.kind === 'image' || Boolean(selectedAsset && mediaTypeForFormat(selectedAsset.format) === 'image');
-  const selectedInfo = info[selected?.assetId ?? initialAsset?.id ?? ''];
+  const selectedInfo = info[selected?.assetId ?? ''];
   const selectedAssetId = selected?.assetId;
   const selectedClipKey = selected?.key;
   const selectedStart = selected?.start;
@@ -180,13 +194,45 @@ export function VideoEditor({ initialAsset, onClose, onExportStateChange }: {
     left: `${-100 * crop.x / crop.width}%`, top: `${-100 * crop.y / crop.height}%`,
   };
   const clipIds = [...new Set(clips.map((clip) => clip.assetId))].join(',');
-  const canReplace = clips.length > 0 && clips.every((clip) => clip.assetId === clips[0]!.assetId)
+  const canReplace = project.kind === 'manual' && clips.length > 0 && clips.every((clip) => clip.assetId === clips[0]!.assetId)
     && ['MP4', 'MOV', 'M4V'].includes((assets.find((asset) => asset.id === clips[0]!.assetId)?.format ?? '').toUpperCase());
 
   useEffect(() => {
-    if (!initialAsset || clips.some((clip) => clip.end <= 0)) return;
-    try { localStorage.setItem(draftKey(initialAsset.id), JSON.stringify({ clips, ratio })); } catch { /* Keep the current editor state. */ }
-  }, [initialAsset, clips, ratio]);
+    if (!canReplace && mode === 'replace') setMode('new');
+  }, [canReplace, mode]);
+
+  useEffect(() => {
+    const projectTitle = title.trim() || lastSave.current.title;
+    const parsed = videoProjectTimelineSchema.safeParse({ clips, ratio, music, mediaAssetIds: project.timeline.mediaAssetIds });
+    if (!parsed.success) return;
+    const timeline = parsed.data;
+    const fingerprint = JSON.stringify([projectTitle, timeline]);
+    if (!savedDraft.current && title === project.title && clips.length === project.timeline.clips.length) {
+      const initial = videoProjectTimelineSchema.parse({
+        ...project.timeline, clips: project.timeline.clips.map((clip) => ({ ...clip, transform: clip.transform ?? defaultTransform }))
+      });
+      savedDraft.current = JSON.stringify([project.title, initial]);
+    }
+    if (savedDraft.current === fingerprint) return;
+    savedDraft.current = fingerprint;
+    const request = ++saveRequest.current;
+    setSaveState('正在保存');
+    void persistVideoProject(lastSave.current, projectTitle, timeline).then((result) => {
+      lastSave.current = result;
+      onSaved(result);
+      if (request === saveRequest.current) setSaveState('已保存');
+    }).catch(() => {
+      if (request !== saveRequest.current) return;
+      savedDraft.current = '';
+      setSaveState('保存失败');
+    });
+  }, [clips, music, project, ratio, title, saveAttempt, onSaved]);
+
+  useEffect(() => {
+    if (saveState !== '已保存') return;
+    const timer = window.setTimeout(() => setSaveState(''), 2000);
+    return () => window.clearTimeout(timer);
+  }, [saveState]);
 
   useEffect(() => {
     try { localStorage.setItem(timelineZoomKey, String(pixelsPerSecond)); } catch { /* Keep the current editor state. */ }
@@ -198,12 +244,49 @@ export function VideoEditor({ initialAsset, onClose, onExportStateChange }: {
 
   useEffect(() => {
     const video = videoRef.current;
-    if (video) { video.volume = volume; video.muted = muted || volume === 0; }
+    if (video) { video.volume = volume * (music?.originalVolume ?? 1); video.muted = muted || volume === 0; }
     try {
       localStorage.setItem(videoVolumeKey, String(volume));
       localStorage.setItem(videoMutedKey, String(muted));
     } catch { /* Keep the current editor state. */ }
-  }, [volume, muted, selectedAssetId]);
+  }, [volume, muted, selectedAssetId, music?.originalVolume]);
+
+  const timings = useMemo(() => clips.map((clip, index) => videoClipTiming(clip, clips[index - 1])), [clips]);
+  const selectedIndex = selected ? clips.findIndex((clip) => clip.key === selected.key) : -1;
+  const selectedTiming = timings[selectedIndex];
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video || !selectedTiming || !selected) return;
+    const start = selected.start;
+    let frame = 0;
+    const update = () => {
+      if (videoRef.current !== video) return;
+      const rate = videoPlaybackRateAt(selectedTiming, video.currentTime - start);
+      if (Math.abs(video.playbackRate - rate) > .001) video.playbackRate = rate;
+      if (playing && selectedTiming.ramp) frame = requestAnimationFrame(update);
+    };
+    update();
+    video.addEventListener('seeked', updateWhenPaused);
+    function updateWhenPaused() {
+      if (!playing) update();
+    }
+    return () => { cancelAnimationFrame(frame); video.removeEventListener('seeked', updateWhenPaused); };
+  }, [playing, selected, selectedAssetId, selectedTiming]);
+
+  const clockInProject = timings.slice(0, Math.max(0, selectedIndex)).reduce((sum, timing) => sum + timing.duration, 0)
+    + (selected && selectedTiming ? videoSourceToOutput(selectedTiming, playhead - selected.start) : 0);
+  useEffect(() => {
+    const audio = musicRef.current;
+    if (!audio || !music) return;
+    audio.volume = music.volume * volume;
+    audio.muted = muted;
+    if (Number.isFinite(audio.duration) && audio.duration > 0) {
+      const seconds = clockInProject % audio.duration;
+      if (Math.abs(audio.currentTime - seconds) > .25) audio.currentTime = seconds;
+    }
+    if (playing) void audio.play().catch(() => undefined);
+    else audio.pause();
+  }, [clockInProject, music, muted, playing, volume]);
 
   const updateClips = (change: (current: Clip[]) => Clip[]) => {
     setHistory((past) => [...past.slice(-29), { clips, ratio }]);
@@ -228,20 +311,6 @@ export function VideoEditor({ initialAsset, onClose, onExportStateChange }: {
     setRedoHistory((past) => past.slice(0, -1));
   };
 
-  const loadMedia = useCallback(async (next: CatalogAssetCursor | null = null) => {
-    const request = ++mediaRequest.current;
-    setLoadingMedia(true);
-    try {
-      const page = await window.desktopApi.listCatalogAssetPage({ mediaType: 'all', query: mediaQuery, limit: 100, ...(next ? { cursor: next } : {}) });
-      if (request !== mediaRequest.current) return;
-      const found = page.items.map((asset): VideoAsset => ({ id: asset.id, fileName: asset.fileName, format: asset.format, modifiedAt: asset.modifiedAt, sizeBytes: asset.sizeBytes, thumbnailUrl: asset.thumbnailUrl, previewUrl: asset.previewUrl }));
-      setMediaAssets((current) => next ? [...current, ...found] : found);
-      setAssets((current) => [...new Map([...current, ...found].map((asset) => [asset.id, asset])).values()]);
-      setMediaCursor(page.nextCursor);
-    } catch { setMessage('无法读取图库媒体'); }
-    finally { if (request === mediaRequest.current) setLoadingMedia(false); }
-  }, [mediaQuery]);
-  useEffect(() => { if (showMediaBin) void loadMedia(); }, [showMediaBin, loadMedia]);
   useEffect(() => {
     if (!exportMenuOpen) return;
     const closeOutside = (event: PointerEvent) => { if (event.target instanceof Node && !exportActionsRef.current?.contains(event.target)) setExportMenuOpen(false); };
@@ -306,7 +375,7 @@ export function VideoEditor({ initialAsset, onClose, onExportStateChange }: {
       if (!frame || !image.width || !image.height) return;
       try {
         context.drawImage(video, 0, 0, canvas.width, canvas.height);
-        editor.querySelectorAll<HTMLElement>('.video-editor-header .video-editor-icon, .video-editor-title, .video-editor-export-actions, .video-editor-preview-controls .video-editor-icon, .video-editor-playback-time, .video-editor-status, .video-editor-preview-controls > select').forEach((control) => {
+        editor.querySelectorAll<HTMLElement>('.video-editor-header .video-editor-icon, .film-editor-name, .video-editor-save-status, .video-editor-export-actions, .video-editor-preview-controls .video-editor-icon, .video-editor-playback-time, .video-editor-status, .video-editor-preview-controls > select').forEach((control) => {
           const bounds = control.getBoundingClientRect();
           const x = bounds.left + bounds.width / 2;
           const y = bounds.top + bounds.height / 2;
@@ -359,11 +428,11 @@ export function VideoEditor({ initialAsset, onClose, onExportStateChange }: {
         let left = 0;
         let elapsed = 0;
         let time = 0;
-        for (const clip of clips) {
-          const width = timelineClipWidth(clip, pixelsPerSecond);
-          if (contentX <= left + width) { time = elapsed + clamp((contentX - left) / width, 0, 1) * (clip.end - clip.start); break; }
+        for (const timing of timings) {
+          const width = timelineClipWidth(timing.duration, pixelsPerSecond);
+          if (contentX <= left + width) { time = elapsed + clamp((contentX - left) / width, 0, 1) * timing.duration; break; }
           left += width + clipGap;
-          elapsed += clip.end - clip.start;
+          elapsed += timing.duration;
           time = elapsed;
         }
         timelineZoomAnchor.current = { time, viewportX };
@@ -379,7 +448,7 @@ export function VideoEditor({ initialAsset, onClose, onExportStateChange }: {
     timeline.addEventListener('wheel', wheel, { passive: false });
     stage.addEventListener('wheel', wheel, { passive: false });
     return () => { timeline.removeEventListener('wheel', wheel); stage.removeEventListener('wheel', wheel); };
-  }, [clips, pixelsPerSecond]);
+  }, [timings, pixelsPerSecond]);
 
   useLayoutEffect(() => {
     const anchor = timelineZoomAnchor.current;
@@ -388,9 +457,8 @@ export function VideoEditor({ initialAsset, onClose, onExportStateChange }: {
     timelineZoomAnchor.current = null;
     let left = 0;
     let elapsed = 0;
-    for (const clip of clips) {
-      const duration = clip.end - clip.start;
-      const width = timelineClipWidth(clip, pixelsPerSecond);
+    for (const { duration } of timings) {
+      const width = timelineClipWidth(duration, pixelsPerSecond);
       if (anchor.time <= elapsed + duration) {
         viewport.scrollLeft = Math.max(0, left + width * clamp((anchor.time - elapsed) / duration, 0, 1) + 14 - anchor.viewportX);
         return;
@@ -398,7 +466,7 @@ export function VideoEditor({ initialAsset, onClose, onExportStateChange }: {
       left += width + clipGap;
       elapsed += duration;
     }
-  }, [pixelsPerSecond]);
+  }, [timings, pixelsPerSecond]);
 
   useLayoutEffect(() => {
     const anchor = previewZoomAnchor.current;
@@ -417,7 +485,11 @@ export function VideoEditor({ initialAsset, onClose, onExportStateChange }: {
     let canceled = false;
     void window.desktopApi.listCatalogAssetPage({ assetIds: ids, limit: Math.min(500, ids.length) }).then((page) => {
       if (canceled) return;
-      const found = page.items.map((asset): VideoAsset => ({ id: asset.id, fileName: asset.fileName, format: asset.format, modifiedAt: asset.modifiedAt, sizeBytes: asset.sizeBytes, thumbnailUrl: asset.thumbnailUrl }));
+      const found = page.items.filter((asset) => !asset.offline).map((asset): VideoAsset => ({
+        id: asset.id, fileName: asset.fileName, format: asset.format, modifiedAt: asset.modifiedAt,
+        sizeBytes: asset.sizeBytes, thumbnailUrl: asset.thumbnailUrl, previewUrl: asset.previewUrl
+      }));
+      if (found.length !== ids.length) setMessage(`${ids.length - found.length} 个工程素材离线或已从图库移除`);
       setAssets((current) => [...new Map([...current, ...found].map((asset) => [asset.id, asset])).values()]);
     }).catch(() => { if (!canceled) setMessage('无法读取视频资料'); });
     return () => { canceled = true; };
@@ -480,7 +552,7 @@ export function VideoEditor({ initialAsset, onClose, onExportStateChange }: {
         canvas.width = Math.max(1, Math.round(canvas.height * probe.videoWidth / probe.videoHeight));
         const context = canvas.getContext('2d');
         if (!context) return;
-        const frameCount = Math.min(24, Math.max(2, Math.ceil(timelineClipWidth(clip, pixelsPerSecond) / canvas.width)));
+        const frameCount = Math.min(24, Math.max(2, Math.ceil(timelineClipWidth(videoClipTiming(clip, clips[clips.indexOf(clip) - 1]).duration, pixelsPerSecond) / canvas.width)));
         for (let index = 0; index < frameCount; index += 1) {
           const at = Math.min(probe.duration - .04, clip.start + (clip.end - clip.start) * (index + .5) / frameCount);
           await new Promise<void>((resolve) => {
@@ -606,8 +678,8 @@ export function VideoEditor({ initialAsset, onClose, onExportStateChange }: {
     if (!selected || !selectedGeometry || playhead <= selected.start + .05 || playhead >= selected.end - .05) return;
     const boundary = snapSourceTime(playhead, selected);
     if (boundary <= selected.start + .05 || boundary >= selected.end - .05) return;
-    const next = { ...selected, key: crypto.randomUUID(), start: boundary };
-    updateClips((current) => current.flatMap((clip) => clip.key === selected.key ? [{ ...clip, end: boundary }, next] : [clip]));
+    const next = { ...selected, key: crypto.randomUUID(), start: boundary, speedChange: 'auto' as const };
+    updateClips((current) => current.flatMap((clip) => clip.key === selected.key ? [{ ...clip, end: boundary, transition: 'cut' }, next] : [clip]));
     setSelectedKey(next.key);
   };
   const snapSourceTime = (value: number, clip: Clip) => snapEnabled
@@ -770,11 +842,11 @@ export function VideoEditor({ initialAsset, onClose, onExportStateChange }: {
     if (!timelineGeometry.length) return;
     const x = clamp(clientX - scale.getBoundingClientRect().left, 0, timelineWidth);
     const currentSegment = timelineGeometry.find((item) => x <= item.left + item.width + clipGap / 2) ?? timelineGeometry.at(-1)!;
-    const outputPosition = currentSegment.timeStart + clamp((x - currentSegment.left) / currentSegment.width, 0, 1) * (currentSegment.clip.end - currentSegment.clip.start);
-    const snapPoints = [...timelineGeometry.flatMap((item) => [item.timeStart, item.timeStart + item.clip.end - item.clip.start]), ...Array.from({ length: Math.floor(totalDuration) + 1 }, (_, index) => index)];
+    const outputPosition = currentSegment.timeStart + clamp((x - currentSegment.left) / currentSegment.width, 0, 1) * currentSegment.timing.duration;
+    const snapPoints = [...timelineGeometry.flatMap((item) => [item.timeStart, item.timeStart + item.timing.duration]), ...Array.from({ length: Math.floor(totalDuration) + 1 }, (_, index) => index)];
     const snappedPosition = snapEnabled ? nearestSnap(outputPosition, snapPoints, 8 / pixelsPerSecond) : outputPosition;
-    const segment = timelineGeometry.find((item) => snappedPosition < item.timeStart + item.clip.end - item.clip.start) ?? timelineGeometry.at(-1)!;
-    const localTime = clamp(snappedPosition - segment.timeStart, 0, segment.clip.end - segment.clip.start);
+    const segment = timelineGeometry.find((item) => snappedPosition < item.timeStart + item.timing.duration) ?? timelineGeometry.at(-1)!;
+    const localTime = videoOutputToSource(segment.timing, snappedPosition - segment.timeStart);
     const time = segment.clip.start + localTime;
     pendingSeekRef.current = { clipKey: segment.clip.key, time };
     setSelectedKey(segment.clip.key);
@@ -907,9 +979,42 @@ export function VideoEditor({ initialAsset, onClose, onExportStateChange }: {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   });
+  const neutral = { brightness: 0, contrast: 1, saturation: 1 };
+  const color = selected?.color ?? neutral;
+  const look = selected?.look ?? 'original';
+  const filmLook = { original: '', soft: 'contrast(.91) brightness(1.025) saturate(.83)', vivid: 'contrast(1.08) saturate(1.30)',
+    mono: 'grayscale(1)', warm: 'sepia(.16) saturate(1.08)' }[look];
+  const selectedSpeed = selected?.speed ?? 1;
+  const fade = Math.min(.25, (selectedTiming?.duration ?? 0) / 3);
+  const localPlayhead = selected && selectedTiming ? videoSourceToOutput(selectedTiming, playhead - selected.start) : 0;
+  const incoming = clips[selectedIndex - 1]?.transition;
+  const outgoing = clips[selectedIndex + 1] ? selected?.transition : undefined;
+  const entering = selected && incoming && incoming !== 'cut' && fade > 0 ? 1 - clamp(localPlayhead / fade, 0, 1) : 0;
+  const leaving = selected && outgoing && outgoing !== 'cut' && fade > 0 ? 1 - clamp(((selectedTiming?.duration ?? 0) - localPlayhead) / fade, 0, 1) : 0;
+  const fadeOpacity = Math.max(entering, leaving);
+  const fadeColor = (entering >= leaving ? incoming : outgoing) === 'fade-white' ? '#fff' : '#000';
+  const previewFilter = `${filmLook} brightness(${1 + color.brightness}) contrast(${color.contrast}) saturate(${color.saturation})`;
+  const editSelected = (change: (clip: Clip) => Clip) => {
+    if (selected) updateClips((current) => current.map((clip) => clip.key === selected.key ? change(clip) : clip));
+  };
+  const editSpeed = (speed: number) => {
+    if (!selected || speed === selectedSpeed || !Number.isFinite(speed) || speed < videoSpeedMinimum || speed > videoSpeedMaximum) return;
+    updateClips((current) => current.map((clip, index) => {
+      if (clip.key === selected.key) return { ...clip, speed, speedChange: clip.speedChange ?? 'auto' };
+      return index === selectedIndex + 1 && clip.kind !== 'image' && !clip.speedChange ? { ...clip, speedChange: 'auto' } : clip;
+    }));
+  };
+  const attachResource = async (kind: 'lut' | 'music') => {
+    try {
+      const resource = await window.desktopApi.importVideoProjectResource(kind);
+      if (!resource) return;
+      if (kind === 'music') setMusic({ ...resource, volume: .25, originalVolume: .8 });
+      else editSelected((clip) => ({ ...clip, lut: resource }));
+    } catch (error) { setMessage(error instanceof Error ? error.message : String(error)); }
+  };
   const exportVideo = async () => {
     if (exporting.current) return;
-    const parsed = videoEditInputSchema.safeParse({ mode, ...(ratio !== 'original' ? { canvasAspect: projectAspect } : {}), ...(automaticNoCanvas && mode === 'new' ? {} : { encoding }), segments: clips.map(({ assetId, kind, start, end, crop, transform }) => ({ assetId, kind, start, end, crop, transform })) });
+    const parsed = videoEditInputSchema.safeParse({ mode, ...(ratio !== 'original' ? { canvasAspect: projectAspect } : {}), ...(automaticNoCanvas && mode === 'new' && !music && !clips.some((clip) => clip.artwork?.length || clip.color || clip.lut || clip.look || (clip.transition && clip.transition !== 'cut') || (clip.speed ?? 1) !== 1) ? {} : { encoding }), segments: clips, music });
     if (!parsed.success) { setMessage('请检查每段视频的起止时间和裁剪区域'); return; }
     exporting.current = true;
     onExportStateChange(true);
@@ -933,7 +1038,6 @@ export function VideoEditor({ initialAsset, onClose, onExportStateChange }: {
         setInfo((current) => { const next = { ...current }; delete next[result.assetId!]; return next; });
         const next: Clip = { key: crypto.randomUUID(), assetId: result.assetId, start: 0, end: 0, crop: fullCrop, transform: defaultTransform };
         setClips([next]); setSelectedKey(next.key); setRatio('original'); setHistory([]); setRedoHistory([]);
-        if (initialAsset) try { localStorage.removeItem(draftKey(initialAsset.id)); } catch { /* Keep current editor state. */ }
       }
     } catch (error) { setMessage(error instanceof Error ? error.message : '导出失败'); }
     finally {
@@ -943,24 +1047,25 @@ export function VideoEditor({ initialAsset, onClose, onExportStateChange }: {
       if (mode === 'replace' && videoRef.current && selectedAsset) videoRef.current.src = sourceUrl(selectedAsset) + `&reload=${Date.now()}`;
     }
   };
-  const totalDuration = useMemo(() => clips.reduce((sum, clip) => sum + Math.max(0, clip.end - clip.start), 0), [clips]);
+  const totalDuration = timings.reduce((sum, timing) => sum + timing.duration, 0);
   const timelineGeometry = useMemo(() => {
     let left = 0;
     let timeStart = 0;
     return clips.map((clip, index) => {
-      const width = timelineClipWidth(clip, pixelsPerSecond);
-      const item = { clip, index, left, width, timeStart };
+      const timing = timings[index]!;
+      const width = timelineClipWidth(timing.duration, pixelsPerSecond);
+      const item = { clip, index, left, width, timeStart, timing };
       left += width + clipGap;
-      timeStart += Math.max(0, clip.end - clip.start);
+      timeStart += timing.duration;
       return item;
     });
-  }, [clips, pixelsPerSecond]);
+  }, [clips, timings, pixelsPerSecond]);
   const timelineWidth = timelineGeometry.length ? timelineGeometry.at(-1)!.left + timelineGeometry.at(-1)!.width : 0;
   const rulerDuration = totalDuration || sourceDuration;
   const timelineContentWidth = Math.max(timelineViewportWidth - 28, totalDuration > 0 ? timelineWidth + 52 : Math.max(600, sourceDuration * pixelsPerSecond));
   const selectedGeometry = timelineGeometry.find((item) => item.clip.key === selected?.key);
   const timelinePlayhead = selectedGeometry
-    ? selectedGeometry.left + selectedGeometry.width * clamp((playhead - selectedGeometry.clip.start) / Math.max(.05, selectedGeometry.clip.end - selectedGeometry.clip.start), 0, 1)
+    ? selectedGeometry.left + selectedGeometry.width * clamp(localPlayhead / Math.max(.001, selectedGeometry.timing.duration), 0, 1)
     : 0;
   const timelinePixelsPerSecond = totalDuration > 0 ? timelineWidth / totalDuration : pixelsPerSecond;
   const tickStep = [.1, .2, .5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1200, 3600].find((step) => step * timelinePixelsPerSecond >= 70) ?? 3600;
@@ -969,15 +1074,15 @@ export function VideoEditor({ initialAsset, onClose, onExportStateChange }: {
   const timeAtTimelineX = (x: number): number => {
     if (!totalDuration || !timelineGeometry.length) return clamp(x / pixelsPerSecond, 0, rulerDuration);
     const segment = timelineGeometry.find((item) => x <= item.left + item.width + clipGap / 2) ?? timelineGeometry.at(-1)!;
-    return segment.timeStart + clamp((x - segment.left) / segment.width, 0, 1) * (segment.clip.end - segment.clip.start);
+    return segment.timeStart + clamp((x - segment.left) / segment.width, 0, 1) * segment.timing.duration;
   };
   const firstVisibleTick = Math.max(0, Math.floor(timeAtTimelineX(Math.max(0, timelineScrollLeft - 80)) / minorTickStep));
   const lastVisibleTick = Math.min(Math.floor(rulerDuration / minorTickStep), Math.ceil(timeAtTimelineX(timelineScrollLeft + timelineViewportWidth + 80) / minorTickStep));
   const timelineTicks = Array.from({ length: Math.max(0, lastVisibleTick - firstVisibleTick + 1) }, (_, index) => {
     const tickIndex = firstVisibleTick + index;
     const outputTime = tickIndex * minorTickStep;
-    const segment = timelineGeometry.find((item) => outputTime < item.timeStart + item.clip.end - item.clip.start) ?? timelineGeometry.at(-1);
-    return { time: outputTime, major: tickIndex % minorTickDivisions === 0, left: totalDuration > 0 && segment ? segment.left + segment.width * clamp((outputTime - segment.timeStart) / Math.max(.05, segment.clip.end - segment.clip.start), 0, 1) : outputTime / Math.max(1, rulerDuration) * timelineContentWidth };
+    const segment = timelineGeometry.find((item) => outputTime < item.timeStart + item.timing.duration) ?? timelineGeometry.at(-1);
+    return { time: outputTime, major: tickIndex % minorTickDivisions === 0, left: totalDuration > 0 && segment ? segment.left + segment.width * clamp((outputTime - segment.timeStart) / Math.max(.001, segment.timing.duration), 0, 1) : outputTime / Math.max(1, rulerDuration) * timelineContentWidth };
   });
   const endLabel = preciseTime(totalDuration);
   useLayoutEffect(() => {
@@ -996,7 +1101,7 @@ export function VideoEditor({ initialAsset, onClose, onExportStateChange }: {
     if (!totalDuration || timelineViewportWidth <= 0) return;
     setPixelsPerSecond(clamp((timelineViewportWidth - clipGap * Math.max(0, clips.length - 1) - 28) / totalDuration, 12, 320));
   };
-  const canCopyOriginal = clips.length === 1 && clips[0]!.start === 0 && selectedInfo
+  const canCopyOriginal = !clips[0]?.artwork?.length && clips.length === 1 && clips[0]!.start === 0 && selectedInfo
     && clips[0]!.end >= selectedInfo.duration - .05 && clips[0]!.crop.x === 0 && clips[0]!.crop.y === 0
     && clips[0]!.crop.width === 1 && clips[0]!.crop.height === 1 && clips[0]!.transform.scale === 1 && clips[0]!.transform.x === 0 && clips[0]!.transform.y === 0 && Math.abs(projectAspect - sourceRatio) < .001 && selectedAsset?.format.toUpperCase() === 'MP4' && mode === 'new' && encoding === 'h264';
   const restoreSource = async () => {
@@ -1012,14 +1117,36 @@ export function VideoEditor({ initialAsset, onClose, onExportStateChange }: {
     finally { setBusy(false); }
   };
 
-  if (!initialAsset) return <main className="video-editor-empty"><Film size={26} /><h2>没有正在编辑的视频</h2><button className="secondary-action" type="button" onClick={onClose}>返回图库</button></main>;
-  return <main className="video-editor-shell" aria-label="视频编辑"><div className={`video-editor${showMediaBin ? ' has-media-bin' : ''}`} inert={busy} style={{ '--video-editor-timeline-height': `${timelineHeight * 100}%` } as React.CSSProperties} onPointerUpCapture={(event) => {
+  const layers = selected?.artwork ?? [];
+  const selectArtwork = (layer: ArtworkLayer) => {
+    setSelectedArtworkId(layer.id);
+    setArtworkTool(layer.kind);
+  };
+  const editArtwork = (layer: ArtworkLayer) => editSelected((clip) => ({
+    ...clip, artwork: clip.artwork?.map((item) => item.id === layer.id ? layer : item)
+  }));
+  const artworkActions = { layers, selectedId: selectedArtworkId, onSelect: selectArtwork, onChange: editArtwork };
+  const addArtwork = (layer: ArtworkLayer) => {
+    setCropMode(false);
+    setTransformMode(false);
+    editSelected((clip) => ({ ...clip, artwork: [...(clip.artwork ?? []), layer] }));
+    selectArtwork(layer);
+  };
+
+  return <main className="video-editor-shell" aria-label="视频编辑"><div className="video-editor" inert={busy} style={{ '--video-editor-timeline-height': `${timelineHeight * 100}%` } as React.CSSProperties} onPointerUpCapture={(event) => {
     const button = event.target instanceof Element ? event.target.closest<HTMLButtonElement>('button') : null;
     if (button?.closest('.video-editor-timeline-toolbar, .video-editor-header, .video-editor-preview-controls')) button.blur();
   }}>
     <header className="video-editor-header">
-      <button className="video-editor-icon" type="button" title="返回图库" aria-label="返回图库" onClick={onClose}><ArrowLeft size={17} /></button>
-      <div className="video-editor-title"><span>{clips.length} 段</span></div>
+      <button className="video-editor-icon" type="button" title="返回项目" aria-label="返回项目" onClick={onClose}><ArrowLeft size={17} /></button>
+      <label className="film-editor-name" title="编辑工程名称">
+        <input aria-label="工程名称" maxLength={100} value={title} onChange={(event) => setTitle(event.target.value)}
+          onBlur={() => { if (!title.trim()) setTitle(lastSave.current.title); }}
+          onKeyDown={(event) => { if (event.key === 'Enter') event.currentTarget.blur(); }} />
+        <Pencil size={13} aria-hidden="true" />
+      </label>
+      {saveState === '保存失败' ? <button type="button" className="secondary-action compact" onClick={() => setSaveAttempt((value) => value + 1)}>重试保存</button>
+        : <small className="video-editor-save-status" role="status">{saveState}</small>}
       <div className="video-editor-toolbar">
         <button className="video-editor-icon" type="button" title="撤销" aria-label="撤销" disabled={!history.length} onClick={undo}><Undo2 size={15} /></button>
         <button className="video-editor-icon" type="button" title="重做" aria-label="重做" disabled={!redoHistory.length} onClick={redo}><Redo2 size={15} /></button>
@@ -1038,11 +1165,79 @@ export function VideoEditor({ initialAsset, onClose, onExportStateChange }: {
         </div>}
       </div>
     </header>
-    {showMediaBin && <aside className="video-editor-media-bin" aria-label="图库素材"><div className="video-editor-media-search"><input aria-label="搜索图库素材" value={mediaQuery} onChange={(event) => setMediaQuery(event.target.value)} placeholder="搜索素材" /></div><div className="video-editor-media-list">{mediaAssets.map((asset) => <button key={asset.id} type="button" className="video-editor-media-item" draggable onDragStart={(event) => { event.dataTransfer.effectAllowed = 'copy'; event.dataTransfer.setData(ASSET_DRAG_TYPE, JSON.stringify([asset.id])); }} onDoubleClick={() => void appendAssets([asset.id])} onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); setContextMenu({ kind: 'asset', id: asset.id, x: Math.min(event.clientX, window.innerWidth - 210), y: Math.min(event.clientY, window.innerHeight - 130) }); }} title={`拖入时间轴或双击添加 ${asset.fileName}`}><span className="video-editor-media-image">{asset.thumbnailUrl && <img src={`${asset.thumbnailUrl}?v=${asset.modifiedAt ?? 0}-${asset.sizeBytes ?? 0}`} alt="" />}</span><span>{asset.fileName}</span></button>)}{!loadingMedia && mediaAssets.length === 0 && <span className="video-editor-media-empty">没有素材</span>}</div>{mediaCursor && <button type="button" className="quiet-button compact" disabled={loadingMedia} onClick={() => void loadMedia(mediaCursor)}>更多</button>}</aside>}
+    {clipDock && createPortal(<aside className="video-editor-dock" aria-label="剪辑" inert={busy}>
+      <nav className="video-editor-panel-tabs" aria-label="剪辑工具">
+        {([{ id: 'adjust', label: '调整' }, { id: 'transition', label: '转场' }, { id: 'audio', label: '音乐' }] as const)
+          .map(({ id, label }) => <button key={id} type="button" aria-pressed={editingSection === id} onClick={() => setEditingSection(id)}>{label}</button>)}
+      </nav>
+      <div className="video-editor-panel-content">
+      {editingSection === 'adjust' && <div className="video-effects-controls" role="group" aria-label="画面调整">
+        {selected && <>
+          {!selectedIsImage && <>
+            <div className="video-editor-speed-control">
+              <label>片段倍速 <input key={`${selected.key}:${selectedSpeed}`} type="number" aria-label="片段倍速" step="any"
+                min={videoSpeedMinimum} max={videoSpeedMaximum} defaultValue={selectedSpeed}
+                onBlur={(event) => {
+                  const rate = event.target.valueAsNumber;
+                  if (Number.isFinite(rate) && rate >= videoSpeedMinimum && rate <= videoSpeedMaximum) editSpeed(rate);
+                  else event.target.value = String(selectedSpeed);
+                }}
+                onKeyDown={(event) => { if (event.key === 'Enter') event.currentTarget.blur(); }} />×</label>
+              <input type="range" aria-label="拖动调整倍速" min="-3" max="3" step=".01" value={Math.log2(selectedSpeed)}
+                onChange={(event) => editSpeed(Number((2 ** Number(event.target.value)).toFixed(3)))} />
+            </div>
+            {clips[selectedIndex - 1] && clips[selectedIndex - 1]!.kind !== 'image'
+              && Math.abs((clips[selectedIndex - 1]!.speed ?? 1) - selectedSpeed) > .0001 && <label>速度切换
+                <select aria-label="速度切换" value={selected.speedChange ?? 'instant'}
+                  onChange={(event) => editSelected((clip) => ({ ...clip, speedChange: event.target.value as Clip['speedChange'] }))}>
+                  <option value="auto">自动</option><option value="smooth">平滑</option><option value="instant">瞬间</option>
+                </select>
+              </label>}
+          </>}
+          <label>滤镜 <select aria-label="滤镜" value={look} onChange={(event) => editSelected((clip) => ({ ...clip, look: event.target.value as Clip['look'] }))}>
+            <option value="original">原色</option><option value="soft">清淡</option><option value="vivid">鲜艳</option><option value="mono">黑白</option><option value="warm">暖调</option>
+          </select></label>
+          {([{ key: 'brightness', label: '亮度', min: -.35, max: .35 }, { key: 'contrast', label: '对比度', min: .5, max: 1.5 }, { key: 'saturation', label: '饱和度', min: 0, max: 2 }] as const).map((field) =>
+            <label key={field.key}>{field.label}<input aria-label={field.label} type="range" min={field.min} max={field.max} step=".01" value={color[field.key]}
+              onChange={(event) => editSelected((clip) => ({ ...clip, color: { ...color, [field.key]: Number(event.target.value) } }))} /></label>)}
+          <button type="button" className="quiet-button compact" onClick={() => editSelected(({ color: _color, ...clip }) => clip)}>重置色彩</button>
+          <button type="button" className="secondary-action compact" onClick={() => void attachResource('lut')}>{selected.lut ? selected.lut.name : '载入 LUT'}</button>
+          {selected.lut && <button type="button" className="quiet-button compact" onClick={() => editSelected(({ lut: _lut, ...clip }) => clip)}>移除 LUT</button>}
+        </>}
+        {selected?.role && <p>镜头作用 · {selected.role}</p>}
+        {selected?.lut && <p>自定义 LUT 在输出视频中生效。</p>}
+      </div>}
+      {editingSection === 'transition' && <div className="video-effects-controls" role="group" aria-label="转场">
+        {selected ? <>
+          <label>下一镜转场 <select aria-label="下一镜转场" value={selected.transition ?? 'cut'} disabled={!clips[selectedIndex + 1]}
+            onChange={(event) => editSelected((clip) => ({ ...clip, transition: event.target.value as Clip['transition'] }))}>
+            <option value="cut">直切</option><option value="fade-black">经黑场淡入淡出</option><option value="fade-white">经白场淡入淡出</option>
+          </select></label>
+        </> : <p>先选中时间轴上的片段。</p>}
+      </div>}
+      {editingSection === 'audio' && <div className="video-effects-controls" role="group" aria-label="音乐">
+        <button type="button" className="secondary-action compact" onClick={() => void attachResource('music')}>{music ? music.name : '添加配乐'}</button>
+        {music && <>
+          <label>配乐音量<input aria-label="配乐音量" type="range" min="0" max="1" step=".01" value={music.volume} onChange={(event) => setMusic({ ...music, volume: Number(event.target.value) })} /></label>
+          <label>原声音量<input aria-label="原声音量" type="range" min="0" max="1" step=".01" value={music.originalVolume} onChange={(event) => setMusic({ ...music, originalVolume: Number(event.target.value) })} /></label>
+          <button type="button" className="quiet-button compact" onClick={() => setMusic(undefined)}>移除配乐</button>
+        </>}
+      </div>}
+      </div>
+    </aside>, clipDock)}
+    {artworkDock && createPortal(<ArtworkPanel {...artworkActions} tool={artworkTool} onToolChange={setArtworkTool} busy={busy}
+      {...(!selected ? { unavailable: '先选中时间轴上的片段' } : {})}
+      onAdd={addArtwork} onRemove={(id) => {
+        editSelected((clip) => ({ ...clip, artwork: clip.artwork?.filter((layer) => layer.id !== id) }));
+        setSelectedArtworkId(null);
+      }} />, artworkDock)}
     <section className={`video-editor-preview${cropMode || transformMode ? ' is-crop-mode' : ''}`}><div className="video-editor-preview-stage" ref={previewStageRef}><div className="video-editor-frame" ref={frameRef} style={{ width: previewWidth, height: previewHeight, aspectRatio: previewRatio }}>
       {selectedAsset && <div className={`video-editor-content${transformMode && !cropMode ? ' is-transforming' : ''}`} style={{ left: `${cropBox.left * 100}%`, top: `${cropBox.top * 100}%`, width: `${cropBox.width * 100}%`, height: `${cropBox.height * 100}%` }} onPointerDown={(event) => { if (transformMode && !cropMode && !(event.target instanceof Element && event.target.closest('button'))) dragTransform(event, 'move'); }}>
-        {selectedIsImage ? <img className="video-editor-still" src={selectedAsset.previewUrl ?? `photoasset://preview/${selectedAsset.id}`} alt={selectedAsset.fileName} style={previewVideoStyle} draggable={false} /> : <video ref={videoRef} key={selectedAsset.id} data-asset-id={selectedAsset.id} src={sourceUrl(selectedAsset)} style={{ visibility: selectedInfo ? 'visible' : 'hidden', ...previewVideoStyle }} playsInline preload="auto" onTimeUpdate={(event) => { if (event.currentTarget.dataset.assetId !== selected?.assetId || activeTrimClip.current === selected?.key) return; const value = event.currentTarget.currentTime; setPlayhead(value); if (selected?.end && value >= selected.end - .02) { const next = clips[clips.findIndex((clip) => clip.key === selected.key) + 1]; if (next && !event.currentTarget.paused) { pendingSeekRef.current = { clipKey: next.key, time: next.start }; setSelectedKey(next.key); if (next.kind === 'image') { setPlayhead(next.start); setPlaying(true); } else window.requestAnimationFrame(() => { if (videoRef.current) { videoRef.current.currentTime = next.start; void videoRef.current.play().catch(() => setPlaying(false)); } }); } else { event.currentTarget.pause(); setPlaying(false); } } }} onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} />}
+        {selectedIsImage ? <img className="video-editor-still" src={selectedAsset.previewUrl ?? `photoasset://preview/${selectedAsset.id}`} alt={selectedAsset.fileName} style={{ ...previewVideoStyle, filter: previewFilter }} draggable={false} /> : <video ref={videoRef} key={selectedAsset.id} data-asset-id={selectedAsset.id} src={sourceUrl(selectedAsset)} style={{ visibility: selectedInfo ? 'visible' : 'hidden', ...previewVideoStyle, filter: previewFilter }} playsInline preload="auto" onTimeUpdate={(event) => { if (event.currentTarget.dataset.assetId !== selected?.assetId || activeTrimClip.current === selected?.key) return; const value = event.currentTarget.currentTime; setPlayhead(value); if (selected?.end && value >= selected.end - .02) { const next = clips[clips.findIndex((clip) => clip.key === selected.key) + 1]; if (next && !event.currentTarget.paused) { pendingSeekRef.current = { clipKey: next.key, time: next.start }; setSelectedKey(next.key); if (next.kind === 'image') { setPlayhead(next.start); setPlaying(true); } else window.requestAnimationFrame(() => { if (videoRef.current) { videoRef.current.currentTime = next.start; void videoRef.current.play().catch(() => setPlaying(false)); } }); } else { event.currentTarget.pause(); setPlaying(false); } } }} onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} />}
       </div>}
+      {fadeOpacity > 0 && <div className="video-editor-preview-fade" style={{ backgroundColor: fadeColor, opacity: fadeOpacity }} aria-hidden="true" />}
+      {!cropMode && <ArtworkCanvas {...artworkActions} onDeselect={() => setSelectedArtworkId(null)} width={previewWidth} height={previewHeight}
+        interactive={Boolean(artworkDock && !busy && !playing && !transformMode)} />}
       {selectedAsset && transformMode && !cropMode && <><div className="video-editor-transform-box" aria-label="视频画面变换" style={{ left: `${cropBox.left * 100}%`, top: `${cropBox.top * 100}%`, width: `${cropBox.width * 100}%`, height: `${cropBox.height * 100}%` }} /><button type="button" className="video-editor-transform-scale" aria-label="调整视频缩放" title={`缩放 ${Math.round(transform.scale * 100)}%`} style={{ left: `${clamp(cropBox.left + cropBox.width, .04, 1) * 100}%`, top: `${clamp(cropBox.top + cropBox.height, .04, 1) * 100}%` }} onPointerDown={(event) => dragTransform(event, 'scale')} /></>}
       {selected && cropMode && <div className="video-editor-crop-shade" style={{ left: `${selected.crop.x * 100}%`, top: `${selected.crop.y * 100}%`, width: `${selected.crop.width * 100}%`, height: `${selected.crop.height * 100}%` }} onPointerDown={(event) => dragCrop(event, 'move')}>
         <span className="video-editor-crop-grid" />
@@ -1081,6 +1276,7 @@ export function VideoEditor({ initialAsset, onClose, onExportStateChange }: {
       setTimelineHeight((height) => clamp(height + (event.key === 'ArrowUp' ? .02 : -.02), .2, .62));
     }} />
     <section className={`video-editor-timeline${dragOver ? ' is-drop-target' : ''}`} onDragOver={(event) => { if (hasAssetDrag(event.dataTransfer)) { event.preventDefault(); event.dataTransfer.dropEffect = 'copy'; setDragOver(true); } }} onDragLeave={(event) => { if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setDragOver(false); }} onDrop={dropGalleryAssets}>
+      {music && <audio ref={musicRef} loop preload="metadata" src={`photovideo://music/${music.id}`} />}
       <div className="video-editor-timeline-toolbar">
         <div className="video-editor-timeline-edit-tools">
           <button className="video-editor-tool-button" type="button" title="移除播放头右侧 (Q)" aria-label="保留播放头左侧" disabled={!selected || !selectedGeometry || playhead <= selected.start + .05 || playhead >= selected.end - .05} onClick={keepLeftOfPlayhead}><ArrowLeftToLine size={15} /></button>
@@ -1093,7 +1289,7 @@ export function VideoEditor({ initialAsset, onClose, onExportStateChange }: {
         <div className="video-editor-timeline-view-tools">
           <button className="video-editor-icon" type="button" aria-label="适配整段时间线" title="适配整段时间线 (⇧Z)" onClick={fitTimeline}><Scan size={14} /></button>
           <button className={`video-editor-icon${snapEnabled ? ' is-active' : ''}`} type="button" aria-label="时间线吸附" title="吸附开关 (N)" aria-pressed={snapEnabled} onClick={() => setSnapEnabled((enabled) => !enabled)}><Magnet size={15} /></button>
-          <button className={`video-editor-icon${showMediaBin ? ' is-active' : ''}`} type="button" aria-label="图库素材" title="图库素材" aria-pressed={showMediaBin} onClick={() => setShowMediaBin((value) => !value)}><Film size={15} /></button>
+
         </div>
       </div>
       <div className="video-editor-ruler" ref={timelineViewportRef} onScroll={(event) => setTimelineScrollLeft(event.currentTarget.scrollLeft)}>
@@ -1105,19 +1301,20 @@ export function VideoEditor({ initialAsset, onClose, onExportStateChange }: {
             </span>
           ))}
           {totalDuration > 0 && <span className="video-editor-time-tick is-major is-end" style={{ left: `${timelineWidth}px` }}>{endLabel}</span>}
-          <button type="button" className="video-editor-ruler-playhead" aria-label="拖动播放指针" title={`播放位置 ${preciseTime(playhead)}`} style={{ left: `${timelinePlayhead}px` }} onKeyDown={(event) => { if (!selected) return; const step = event.shiftKey ? 5 : .1; if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') { event.preventDefault(); const offset = selectedGeometry?.timeStart ?? 0; const current = offset + playhead - selected.start; const next = clamp(current + (event.key === 'ArrowRight' ? step : -step), 0, totalDuration); const segment = timelineGeometry.find((item) => next < item.timeStart + item.clip.end - item.clip.start) ?? timelineGeometry.at(-1); if (segment) { const time = segment.clip.start + next - segment.timeStart; pendingSeekRef.current = { clipKey: segment.clip.key, time }; setSelectedKey(segment.clip.key); seek(time); } } }} />
+          <button type="button" className="video-editor-ruler-playhead" aria-label="拖动播放指针" title={`播放位置 ${preciseTime(playhead)}`} style={{ left: `${timelinePlayhead}px` }} onKeyDown={(event) => { if (!selected) return; const step = event.shiftKey ? 5 : .1; if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') { event.preventDefault(); const offset = selectedGeometry?.timeStart ?? 0; const current = offset + localPlayhead; const next = clamp(current + (event.key === 'ArrowRight' ? step : -step), 0, totalDuration); const segment = timelineGeometry.find((item) => next < item.timeStart + item.timing.duration) ?? timelineGeometry.at(-1); if (segment) { const time = segment.clip.start + videoOutputToSource(segment.timing, next - segment.timeStart); pendingSeekRef.current = { clipKey: segment.clip.key, time }; setSelectedKey(segment.clip.key); seek(time); } } }} />
         </div>
         <div className="video-editor-sequence">
-        {clips.map((clip) => {
-          const clipDuration = Math.max(.05, clip.end - clip.start);
+        {clips.map((clip, index) => {
+          const timing = timings[index]!;
+          const clipDuration = timing.duration;
           const asset = assets.find((item) => item.id === clip.assetId);
           const signature = `${clip.assetId}:${clip.start}:${clip.end}:${asset?.modifiedAt ?? 0}:${asset?.sizeBytes ?? 0}`;
           const frames = thumbnails[clip.key]?.frames ?? [];
           const activeVisual = trimVisual?.key === clip.key ? trimVisual : null;
-          const frameOffset = activeVisual && frames.length ? (activeVisual.start - activeVisual.sourceStart) * pixelsPerSecond : 0;
+          const frameOffset = activeVisual && frames.length ? (activeVisual.start - activeVisual.sourceStart) / (clip.speed ?? 1) * pixelsPerSecond : 0;
           const isSelected = selectedKeys.includes(clip.key);
-          const width = timelineClipWidth(clip, pixelsPerSecond);
-          return <div key={clip.key} ref={(element) => { if (element) clipElements.current.set(clip.key, element); else clipElements.current.delete(clip.key); }} data-clip-key={clip.key} data-kind={clip.kind ?? 'video'} data-dragging={reorderPointer.current?.key === clip.key && reorderPointer.current.active ? 'true' : undefined} className={`video-editor-clip${isSelected ? ' is-selected' : ''}${reorderPointer.current?.key === clip.key && reorderPointer.current.active ? ' is-dragging' : ''}`} style={{ flex: `0 0 ${width}px` }} onContextMenu={(event) => { event.preventDefault(); setSelectedKey(clip.key); setContextMenu({ kind: 'clip', id: clip.key, x: Math.min(event.clientX, window.innerWidth - 220), y: Math.min(event.clientY, window.innerHeight - 360) }); }} onPointerDown={(event) => {
+          const width = timelineClipWidth(clipDuration, pixelsPerSecond);
+          return <div key={clip.key} ref={(element) => { if (element) clipElements.current.set(clip.key, element); else clipElements.current.delete(clip.key); }} data-clip-key={clip.key} data-kind={clip.kind ?? 'video'} data-dragging={reorderPointer.current?.key === clip.key && reorderPointer.current.active ? 'true' : undefined} className={`video-editor-clip${isSelected ? ' is-selected' : ''}${reorderPointer.current?.key === clip.key && reorderPointer.current.active ? ' is-dragging' : ''}`} style={{ flex: `0 0 ${width}px` }} onContextMenu={(event) => { event.preventDefault(); setSelectedKey(clip.key); setContextMenu({ id: clip.key, x: Math.min(event.clientX, window.innerWidth - 220), y: Math.min(event.clientY, window.innerHeight - 360) }); }} onPointerDown={(event) => {
             if (event.target instanceof Element && event.target.closest('button, input')) return;
             if (event.target instanceof Element && event.target.closest('.video-editor-clip-tools')) return;
             selectClip(clip, event);
@@ -1133,7 +1330,7 @@ export function VideoEditor({ initialAsset, onClose, onExportStateChange }: {
         </div>
       </div>
     </section>
-    {contextMenu?.kind === 'clip' && (() => {
+    {contextMenu && (() => {
       const clip = clips.find((item) => item.key === contextMenu.id);
       if (!clip) return null;
       const index = clips.findIndex((item) => item.key === clip.key);
@@ -1153,14 +1350,6 @@ export function VideoEditor({ initialAsset, onClose, onExportStateChange }: {
         <button type="button" role="menuitem" disabled={clip.crop.x === 0 && clip.crop.y === 0 && clip.crop.width === 1 && clip.crop.height === 1} onClick={() => resetClipCrop(clip)}><Crop size={14} />重置裁切</button>
         <button type="button" role="menuitem" disabled={(clip.transform ?? defaultTransform).scale === 1 && (clip.transform ?? defaultTransform).x === 0 && (clip.transform ?? defaultTransform).y === 0} onClick={() => resetClipTransform(clip)}><Move size={14} />重置缩放与位置</button>
         <button type="button" role="menuitem" className="is-destructive" onClick={() => removeClip(clip.key)}><Trash2 size={14} />删除片段<span>Delete</span></button>
-      </div>;
-    })()}
-    {contextMenu?.kind === 'asset' && (() => {
-      const asset = mediaAssets.find((item) => item.id === contextMenu.id);
-      if (!asset) return null;
-      return <div ref={contextMenuRef} className="video-editor-context-menu" role="menu" aria-label="图库素材操作" style={{ left: contextMenu.x, top: contextMenu.y }} onKeyDown={navigateContextMenu} onContextMenu={(event) => event.preventDefault()}>
-        <button type="button" role="menuitem" disabled={loadingMedia} onClick={() => { void appendAssets([asset.id]); setContextMenu(null); }}><ArrowRightToLine size={14} />追加到时间轴</button>
-        <button type="button" role="menuitem" onClick={() => { void navigator.clipboard.writeText(asset.fileName).then(() => setMessage('已复制文件名')).catch(() => setMessage('无法访问剪贴板')); setContextMenu(null); }}><Copy size={14} />复制文件名</button>
       </div>;
     })()}
   </div>{busy && <div className="video-editor-export-status" role="status"><LoaderCircle aria-hidden="true" size={15} className="loading-spinner" /><span>正在导出视频…</span></div>}</main>;

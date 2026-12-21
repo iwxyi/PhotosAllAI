@@ -6,13 +6,14 @@ import { basename, dirname, extname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { createHash, randomUUID } from 'node:crypto';
 import { app, BrowserWindow, dialog, ipcMain } from 'electron';
-import { photoDevelopAdjustmentsSchema, photoDevelopDiagnosticSchema, photoDevelopRequestSchema, photoDevelopSemanticRegions, type MaskedDevelopSnapshot, type PhotoDevelopAdjustments, type PhotoDevelopDiagnostic, type PhotoDevelopRequest, type PhotoDevelopSource } from '@photoallisai/contracts';
+import { artworkLayersSchema, photoDevelopAdjustmentsSchema, photoDevelopDiagnosticSchema, photoDevelopRequestSchema, photoDevelopSemanticRegions, type MaskedDevelopSnapshot, type PhotoDevelopAdjustments, type PhotoDevelopDiagnostic, type PhotoDevelopRequest, type PhotoDevelopSource } from '@photoallisai/contracts';
 import { z } from 'zod';
 import type { CatalogService } from './catalog-service';
 import type { ImageFileService } from './image-file-service';
 import { PreviewWorkQueue, type PreviewPriority } from './preview-work-queue';
 import { identifyMediaFormat } from './media-format-registry';
 import { DEFAULT_COLOR, DEFAULT_DETAIL, DEFAULT_PHOTO_DEVELOP, effectivePhotoDevelop, isPhotoDevelopEdited } from '../shared/photo-develop-settings';
+import { renderPhotoArtwork } from './artwork-render';
 import { compileCurveLuts } from '../shared/photo-develop-curve';
 
 const workerResult = z.object({
@@ -111,6 +112,11 @@ export async function preparePhotoDevelopBackground(
     dispose();
     throw error;
   }
+}
+
+function preserveArtwork(edit: PhotoDevelopAdjustments, previous: PhotoDevelopAdjustments | null): PhotoDevelopAdjustments {
+  const { artwork: _artwork, ...adjustments } = edit;
+  return previous?.artwork?.length ? { ...adjustments, artwork: previous.artwork } : adjustments;
 }
 
 function mergeAdjustments(base: PhotoDevelopAdjustments, before: PhotoDevelopAdjustments, after: PhotoDevelopAdjustments,
@@ -316,6 +322,7 @@ export function registerPhotoDevelop(catalog: CatalogService, imageFiles: ImageF
           info, adjustments, ...(size === 'full' ? { exportPath: output } : { previewPath: output }) });
         const checked = await stat(target.path);
         if (version.size !== checked.size || version.ctimeMs !== checked.ctimeMs || version.mtimeMs !== checked.mtimeMs) throw new Error('照片源文件已更新。');
+        if (adjustments.artwork?.length) await writeFile(output, await renderPhotoArtwork(output, adjustments.artwork));
         await mkdir(directory, { recursive: true });
         await publishDevelopedImage(output, file).catch((error: NodeJS.ErrnoException) => {
           if (error.code !== 'EEXIST' || !existsSync(file)) throw error;
@@ -434,7 +441,7 @@ export function registerPhotoDevelop(catalog: CatalogService, imageFiles: ImageF
         ? await resolveSelection(first.targetIds) : new Map<string, Target>();
       selected.delete(source.path);
       const before = getEdits(source) ?? DEFAULT_PHOTO_DEVELOP;
-      const changes = [{ target: source, before, after: last.adjustments }];
+      const changes = [{ target: source, before, after: preserveArtwork(last.adjustments, before) }];
       for (const target of selected.values()) {
         const previous = target.adjustments ?? DEFAULT_PHOTO_DEVELOP;
         let current = previous;
@@ -574,6 +581,30 @@ export function registerPhotoDevelop(catalog: CatalogService, imageFiles: ImageF
     return new Promise<void>((resolve, reject) => current.completions.push({ resolve, reject }));
   });
 
+  ipcMain.handle('photo-develop.artwork.get.v1', async (event, input: unknown) => {
+    await writing.get(event.sender.id)?.catch(() => undefined);
+    const target = await resolveTarget(assetIdSchema.parse(input));
+    return target?.adjustments?.artwork ?? [];
+  });
+
+  ipcMain.handle('photo-develop.artwork.save.v1', async (event, input: unknown) => {
+    const { assetId, layers } = z.object({ assetId: assetIdSchema, layers: artworkLayersSchema }).parse(input);
+    const owner = event.sender.id;
+    const pending = flushSaves(owner);
+    await writeInOrder(owner, async () => {
+      await pending;
+      const target = await resolveTarget(assetId);
+      if (!target) throw new Error('无法读取照片');
+      const before = getEdits(target) ?? DEFAULT_PHOTO_DEVELOP;
+      const after = preserveArtwork(before, { ...before, artwork: layers });
+      lastAdjustmentAt = Date.now();
+      storeEdits(target, after);
+      schedulePublication({ ...target, adjustments: after });
+      queuePreviewNotifications([{ target, before, after }]);
+      if (Boolean(before.artwork?.length) !== Boolean(after.artwork?.length)) notify([target], true);
+    });
+  });
+
   ipcMain.handle('photo-develop.flush.v1', async (event) => { await flushSaves(event.sender.id); });
 
   ipcMain.handle('photo-develop.selection.v1', (event, input: unknown) => {
@@ -587,7 +618,7 @@ export function registerPhotoDevelop(catalog: CatalogService, imageFiles: ImageF
       const adjustments = action === 'reset' ? DEFAULT_PHOTO_DEVELOP : copied;
       if (!adjustments) throw new Error('请先复制一张照片的调整项。');
       catalog.writeDevelopEdits(() => { for (const target of targets) storeEdits(target, adjustments); });
-      for (const target of targets) schedulePublication({ ...target, adjustments });
+      for (const target of targets) schedulePublication({ ...target, adjustments: getEdits(target) });
       notify(targets, true);
       return targets.length;
     });
@@ -614,7 +645,7 @@ export function registerPhotoDevelop(catalog: CatalogService, imageFiles: ImageF
       });
       if (!current()) return null;
       if (!request.draft && !request.editCrop && !request.diagnostic && !request.detectRegions && !hasMask
-        && isPhotoDevelopEdited(request.adjustments) && JSON.stringify(request.adjustments) === JSON.stringify(getEdits(source))) {
+        && !request.adjustments.artwork?.length && isPhotoDevelopEdited(request.adjustments) && JSON.stringify(request.adjustments) === JSON.stringify(getEdits(source))) {
         const cached = publicationFile({ ...source, adjustments: request.adjustments }, 'preview', files);
         if (!existsSync(cached.file) && !publishing.has(cached.key)) {
           const saving = mkdir(cached.directory, { recursive: true })

@@ -45,6 +45,12 @@ PhotoAllIsAI 是面向摄影师、修图师和内容创作者的桌面图库。�
 - 生成结果默认集中存放，也可选择保存在原图旁的便携目录。原图默认不被后台 AI 任务修改。
 - 内置 Agent 可围绕当前选择执行图库检索、元数据整理、分析与生成等应用工具；需要确认的重要操作由桌面应用审核。
 
+### 视频分析与一键成片
+
+- 入库视频可使用视觉分析，在播放器查看 AI 高光、首尾裁切与旋转建议，也可手动标记高光并调整时间点。
+- 选中关联文件夹后可在 AI 面板一键成片，使用可选的自然语言要求。结果可以播放，也可以从「项目 → 自动剪辑」重新打开工程，继续编辑后更新输出。
+- 当前成片输出 MP4。自主编剧、导演和剪辑、关键切点复核与实况照片导出的设计见[一键成片](docs/one-tap-film-design.md)。
+
 ### 迁移 Lightroom 信息与自定义操作
 
 - 设置中的“导入与导出”可读取 Lightroom Classic 的 `.lrcat` 目录，导入已有照片的星级和颜色标签。
@@ -123,6 +129,7 @@ pnpm package:win  # Windows x64
 
 - [当前能力、性能边界与后续路线](docs/browsing-batch-generation-roadmap.md)
 - [产品设计与完整工作流](docs/product-design.md)
+- [一键成片设计](docs/one-tap-film-design.md)
 - [系统架构](docs/architecture.md)
 - [关联文件夹与文件管理](docs/associated-folders-and-file-management.md)
 - [Agent 运行时设计](docs/agent-runtime-design.md)

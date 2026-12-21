@@ -3,6 +3,8 @@ import type { CatalogAsset, CatalogImportProgress, DesktopApi, MenuCommand } fro
 
 const api: DesktopApi = {
   openPhotoDevelop: (assetId) => ipcRenderer.invoke('photo-develop.open.v1', assetId),
+  getPhotoArtwork: (id) => ipcRenderer.invoke('photo-develop.artwork.get.v1', id),
+  savePhotoArtwork: (request) => ipcRenderer.invoke('photo-develop.artwork.save.v1', request),
   savePhotoDevelop: (request) => ipcRenderer.invoke('photo-develop.save.v1', request),
   flushPhotoDevelop: () => ipcRenderer.invoke('photo-develop.flush.v1'),
   previewPhotoDevelop: (request) => ipcRenderer.invoke('photo-develop.preview.v1', request),
@@ -18,6 +20,25 @@ const api: DesktopApi = {
     return () => ipcRenderer.removeListener('photo-develop.changed.v1', handler);
   },
   closePhotoDevelop: (sessionId) => ipcRenderer.invoke('photo-develop.close.v1', sessionId),
+  onVideoAnalysisChanged: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, assetId: string) => listener(assetId);
+    ipcRenderer.on('video.analysis.changed', handler);
+    return () => ipcRenderer.removeListener('video.analysis.changed', handler);
+  },
+  listVideoHighlights: (assetId) => ipcRenderer.invoke('video.highlights.list', assetId),
+  editVideoHighlight: (input) => ipcRenderer.invoke('video.highlights.edit', input),
+  listVideoProjects: () => ipcRenderer.invoke('video.projects.list'),
+  getVideoProjectDirectory: () => ipcRenderer.invoke('video.projects.directory'),
+  chooseVideoProjectDirectory: () => ipcRenderer.invoke('video.projects.choose-directory'),
+  openSourceVideoProject: (input) => ipcRenderer.invoke('video.projects.open-source', input),
+  createVideoProject: (input) => ipcRenderer.invoke('video.projects.create', input),
+  saveVideoProject: (input) => ipcRenderer.invoke('video.projects.save', input),
+  deleteVideoProject: (id) => ipcRenderer.invoke('video.projects.delete', id),
+  renderAutoFilm: (id) => ipcRenderer.invoke('video.projects.render', id),
+  startAutoFilms: (input) => ipcRenderer.invoke('video.projects.auto-start', input),
+  copyAutoFilmHandoff: (input) => ipcRenderer.invoke('video.projects.auto-handoff', input),
+  getAutoFilmProgress: () => ipcRenderer.invoke('video.projects.auto-progress'),
+  importVideoProjectResource: (kind) => ipcRenderer.invoke('video.projects.resource', kind),
   exportVideoEdit: (input) => ipcRenderer.invoke('video.edit.export.v1', input) as ReturnType<DesktopApi['exportVideoEdit']>,
   restoreVideoEdit: (input) => ipcRenderer.invoke('video.edit.restore.v1', input) as ReturnType<DesktopApi['restoreVideoEdit']>,
   getCacheActivity: () => ipcRenderer.invoke('cache.activity.v1') as ReturnType<DesktopApi['getCacheActivity']>,
@@ -267,6 +288,7 @@ const api: DesktopApi = {
     ipcRenderer.on('templates.compilation.changed.v1', handler);
     return () => ipcRenderer.removeListener('templates.compilation.changed.v1', handler);
   },
+  editAnalysisText: (input) => ipcRenderer.invoke('analysis.text.edit.v1', input),
   listAnalysisRevisions: (assetId) =>
     ipcRenderer.invoke('analysis.list.v1', { assetId }) as ReturnType<DesktopApi['listAnalysisRevisions']>,
   listGenerationResults: (assetId) =>

@@ -1,13 +1,17 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFile, mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { copyFile, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import sharp from 'sharp';
+import { videoClipTiming, videoOutputToSource, videoSourceToOutput } from '@photoallisai/contracts';
 import { promisify } from 'node:util';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { exportVideoEdit, restoreVideoBackup } from './video-edit-service';
+import { VideoProjects } from './video-projects';
+import { renderPhotoArtwork } from './artwork-render';
+import type { ArtworkLayer } from '@photoallisai/contracts';
 
 const require = createRequire(import.meta.url);
 const ffmpeg = (require('@ffmpeg-installer/ffmpeg') as { path: string }).path;
@@ -55,6 +59,35 @@ describe('video edit export', () => {
   }, 30_000);
   afterAll(async () => { if (directory) await rm(directory, { recursive: true, force: true }); });
 
+  it('renders the same sticker artwork on a standalone photo and on a video or still segment', async () => {
+    const id = '3abad342-bfb0-4c15-af34-6211f1aaf730';
+    const artwork: ArtworkLayer[] = [{ id, kind: 'sticker', preset: 'heart', x: .5, y: .5, opacity: 1, size: .45 }];
+    const black = path.join(directory, 'artwork-black.png');
+    const clip = path.join(directory, 'artwork-black.mp4');
+    await sharp({ create: { width: 320, height: 180, channels: 3, background: '#000000' } }).png().toFile(black);
+    await run(ffmpeg, ['-v', 'error', '-loop', '1', '-i', black, '-t', '1', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', clip]);
+    const before = await digest(black);
+    const photo = await renderPhotoArtwork(black, artwork);
+    const center = { left: 160, top: 90, width: 1, height: 1 };
+    expect((await sharp(photo).extract(center).removeAlpha().raw().toBuffer())[0]).toBeGreaterThan(170);
+    expect(await digest(black)).toBe(before);
+
+    const single = path.join(directory, 'artwork-single.mp4');
+    const joined = path.join(directory, 'artwork-joined.mp4');
+    const segment = { assetId: 'clip', start: 0, end: .75, crop: fullCrop, artwork };
+    await exportVideoEdit({ mode: 'new', encoding: 'h264', segments: [segment] }, () => clip, single);
+    await exportVideoEdit({ mode: 'new', encoding: 'h264', canvasAspect: 16 / 9, segments: [
+      { ...segment, assetId: 'photo', kind: 'image' }, { ...segment, artwork: [] }
+    ] }, (asset) => asset === 'photo' ? black : clip, joined);
+    const redAt = async (file: string, second: string) => {
+      const frame = await run(ffmpeg, ['-v', 'error', '-ss', second, '-i', file, '-frames:v', '1', '-f', 'image2pipe', '-c:v', 'png', '-'], { encoding: 'buffer' });
+      return (await sharp(frame.stdout).extract(center).removeAlpha().raw().toBuffer())[0];
+    };
+    expect(await redAt(single, '0.6')).toBeGreaterThan(170);
+    expect(await redAt(joined, '0.6')).toBeGreaterThan(170);
+    expect(await redAt(joined, '1.1')).toBeLessThan(30);
+  }, 30_000);
+
   it('joins trimmed clips from audio and silent sources and applies the crop', async () => {
     const result = path.join(directory, 'joined.mp4');
     const before = await digest(first);
@@ -68,7 +101,81 @@ describe('video edit export', () => {
     expect(metadata.duration).toBeGreaterThan(1.8);
     expect(metadata.duration).toBeLessThan(2.3);
     expect(await digest(first)).toBe(before);
+    const firstFrame = await run(ffmpeg, ['-v', 'error', '-i', result, '-frames:v', '1', '-vf', 'scale=1:1,format=rgb24',
+      '-f', 'rawvideo', '-'], { encoding: 'buffer' });
+    expect(Math.max(...firstFrame.stdout)).toBeGreaterThan(50);
   }, 60_000);
+
+  it('renders an editable project with LUT, grade, transition and local music', async () => {
+    const root = path.join(directory, 'projects');
+    const musicFile = path.join(directory, 'accompaniment.wav');
+    await run(ffmpeg, ['-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=880:duration=0.5', musicFile]);
+    const lutFile = path.join(directory, 'red.cube');
+    await writeFile(lutFile, 'LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 0 0\n1 0 0\n0 0 0\n1 0 0\n0 0 0\n1 0 0\n');
+    const resolve = (id: string) => id === 'photo' ? still : first;
+    const store = new VideoProjects(root, resolve);
+    const lut = store.importResource('lut', lutFile, 'red.cube');
+    const music = { ...store.importResource('music', musicFile, 'accompaniment.wav'), volume: .35, originalVolume: .8 };
+    const project = store.create('Street film', { ratio: '16:9', music, clips: [
+      { key: 'start', assetId: 'photo', kind: 'image', start: 0, end: 1, crop: fullCrop, lut,
+        color: { brightness: 0, contrast: 1.1, saturation: 1 }, transition: 'fade-black' },
+      { key: 'end', assetId: 'video', kind: 'video', start: .2, end: 1.2, crop: fullCrop, look: 'mono' }
+    ] }, { folderId: 'folder', requirement: '', description: '', story: 'Walk home', emotion: 'calm', meaning: '' });
+    const ready = await store.render(project.id);
+    const output = store.outputFile(ready.output!.version);
+    const metadata = await inspect(output);
+    expect(metadata.duration).toBeCloseTo(2, 1);
+    const streams = await run(ffprobe, ['-v', 'error', '-show_entries', 'stream=codec_type', '-of', 'csv=p=0', output]);
+    expect(streams.stdout).toContain('audio');
+    const sourceColor = async (timestamp: string) => {
+      const { stdout } = await run(ffmpeg, ['-v', 'error', '-ss', timestamp, '-i', output, '-frames:v', '1',
+        '-vf', 'scale=2:2,format=rgb24', '-f', 'rawvideo', '-'], { encoding: 'buffer' });
+      return [...stdout.subarray(0, 3)];
+    };
+    const [red, green, blue] = await sourceColor('0.35');
+    expect(red).toBeGreaterThan(100);
+    expect(Math.max(green!, blue!)).toBeLessThan(10);
+    expect(Math.max(...await sourceColor('1.0'))).toBeLessThan(30);
+    expect(await stat(store.outputFile(ready.output!.version, true))).toBeTruthy();
+    const reopened = new VideoProjects(root, resolve).get(project.id);
+    expect(reopened.timeline).toEqual(ready.timeline);
+    const saved = store.save({ ...reopened, title: 'Renamed' });
+    expect(saved.revision).toBe(1);
+    expect(() => store.save({ ...reopened, title: 'Stale copy' })).toThrow('其他窗口');
+    store.delete(project.id);
+    expect(store.list()).toEqual([]);
+    expect(await stat(output)).toBeTruthy();
+  }, 30_000);
+
+  it('renders different playback speeds and a white transition at the output boundary', async () => {
+    const result = path.join(directory, 'variable-speed.mp4');
+    await exportVideoEdit({ mode: 'new', encoding: 'h264', canvasAspect: 16 / 9, segments: [
+      { assetId: 'first', start: 0, end: 2, speed: 2, crop: fullCrop, transition: 'fade-white' },
+      { assetId: 'second', start: .4, end: 1, speed: .5, crop: fullCrop }
+    ] }, (id) => id === 'first' ? first : second, result);
+    expect((await inspect(result)).duration).toBeCloseTo(2.2, 1);
+    const { stdout } = await run(ffmpeg, ['-v', 'error', '-ss', '1.06', '-i', result, '-frames:v', '1',
+      '-vf', 'scale=1:1,format=rgb24', '-f', 'rawvideo', '-'], { encoding: 'buffer' });
+    expect(Math.min(...stdout)).toBeGreaterThan(150);
+    const audio = await run(ffprobe, ['-v', 'error', '-select_streams', 'a:0', '-show_entries', 'stream=duration', '-of', 'json', result]);
+    expect(Number(JSON.parse(audio.stdout).streams[0]?.duration)).toBeCloseTo(2.2, 1);
+  }, 30_000);
+
+  it('eases automatic speed changes within continuous footage and preserves abrupt cuts on request', async () => {
+    const firstPart = { assetId: 'first', start: 0, end: 1, speed: 1, crop: fullCrop };
+    const secondPart = { assetId: 'first', start: 1, end: 2, speed: 2.37, speedChange: 'auto' as const, crop: fullCrop };
+    const smooth = videoClipTiming(secondPart, firstPart);
+    expect(smooth.ramp).toBeDefined();
+    expect(videoClipTiming({ ...secondPart, assetId: 'second' }, firstPart).ramp).toBeUndefined();
+    expect(videoClipTiming({ ...secondPart, speedChange: 'instant' }, firstPart).ramp).toBeUndefined();
+    expect(videoOutputToSource(smooth, videoSourceToOutput(smooth, .2))).toBeCloseTo(.2, 6);
+    const output = path.join(directory, 'smooth-speed.mp4');
+    await exportVideoEdit({ mode: 'new', encoding: 'h264', segments: [firstPart, secondPart] }, () => first, output);
+    const expected = 1 + smooth.duration;
+    expect(Math.abs((await inspect(output)).duration - expected)).toBeLessThan(.06);
+    const stream = await run(ffprobe, ['-v', 'error', '-select_streams', 'a:0', '-show_entries', 'stream=duration', '-of', 'json', output]);
+    expect(Math.abs(Number(JSON.parse(stream.stdout).streams[0]?.duration) - expected)).toBeLessThan(.06);
+  }, 30_000);
 
   it('does not overwrite an existing new output or modify the source on failed export', async () => {
     const before = await digest(first);

@@ -44,7 +44,7 @@ export function effectivePhotoDevelop(edit: PhotoDevelopAdjustments): PhotoDevel
 
 export function isPhotoDevelopEdited(edit: PhotoDevelopAdjustments | null): boolean {
   return Boolean(edit && (
-    edit.exposure || edit.contrast || edit.highlights || edit.shadows || edit.whites || edit.blacks || edit.temperature || edit.tint
+    edit.artwork?.length || edit.exposure || edit.contrast || edit.highlights || edit.shadows || edit.whites || edit.blacks || edit.temperature || edit.tint
     || (edit.preset !== 'none' && edit.strength > 0)
     || Object.values(edit.curves).some((points) => points.some(({ x, y }) => x !== y))
     || Object.values(edit.hsl).some(({ hue, saturation, lightness }) => hue || saturation || lightness)

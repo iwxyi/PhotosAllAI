@@ -4,19 +4,47 @@ import { constants } from 'node:fs';
 import { copyFile, link, mkdir, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import sharp from 'sharp';
+import { videoClipTiming, videoPlaybackRateAt } from '@photoallisai/contracts';
 import type { VideoEditInput } from '@photoallisai/contracts';
 import { bundledVideoBinary } from './video-binaries';
+import { rasterArtwork } from './artwork-render';
 
 type Source = {
   path: string; width: number; height: number; duration: number; hasAudio: boolean;
   pixelFormat: string | null; isImage: boolean; compatibleCopy: boolean; reorderedFrames: boolean; copySignature: string | null;
 };
 const ffmpeg = bundledVideoBinary('ffmpeg');
+
+function retimeFilters(timing: ReturnType<typeof videoClipTiming>) {
+  const { sourceDuration, duration, speed, ramp } = timing;
+  if (!ramp && speed === 1) return { video: '', audio: '' };
+  const sourceTime = '((PTS-STARTPTS)*TB)';
+  const outputTime = ramp
+    ? `if(lt(${sourceTime},${ramp.sourceDuration}),${sourceTime}*(${ramp.start}+${sourceTime}*(${ramp.slope / 2})),${ramp.duration}+(${sourceTime}-${ramp.sourceDuration})/${speed})`
+    : `${sourceTime}/${speed}`;
+  const video = `trim=duration=${sourceDuration},settb=AVTB,setpts='${outputTime}/TB',`;
+  const count = Math.max(1, Math.ceil(Math.log2(Math.max(speed, 1 / speed, ramp?.start ?? 1, 1 / (ramp?.start ?? 1)))));
+  const initialRate = videoPlaybackRateAt(timing, 0) ** (1 / count);
+  const filters = Array.from({ length: count }, (_, index) => `atempo@speed${index}=${initialRate}`);
+  const audio = [`atrim=duration=${sourceDuration}`, 'asetpts=PTS-STARTPTS'];
+  if (ramp) {
+    // Audio commands apply on block boundaries. Use short blocks to follow the picture ramp.
+    const steps = 16;
+    const commands = Array.from({ length: steps }, (_, step) => {
+      const time = ramp.sourceDuration * (step + 1) / steps;
+      const rate = videoPlaybackRateAt(timing, time) ** (1 / count);
+      return `${time.toFixed(6)} ${filters.map((_, index) => `atempo@speed${index} tempo ${rate}`).join(',')}`;
+    });
+    audio.push('asetnsamples=n=256:p=0', `asendcmd=c='${commands.join(';')}'`);
+  }
+  audio.push(...filters, 'apad', `atrim=duration=${duration}`);
+  return { video, audio: audio.join(',') };
+}
 const ffprobe = bundledVideoBinary('ffprobe');
 
-function run(binary: string, args: string[]): Promise<string> {
+function run(binary: string, args: string[], cwd?: string): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = spawn(binary, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(binary, args, { cwd, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '';
     let stderr = '';
     child.stdout.setEncoding('utf8');
@@ -79,7 +107,8 @@ async function publishNewVideo(staged: string, destination: string): Promise<voi
   }
 }
 
-export async function exportVideoEdit(input: VideoEditInput, resolve: (assetId: string) => string | null, destination: string): Promise<{ backupPath: string | null }> {
+export async function exportVideoEdit(input: VideoEditInput, resolve: (assetId: string) => string | null, destination: string,
+  resource?: (kind: 'music' | 'lut', id: string) => string): Promise<{ backupPath: string | null }> {
   const lossless = input.mode === 'new' && input.encoding !== 'h264';
   if (input.mode === 'new' && await stat(destination).then(() => true, () => false)) throw new Error('目标文件已存在，请选择其他文件名');
   const sources = new Map<string, Source>();
@@ -117,7 +146,9 @@ export async function exportVideoEdit(input: VideoEditInput, resolve: (assetId: 
       const source = sources.get(segment.assetId)!;
       return source.width === first.width && source.height === first.height && isUnmodifiedFrame(segment);
     });
-  const timeOnly = unchangedGeometry && [...sources.values()].every((source) => !source.isImage);
+  const hasEffects = Boolean(input.music || input.segments.some((segment) =>
+    segment.artwork?.length || segment.color || segment.lut || (segment.look && segment.look !== 'original') || (segment.transition && segment.transition !== 'cut') || (segment.speed ?? 1) !== 1));
+  const timeOnly = !hasEffects && unchangedGeometry && [...sources.values()].every((source) => !source.isImage);
   const segments: VideoEditInput['segments'] = [];
   for (const segment of input.segments) {
     const previous = segments.at(-1);
@@ -143,7 +174,7 @@ export async function exportVideoEdit(input: VideoEditInput, resolve: (assetId: 
   const fastStart = lossless ? [] : ['-movflags', '+faststart'];
   const directory = path.dirname(destination);
   const only = segments.length === 1 ? firstSegment : undefined;
-  const untouchedMp4 = !lossless && input.mode === 'new' && only && path.extname(first.path).toLowerCase() === '.mp4'
+  const untouchedMp4 = !hasEffects && !lossless && input.mode === 'new' && only && path.extname(first.path).toLowerCase() === '.mp4'
     && only.start === 0 && only.end >= first.duration - .05
     && Math.abs(canvasAspect - first.width / first.height) < .001
     && isUnmodifiedFrame(only);
@@ -183,6 +214,29 @@ export async function exportVideoEdit(input: VideoEditInput, resolve: (assetId: 
       && (only || sources.size === 1 && first.hasAudio)));
     for (const [index, segment] of segments.entries()) {
       const source = sources.get(segment.assetId)!;
+      const timing = videoClipTiming(segment, segments[index - 1]);
+      const { duration } = timing;
+      const { video: videoSpeed, audio: audioRetime } = retimeFilters(timing);
+      const audioSpeed = source.hasAudio && audioRetime ? ['-af', audioRetime] : [];
+      const effects: string[] = [];
+      if (segment.lut) {
+        const lut = resource?.('lut', segment.lut.id);
+        if (!lut) throw new Error('找不到片段的 LUT 文件');
+        const localName = `look-${index}.cube`;
+        await copyFile(lut, path.join(temporaryDirectory, localName));
+        effects.push(`lut3d=file=${localName}`);
+      }
+      const presets = { original: '', soft: 'eq=contrast=0.91:brightness=0.025:saturation=0.83',
+        vivid: 'eq=contrast=1.08:saturation=1.30', mono: 'hue=s=0', warm: 'colorbalance=rs=0.035:bs=-0.045' };
+      const look = presets[segment.look ?? 'original'];
+      if (look) effects.push(look);
+      if (segment.color) effects.push(`eq=brightness=${segment.color.brightness}:contrast=${segment.color.contrast}:saturation=${segment.color.saturation}`);
+      const fade = Math.min(.25, duration / 3);
+      const incoming = segments[index - 1]?.transition;
+      const outgoing = index < segments.length - 1 ? segment.transition : undefined;
+      if (incoming && incoming !== 'cut') effects.push(`fade=t=in:st=0:d=${fade}:color=${incoming === 'fade-white' ? 'white' : 'black'}`);
+      if (outgoing && outgoing !== 'cut') effects.push(`fade=t=out:st=${duration - fade}:d=${fade}:color=${outgoing === 'fade-white' ? 'white' : 'black'}`);
+      const videoEffects = effects.length ? `,${effects.join(',')}` : '';
       const crop = segment.crop;
       const transform = segment.transform ?? { scale: 1, x: 0, y: 0 };
       let imagePath = preparedImages.get(source.path);
@@ -216,17 +270,25 @@ export async function exportVideoEdit(input: VideoEditInput, resolve: (assetId: 
       const height = even(source.height * crop.height);
       const x = Math.max(0, Math.min(source.width - width, Math.round(source.width * crop.x / 2) * 2));
       const y = Math.max(0, Math.min(source.height - height, Math.round(source.height * crop.y / 2) * 2));
+      const artwork = segment.artwork?.length ? path.join(temporaryDirectory, `artwork-${index}.png`) : undefined;
+      if (artwork) {
+        if (targetWidth > 16384 || targetHeight > 16384 || targetWidth * targetHeight > 150_000_000) throw new Error('画面分辨率过大');
+        await writeFile(artwork, await rasterArtwork(segment.artwork!, targetWidth, targetHeight));
+      }
+      const overlay = (inputIndex: number) => `[base][${inputIndex}:v]overlay=format=auto,format=${lossless ? 'yuv444p' : 'yuv420p'}[vout]`;
       if (singleCrop) {
         const outputWidth = even(width * transform.scale);
         const outputHeight = even(height * transform.scale);
         if (outputWidth > 16384 || outputHeight > 16384 || outputWidth * outputHeight > 150_000_000) throw new Error('画面缩放后的分辨率过大，请降低缩放比例');
         const args = ['-hide_banner', '-loglevel', 'error', '-nostdin', ...inputArgs];
         if (source.isImage) args.push('-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000');
-        args.push('-t', String(segment.end - segment.start), '-map', '0:v:0', '-map', source.isImage ? '1:a:0' : '0:a:0?',
-          '-vf', `crop=${width}:${height}:${x}:${y}${transform.scale === 1 ? '' : `,scale=${outputWidth}:${outputHeight}:flags=lanczos`},setsar=1${repeatFrame}`);
+        if (artwork) args.push('-i', artwork);
+        const frame = `${videoSpeed}crop=${width}:${height}:${x}:${y}${transform.scale === 1 ? '' : `,scale=${outputWidth}:${outputHeight}:flags=lanczos`},setsar=1${repeatFrame}${videoEffects}`;
+        args.push('-t', String(duration), '-map', artwork ? '[vout]' : '0:v:0', '-map', source.isImage ? '1:a:0' : '0:a:0?', ...audioSpeed,
+          ...(artwork ? ['-filter_complex', `[0:v]${frame}[base];${overlay(source.isImage ? 2 : 1)}`] : ['-vf', frame]));
         args.push(...(lossless ? [...losslessVideoArgs, ...(source.pixelFormat ? ['-pix_fmt', source.pixelFormat] : [])] : compatibleVideoArgs),
           '-c:a', lossless ? 'pcm_s24le' : 'aac', ...(lossless ? [] : ['-b:a', '192k']), '-map_metadata', '0', ...finalPartFlags, '-y', part);
-        await run(ffmpeg, args);
+        await run(ffmpeg, args, temporaryDirectory);
         parts.push(part);
         continue;
       }
@@ -240,21 +302,36 @@ export async function exportVideoEdit(input: VideoEditInput, resolve: (assetId: 
       const outputY = Math.round((targetHeight - source.height * fitScale) / 2 + y * fitScale + cropHeight * (1 - transform.scale) / 2 + transform.y * targetHeight);
       const args = ['-hide_banner', '-loglevel', 'error', '-nostdin', ...inputArgs];
       if (!source.hasAudio) args.push('-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000');
-      args.push('-t', String(segment.end - segment.start), '-map', '[vout]', '-map', source.hasAudio ? '0:a:0' : '1:a:0',
-        '-filter_complex', `color=c=black:s=${targetWidth}x${targetHeight}:r=30:d=${imagePath ? 1 : segment.end - segment.start}[bg];[0:v:0]crop=${width}:${height}:${x}:${y},scale=${outputWidth}:${outputHeight}:flags=lanczos[fg];[bg][fg]overlay=${outputX}:${outputY}:shortest=1:format=auto,setsar=1,format=${lossless ? 'yuv444p' : 'yuv420p'}${repeatFrame}[vout]`,
+      if (artwork) args.push('-i', artwork);
+      const outputFilter = artwork ? `[base];${overlay(source.hasAudio ? 1 : 2)}` : '[vout]';
+      args.push('-t', String(duration), '-map', '[vout]', '-map', source.hasAudio ? '0:a:0' : '1:a:0', ...audioSpeed,
+        '-filter_complex', `color=c=black:s=${targetWidth}x${targetHeight}:r=30:d=${imagePath ? 1 : duration}[bg];[0:v:0]${videoSpeed || 'setpts=PTS-STARTPTS,'}crop=${width}:${height}:${x}:${y},scale=${outputWidth}:${outputHeight}:flags=lanczos[fg];[bg][fg]overlay=${outputX}:${outputY}:shortest=1:format=auto,setsar=1,format=${lossless ? 'yuv444p' : 'yuv420p'}${repeatFrame}${videoEffects}${outputFilter}`,
         ...(lossless ? [...losslessVideoArgs, '-pix_fmt', 'yuv444p'] : compatibleVideoArgs),
         '-c:a', lossless ? 'pcm_s24le' : 'aac', ...(lossless ? [] : ['-b:a', '192k', '-ar', '48000', '-ac', '2']),
         '-map_metadata', '0', ...finalPartFlags, '-y', part);
-      await run(ffmpeg, args);
+      await run(ffmpeg, args, temporaryDirectory);
       parts.push(part);
     }
     const singlePart = parts.length === 1 ? parts[0] : undefined;
-    const staged = singlePart ?? path.join(temporaryDirectory, `result${extension}`);
+    let staged = singlePart ?? path.join(temporaryDirectory, `result${extension}`);
     if (!singlePart) {
       const list = path.join(temporaryDirectory, 'parts.txt');
       await writeFile(list, parts.map((part) => `file '${path.basename(part)}'\n`).join(''));
       await run(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-nostdin', '-f', 'concat', '-safe', '0', '-i', list,
         '-map', '0:v:0', '-map', '0:a:0?', '-c', 'copy', ...fastStart, '-y', staged]);
+    }
+    if (input.music) {
+      const music = resource?.('music', input.music.id);
+      if (!music) throw new Error('找不到项目配乐文件');
+      const media = await probe(staged);
+      const mixed = path.join(temporaryDirectory, `mixed${extension}`);
+      const fade = Math.min(.6, media.duration / 3);
+      const musicFilter = `[1:a]volume=${input.music.volume},afade=t=in:d=${fade},afade=t=out:st=${media.duration - fade}:d=${fade}[music]`;
+      const filter = media.hasAudio ? `${musicFilter};[0:a]volume=${input.music.originalVolume}[source];[source][music]amix=inputs=2:duration=longest:normalize=0,alimiter=limit=0.95:level=0:attack=1[mix]` : musicFilter.replace('[music]', '[mix]');
+      await run(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-nostdin', '-i', staged, '-stream_loop', '-1', '-i', music,
+        '-filter_complex', filter, '-map', '0:v:0', '-map', '[mix]', '-t', String(media.duration),
+        '-c:v', 'copy', ...(lossless ? ['-c:a', 'pcm_s24le'] : ['-c:a', 'aac', '-b:a', '192k']), ...fastStart, '-y', mixed]);
+      staged = mixed;
     }
     const oldStat = input.mode === 'replace' ? await stat(destination) : null;
     if (oldStat) await utimes(staged, new Date(), new Date(Math.max(Date.now(), oldStat.mtimeMs + 1000)));

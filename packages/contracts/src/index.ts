@@ -4,6 +4,10 @@ import { z } from 'zod';
 import type { AgentSession, AgentSessionSummary, McpStatus } from './agent';
 import type { FileWorkflowConfig, FileWorkflowScope } from './file-workflow';
 export * from './file-workflow';
+import { videoSpeedMinimum, videoSpeedMaximum, videoClipTiming } from './video-timing';
+export * from './video-timing';
+import { artworkLayersSchema, type ArtworkLayer } from './artwork';
+export * from './artwork';
 
 export const appInfoSchema = z.object({
   name: z.string(),
@@ -183,29 +187,111 @@ export const appSettingsSchema = z.object({
 export type AppSettings = z.infer<typeof appSettingsSchema>;
 
 export const workspaceTabSchema = z.union([
-  z.enum(['library', 'viewer', 'video-editor', 'batch', 'workflow', 'templates', 'tasks', 'settings']),
+  z.enum(['library', 'viewer', 'video-editor', 'video-projects', 'auto-films', 'batch', 'workflow', 'templates', 'tasks', 'settings']),
   z.templateLiteral(['task:', z.string().max(160)])
 ]);
 export type WorkspaceTab = z.infer<typeof workspaceTabSchema>;
 
-export const videoEditInputSchema = z.object({
-  canvasAspect: z.number().finite().min(.1).max(10).optional(),
-  encoding: z.enum(['h264', 'ffv1']).optional(),
-  segments: z.array(z.object({
+export const videoLookSchema = z.enum(['original', 'soft', 'vivid', 'mono', 'warm']);
+export const videoColorSchema = z.object({
+  brightness: z.number().min(-.35).max(.35),
+  contrast: z.number().min(.5).max(1.5),
+  saturation: z.number().min(0).max(2)
+});
+export const videoMusicSchema = z.object({ id: z.string().uuid(), name: z.string(), volume: z.number().min(0).max(1), originalVolume: z.number().min(0).max(1) });
+export const videoTransitionSchema = z.enum(['cut', 'fade-black', 'fade-white']);
+export const videoSegmentSchema = z.object({
     assetId: z.string().min(1),
     kind: z.enum(['image', 'video']).optional(),
     start: z.number().finite().nonnegative(),
     end: z.number().finite().positive(),
+    speed: z.number().min(videoSpeedMinimum).max(videoSpeedMaximum).optional(),
+    speedChange: z.enum(['auto', 'smooth', 'instant']).optional(),
     crop: z.object({ x: z.number().min(0).max(1), y: z.number().min(0).max(1), width: z.number().positive().max(1), height: z.number().positive().max(1) }),
-    transform: z.object({ scale: z.number().min(.05).max(8), x: z.number().min(-10).max(10), y: z.number().min(-10).max(10) }).optional()
-  }).refine((segment) => segment.end > segment.start && segment.crop.x + segment.crop.width <= 1.000001 && segment.crop.y + segment.crop.height <= 1.000001))
-    .min(1).max(100),
+    transform: z.object({ scale: z.number().min(.05).max(8), x: z.number().min(-10).max(10), y: z.number().min(-10).max(10) }).optional(),
+    color: videoColorSchema.optional(),
+    look: videoLookSchema.optional(),
+    lut: z.object({ id: z.string().uuid(), name: z.string() }).optional(),
+    transition: videoTransitionSchema.optional(),
+    artwork: artworkLayersSchema.optional()
+});
+const validVideoSegment = (segment: z.infer<typeof videoSegmentSchema>) =>
+  segment.end > segment.start && (segment.kind !== 'image' || (segment.speed ?? 1) === 1)
+  && segment.crop.x + segment.crop.width <= 1.000001 && segment.crop.y + segment.crop.height <= 1.000001;
+export function videoClipDuration(clip: z.infer<typeof videoSegmentSchema>, previous?: z.infer<typeof videoSegmentSchema>): number {
+  return videoClipTiming(clip, previous).duration;
+}
+export const videoEditInputSchema = z.object({
+  canvasAspect: z.number().finite().min(.1).max(10).optional(),
+  encoding: z.enum(['h264', 'ffv1']).optional(),
+  segments: z.array(videoSegmentSchema.refine(validVideoSegment)).min(1).max(100),
+  music: videoMusicSchema.optional(),
   mode: z.enum(['new', 'replace'])
 }).refine((input) => input.mode !== 'replace' || input.encoding !== 'ffv1', { message: '无损 FFV1 导出需要新增 MKV 文件', path: ['encoding'] });
 export type VideoEditInput = z.infer<typeof videoEditInputSchema>;
 export const videoEditRestoreInputSchema = z.object({ assetId: z.string().min(1), backupToken: z.string().uuid() });
 export type VideoEditRestoreInput = z.infer<typeof videoEditRestoreInputSchema>;
 export type VideoEditResult = { path: string; assetId: string | null; backupToken: string | null };
+
+export const videoProjectTimelineSchema = z.object({
+  clips: z.array(videoSegmentSchema.extend({
+    key: z.string().min(1),
+    role: z.string().max(400).optional()
+  }).refine(validVideoSegment)).max(100),
+  ratio: z.enum(['original', '16:9', '9:16', '1:1', '4:3']),
+  mediaAssetIds: z.array(z.string().min(1)).max(400).optional(),
+  music: videoMusicSchema.optional()
+});
+export type VideoProjectTimeline = z.infer<typeof videoProjectTimelineSchema>;
+export const roughCutIssueSchema = z.object({
+  at: z.number().nonnegative(),
+  observed: z.string().trim().min(1).max(250),
+  expected: z.string().trim().min(1).max(250)
+});
+export const roughCutAuditSchema = z.object({
+  status: z.enum(['approved', 'needs-review', 'unavailable']),
+  revised: z.boolean(),
+  opening: z.string().max(350),
+  initialOpening: z.string().max(350).optional(),
+  summary: z.string().max(550),
+  issues: z.array(roughCutIssueSchema).max(4)
+});
+export type RoughCutAudit = z.infer<typeof roughCutAuditSchema>;
+export const videoProjectSchema = z.object({
+  id: z.string().uuid(),
+  kind: z.enum(['manual', 'automatic']),
+  sourceAssetId: z.string().min(1).optional(),
+  title: z.string().trim().min(1).max(100),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+  revision: z.number().int().nonnegative(),
+  timeline: videoProjectTimelineSchema,
+  story: z.object({
+    folderId: z.string(), requirement: z.string(),
+    description: z.string(), story: z.string(), emotion: z.string(), meaning: z.string(),
+    direction: z.object({
+      model: z.string(),
+      agent: z.literal('external').optional(),
+      reviewed: z.array(z.object({
+        assetId: z.string(), fileName: z.string().optional(), start: z.number().nonnegative(), end: z.number().nonnegative(), question: z.string()
+      })).max(12),
+      summary: z.string().max(700),
+      warnings: z.array(z.string()).max(8),
+      roughCut: roughCutAuditSchema.optional()
+    }).optional()
+  }).optional(),
+  output: z.object({ revision: z.number(), duration: z.number().positive(), version: z.string().uuid() }).optional(),
+  renderError: z.string().optional()
+});
+export type VideoProject = z.infer<typeof videoProjectSchema>;
+export const saveVideoProjectSchema = videoProjectSchema.pick({ id: true, title: true, timeline: true, revision: true });
+export const autoFilmInputSchema = z.object({
+  folderId: z.string().min(1).optional(),
+  assetIds: z.array(z.string().min(1)).min(1).max(10_000).optional(),
+  requirement: z.string().trim().max(1000)
+}).refine((input) => input.folderId !== undefined || input.assetIds !== undefined, '请选择要剪辑的素材');
+export type AutoFilmInput = z.infer<typeof autoFilmInputSchema>;
+export type AutoFilmProgress = { active: boolean; text: string; error?: string; externalPending?: boolean };
 
 export const workspaceSessionV1Schema = z.object({
   version: z.literal(1),
@@ -1127,9 +1213,71 @@ export const catalogAnnotationSchema = z.object({
   ocrText: z.string().max(10_000).default('')
 });
 
+export const videoMomentSchema = z.object({
+  start: z.number().nonnegative(),
+  end: z.number().positive(),
+  kind: z.enum(['atmosphere', 'gesture', 'event', 'action']),
+  description: z.string().trim().min(1).max(350),
+  confidence: z.enum(['low', 'medium', 'high']).optional()
+});
+export const videoIntervalSchema = videoMomentSchema.pick({ start: true, end: true })
+  .refine((interval) => interval.end > interval.start);
+const videoAdviceReasonSchema = z.string().trim().min(1).max(500);
+export const videoAdviceSchema = z.object({
+  trim: z.object({
+    start: z.number().nonnegative(), end: z.number().positive(), reason: videoAdviceReasonSchema,
+    source: z.enum(['local', 'model']).optional()
+  }).refine((interval) => interval.end > interval.start).optional(),
+  rotation: z.object({
+    clockwiseDegrees: z.number().min(-180).max(180).refine((angle) => Math.abs(angle) >= .5),
+    evidenceTimes: z.array(z.number().nonnegative()).min(2).max(8),
+    reason: videoAdviceReasonSchema
+  }).optional(),
+  other: z.array(z.object({
+    kind: z.enum(['stabilization', 'exposure', 'reframe', 'audio', 'continuity']),
+    time: z.number().nonnegative(),
+    reason: videoAdviceReasonSchema
+  })).max(8).optional()
+});
+export type VideoAdvice = z.infer<typeof videoAdviceSchema>;
+export const videoVisualAnalysisSchema = z.object({
+  duration: z.number().positive(),
+  hasAudio: z.boolean(),
+  sampleTimes: z.array(z.number().nonnegative()).max(80),
+  moments: z.array(videoMomentSchema.refine((moment) => moment.end > moment.start)).max(18),
+  advice: videoAdviceSchema.optional(),
+  evidence: z.object({
+    nativeFrames: z.number().int().nonnegative(),
+    cuts: z.array(z.number().nonnegative()).max(24),
+    transientCandidates: z.array(z.number().nonnegative()).max(12),
+    silence: z.array(videoIntervalSchema).max(12),
+    displayRotation: z.number().nullable()
+  }).optional(),
+  analysisVersion: z.number().int().positive().optional(),
+  modelId: z.string().optional(),
+  highlightsKey: z.string().optional()
+});
+export type VideoVisualAnalysis = z.infer<typeof videoVisualAnalysisSchema>;
+export const videoHighlightSchema = z.object({
+  id: z.string().uuid(),
+  time: z.number().nonnegative()
+});
+export type VideoHighlight = z.infer<typeof videoHighlightSchema>;
+export const videoHighlightEditSchema = z.discriminatedUnion('action', [
+  z.object({ action: z.literal('add'), assetId: z.string().min(1), time: videoHighlightSchema.shape.time }),
+  z.object({ action: z.literal('move'), assetId: z.string().min(1), id: videoHighlightSchema.shape.id, time: videoHighlightSchema.shape.time }),
+  z.object({ action: z.literal('remove'), assetId: z.string().min(1), id: videoHighlightSchema.shape.id })
+]);
+export type VideoHighlightEdit = z.infer<typeof videoHighlightEditSchema>;
+export function videoHighlightWindow(time: number, duration: number): { start: number; end: number } {
+  const start = Math.max(0, Math.min(time - 1.5, duration - 3));
+  return { start, end: Math.min(duration, start + 3) };
+}
+
 export const analysisResultSchema = z.object({
   schemaVersion: z.literal('1.0'),
   facts: factRecordSchema.optional(),
+  video: videoVisualAnalysisSchema.optional(),
   summary: z.string().min(1).max(1_000),
   report: z.string().min(1).max(20_000),
   quality: z.object({
@@ -1201,10 +1349,21 @@ export const analysisRevisionSchema = z.object({
   assetId: z.string(),
   providerProfileId: z.string().uuid(),
   result: analysisResultSchema,
-  createdAt: z.number().nonnegative()
+  createdAt: z.number().nonnegative(),
+  textEditedAt: z.number().nonnegative().optional()
 });
 
 export type AnalysisRevision = z.infer<typeof analysisRevisionSchema>;
+
+export const editAnalysisTextInputSchema = z.object({
+  assetId: z.string().min(1),
+  revisionId: z.string().uuid(),
+  textEditedAt: analysisRevisionSchema.shape.textEditedAt,
+  summary: analysisResultSchema.shape.summary.trim().min(1),
+  report: analysisResultSchema.shape.report.trim().min(1),
+  momentDescriptions: z.array(videoMomentSchema.shape.description).max(18)
+});
+export type EditAnalysisTextInput = z.infer<typeof editAnalysisTextInputSchema>;
 
 export const listAnalysisInputSchema = z.object({ assetId: z.string().min(1) });
 export const listGenerationResultsInputSchema = z.object({ assetId: z.string().min(1) });
@@ -1478,6 +1637,7 @@ export const photoDevelopAdjustmentsSchema = z.object({
   color: z.object({ vibrance: photoDevelopColorOffset, saturation: photoDevelopColorOffset }).optional(),
   geometry: photoDevelopGeometrySchema.optional(),
   detail: photoDevelopDetailSchema.optional(),
+  artwork: artworkLayersSchema.optional(),
   bypassed: z.partialRecord(z.enum(photoDevelopGroups), z.literal(true)).default({}),
   masks: z.array(photoDevelopMaskSchema).max(photoDevelopMaxMasks).refine(
     (masks) => new Set(masks.map(({ id }) => id)).size === masks.length, 'Duplicate mask IDs').default([])
@@ -1518,6 +1678,8 @@ export type PhotoDevelopPreview = { url: string; width: number; height: number; 
 
 export interface DesktopApi {
   openPhotoDevelop(assetId: string): Promise<{ sessionId: string; sources: PhotoDevelopSource[]; semanticAvailable: boolean; sceneAvailable: boolean; backgroundAvailable: boolean }>;
+  getPhotoArtwork(assetId: string): Promise<ArtworkLayer[]>;
+  savePhotoArtwork(request: { assetId: string; layers: ArtworkLayer[] }): Promise<void>;
   savePhotoDevelop(request: PhotoDevelopSave): Promise<void>;
   flushPhotoDevelop(): Promise<void>;
   previewPhotoDevelop(request: PhotoDevelopPreviewRequest): Promise<PhotoDevelopPreview | null>;
@@ -1530,6 +1692,21 @@ export interface DesktopApi {
   onPhotoDevelopChanged(listener: (assetIds: string[], refresh: boolean) => void): () => void;
   closePhotoDevelop(sessionId: string): Promise<void>;
   exportVideoEdit(input: VideoEditInput): Promise<VideoEditResult | null>;
+  listVideoProjects(): Promise<VideoProject[]>;
+  listVideoHighlights(assetId: string): Promise<VideoHighlight[]>;
+  editVideoHighlight(input: VideoHighlightEdit): Promise<VideoHighlight[]>;
+  onVideoAnalysisChanged(listener: (assetId: string) => void): () => void;
+  getVideoProjectDirectory(): Promise<string>;
+  chooseVideoProjectDirectory(): Promise<{ path: string; cleanupPending: boolean } | null>;
+  openSourceVideoProject(input: { assetId: string; draft?: VideoProjectTimeline }): Promise<VideoProject>;
+  createVideoProject(input: { title: string; timeline?: VideoProjectTimeline }): Promise<VideoProject>;
+  saveVideoProject(input: Pick<VideoProject, 'id' | 'title' | 'timeline' | 'revision'>): Promise<VideoProject>;
+  deleteVideoProject(id: string): Promise<boolean>;
+  renderAutoFilm(id: string): Promise<VideoProject>;
+  startAutoFilms(input: AutoFilmInput): Promise<void>;
+  copyAutoFilmHandoff(input: AutoFilmInput): Promise<void>;
+  getAutoFilmProgress(): Promise<AutoFilmProgress>;
+  importVideoProjectResource(kind: 'lut' | 'music'): Promise<{ id: string; name: string } | null>;
   restoreVideoEdit(input: VideoEditRestoreInput): Promise<void>;
   getCacheActivity(): Promise<CacheActivity>;
   cancelPreviewRequest(requestId: string): void;
@@ -1667,6 +1844,7 @@ export interface DesktopApi {
   resumeTemplateCompilation(): Promise<void>;
   retryTemplateCompilation(templateId: string): Promise<void>;
   onTemplateCompilationChanged(listener: (active: ActiveTemplateCompilation) => void): () => void;
+  editAnalysisText(input: EditAnalysisTextInput): Promise<AnalysisRevision>;
   listAnalysisRevisions(assetId: string): Promise<AnalysisRevision[]>;
   listGenerationResults(assetId: string): Promise<GenerationResult[]>;
   listGenerationFamily(assetId: string): Promise<GenerationResult[]>;
