@@ -49,7 +49,7 @@ export type DevelopView = { preview: PhotoDevelopPreview | undefined; pending: b
 type DevelopSection = 'curve' | 'hsl' | 'detail';
 type DevelopProps = {
   assetId: string; selectedIds: string[]; neighborId?: string | undefined; presetsOpen: boolean; onClosePresets: () => void;
-  onClose: () => void; onViewChange: (assetId: string, view: DevelopView) => void;
+  onClose: () => void; onViewChange: (assetId: string, view: DevelopView | null) => void;
   requestedTool?: DevelopOpenShortcut | undefined; onToolOpened: () => void;
   onShowBackgroundResult: (result: GenerationResult) => void;
 };
@@ -178,6 +178,8 @@ function DevelopSourcePanel({ assetId, selectedIds, neighborId, presetsOpen, onC
     previewContext.current = '';
     window.clearTimeout(rangeRelease.current);
   }, []);
+
+  useEffect(() => () => onViewChange(assetId, null), [assetId, onViewChange]);
 
   useEffect(() => {
     if (!session || !sourceId) return;

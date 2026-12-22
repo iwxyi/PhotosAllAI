@@ -66,13 +66,13 @@ function useMarkSubscription(id: string) {
   }, [id]);
 }
 
-export function useDevelopedImage(src: string | undefined, related?: string | undefined): [string | undefined, string | undefined] {
+export function useDevelopedImage(src: string | undefined, related?: string | undefined, exactSource = false): [string | undefined, string | undefined] {
   const matchingId = (url: string | undefined) => /^photoasset:\/\/[^/]+\/([a-f0-9-]{20,40})(?:[?#]|$)/iu.exec(url ?? '')?.[1];
   const id = matchingId(src) ?? matchingId(related) ?? '';
   const subscribe = useMarkSubscription(id);
   const version = useSyncExternalStore(subscribe, () => marks.get(id) ?? 0);
   const apply = (url: string | undefined) => version && url && matchingId(url) === id
-    ? `${url}${url.includes('?') ? '&' : '?'}develop=${version}`
+    ? `${url}${url.includes('?') ? '&' : '?'}develop=${version}${exactSource ? '&source=displayed' : ''}`
     : url;
   return [apply(src), apply(related)];
 }

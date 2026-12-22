@@ -89,6 +89,7 @@ test('direct generation shows batch and image progress, retains candidates and r
   }, `http://127.0.0.1:${address.port}`);
   await expect(page.locator('.catalog-card')).toHaveCount(2);
   await page.locator('.catalog-card').first().dblclick();
+  await page.locator('.dock-tabbar').getByRole('button', { name: 'AI', exact: true }).click();
   await page.getByRole('button', { name: '添加到 AI 修图', exact: true }).click();
   await page.keyboard.press('Escape');
   await page.locator('.catalog-card').nth(1).dblclick();
@@ -551,11 +552,15 @@ test('generates the first portrait then references it for distinct remaining pos
       await window.desktopApi.saveProviderProfile({ name: 'ACE Fixture', kind: 'acedata-nano-banana', purpose: 'generation', baseUrl, modelId: 'nano-banana-pro', apiKey: 'fixture-key', enabled: true, isDefault: true, requestTimeoutMs: 30_000, retryCount: 0, customHeaders: {} });
     }, `http://127.0.0.1:${address.port}`);
     await page.reload();
-    const folderId = await page.evaluate(async () => (await window.desktopApi.listCatalogFolders())[0]!.id);
-    await page.locator(`[data-folder-id="${folderId}"]`).click();
+  }
+  await page.getByRole('tab', { name: '图库', exact: true }).click();
+  const folderId = await page.evaluate(async () => (await window.desktopApi.listCatalogFolders())[0]!.id);
+  await page.locator(`[data-folder-id="${folderId}"]`).click();
+  if (await batchTab.count()) await batchTab.click();
+  else {
     await page.getByRole('button', { name: 'AI', exact: true }).click();
     await page.getByRole('button', { name: '打开批量修图' }).click();
-  } else await batchTab.click();
+  }
   await page.getByRole('button', { name: '添加生图队列项', exact: true }).click();
   const item = page.locator('[data-prompt-generation-item]').last();
   const previousRequests = requests.length;
@@ -609,6 +614,11 @@ test('compiles a template rule, reuses photo facts and queues the confirmed snap
   await expect.poll(() => page.evaluate(async (id) => (await window.desktopApi.listPromptTemplates()).find((item) => item.id === id)?.compilationStatus, template.id)).toBe('compiled');
   await expect.poll(() => page.evaluate(async (assetId) => (await window.desktopApi.listAnalysisRevisions(assetId))[0]?.result.facts?.regions.sky?.overexposed_ratio, template.assetId)).toBe(0.5);
   const compilerRequests = requests.filter((request) => Array.isArray(request.messages)).length;
+  await page.evaluate((assetId) => {
+    const key = 'photoallisai.ai-workflow.v1';
+    const draft = JSON.parse(localStorage.getItem(key) ?? '{}');
+    localStorage.setItem(key, JSON.stringify({ ...draft, itemTemplateIds: { [assetId]: 'none' } }));
+  }, assetAId);
   await page.reload();
   const batchTab = page.getByRole('tab', { name: '图片生成', exact: true });
   if (await batchTab.count()) await batchTab.click();
@@ -617,6 +627,8 @@ test('compiles a template rule, reuses photo facts and queues the confirmed snap
     const folderId = await page.evaluate(async () => (await window.desktopApi.listCatalogFolders())[0]!.id);
     await page.locator(`[data-folder-id="${folderId}"]`).click();
     await page.locator(`.catalog-card[data-asset-id="${assetAId}"]`).dblclick();
+    const aiPanel = page.locator('.dock-tabbar').getByRole('button', { name: 'AI', exact: true });
+    if (await aiPanel.getAttribute('aria-pressed') !== 'true') await aiPanel.click();
     await page.getByRole('button', { name: '添加到 AI 修图', exact: true }).click();
     await page.keyboard.press('Escape');
     await page.getByRole('button', { name: '打开批量修图' }).click();
@@ -624,6 +636,7 @@ test('compiles a template rule, reuses photo facts and queues the confirmed snap
   await page.getByRole('button', { name: '插入提示词模板' }).click();
   await page.getByRole('checkbox', { name: /天空高光规则测试/ }).check();
   await page.keyboard.press('Escape');
+  await expect(page.getByRole('combobox', { name: 'A.jpg 本图方案' })).toHaveCount(0);
   await page.getByLabel('批次整体提示词').fill('保留批次暖色调');
   await page.getByRole('textbox', { name: 'A.jpg 本图补充要求' }).fill('本图保留发丝');
   await page.getByRole('button', { name: '运行 A.jpg' }).click();
@@ -642,6 +655,9 @@ test('compiles a template rule, reuses photo facts and queues the confirmed snap
   const beforeSubmit = requests.length;
   await plan.getByRole('button', { name: '确认入队' }).click();
   await expect(plan).toBeHidden();
-  await expect.poll(() => requests.slice(beforeSubmit).some((request) => String(request.prompt).includes('手动确认保留天空细节') && request.aspect_ratio === '4:3')).toBe(true);
+  await expect.poll(() => requests.slice(beforeSubmit).some((request) => {
+    const prompt = String(request.prompt);
+    return ['保留批次暖色调', '本图保留发丝', '手动确认保留天空细节'].every((text) => prompt.includes(text)) && request.aspect_ratio === '4:3';
+  })).toBe(true);
   expect(requests.filter((request) => Array.isArray(request.messages))).toHaveLength(compilerRequests);
 });

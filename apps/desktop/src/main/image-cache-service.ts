@@ -87,9 +87,9 @@ export class ImageCacheService {
     return { files: files.length, bytes };
   }
 
-  async getVideoDuration(assetId: string): Promise<number | null> {
+  async getVideoDuration(assetId: string, sourceOverride?: VideoSource): Promise<number | null> {
     if (this.#closed) return null;
-    const source = this.#catalog.resolveAssetFile(assetId);
+    const source = sourceOverride ?? this.#catalog.resolveAssetFile(assetId);
     if (!source || identifyMediaFormat(source.path)?.kind !== 'video') return null;
     const cached = this.#videoMetadata.get(this.#videoMetadataKey(source));
     const metadata = await (cached ?? this.#decodeQueue.enqueue(() => this.#probeVideo(source), 'background')).catch(() => null);

@@ -52,9 +52,7 @@ export function FilmComposer({ folder, selectionCount, requirement, setRequireme
   return <section className="film-composer">
     <header><WandSparkles size={16} /><strong>自动成片</strong>{open && <button type="button" className="quiet-button compact" onClick={open}>查看成片</button>}</header>
     <p>{selectionCount ? `使用已选的 ${selectionCount} 个素材` : folder ? `素材来自「${folder}」` : '在图库中选择素材或文件夹'}</p>
-    <label>剪辑要求 <span>可选</span>
-      <textarea aria-label="剪辑要求" maxLength={1000} rows={2} value={requirement} onChange={(event) => setRequirement(event.target.value)} placeholder="例如：日系一点、选显腿长的角度、风景艳丽些" />
-    </label>
+    <textarea aria-label="剪辑要求" maxLength={1000} rows={2} value={requirement} onChange={(event) => setRequirement(event.target.value)} placeholder="剪辑要求" />
     <div className="film-agent-actions" role="group" aria-label="一键成片" ref={actions} onBlur={(event) => {
       if (!event.currentTarget.contains(event.relatedTarget)) setMenuOpen(false);
     }} onKeyDown={(event) => {

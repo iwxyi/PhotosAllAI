@@ -737,7 +737,15 @@ function registerIpc(databasePath: string): void {
     catalog.saveExifDetails(assetId, details);
     return details;
   });
-  ipcMain.handle('catalog.assets.video-duration.v1', (_event, id: unknown) => imageCache.getVideoDuration(validateImageId(id)));
+  ipcMain.handle('catalog.assets.video-duration.v1', async (_event, id: unknown) => {
+    const assetId = validateImageId(id);
+    const temporaryPath = imageFiles.resolveTemporary(assetId);
+    if (!temporaryPath) return imageCache.getVideoDuration(assetId);
+    const metadata = await stat(temporaryPath).catch(() => null);
+    return metadata?.isFile()
+      ? imageCache.getVideoDuration(assetId, { path: temporaryPath, sizeBytes: metadata.size, modifiedAt: metadata.mtimeMs })
+      : null;
+  });
   ipcMain.handle('image.details.page.v1', async (_event, rawIds: unknown) => {
     const ids = fileDetailsPageInputSchema.parse(rawIds);
     const cached = catalog.getCachedFileDetails(ids);
@@ -1142,6 +1150,7 @@ function registerIpc(databasePath: string): void {
   });
   const mergePhotoPairs = (requested?: boolean) => requested || mergeRawPairsSetting;
   ipcMain.handle('catalog.tags.list.v1', async () => catalog.listTags(mergePhotoPairs()));
+  ipcMain.handle('catalog.tags.choices.v1', () => catalog.listTagChoices());
   ipcMain.handle('catalog.tags.delete.v1', (_event, input: unknown) => {
     catalog.deleteTag(deleteCatalogTagInputSchema.parse(input));
   });
@@ -1266,7 +1275,14 @@ function registerIpc(databasePath: string): void {
   ipcMain.handle('catalog.tags.update.v1', async (_event, input: unknown) => {
     const parsed = updateCatalogTagsInputSchema.parse(input);
     if (catalogImportLocks.active) catalogImportLocks.assertEditable(catalogAssetPaths(parsed.assetIds));
-    return catalog.updateTags(parsed, mergePhotoPairs(parsed.mergeRawPairs));
+    const mergeRawPairs = mergePhotoPairs(parsed.mergeRawPairs);
+    const tags = catalog.updateTags(parsed, mergeRawPairs);
+    if (parsed.assetIds.length === 1) {
+      const assetIds = mergeRawPairs ? catalog.listRawPairIds(parsed.assetIds) : parsed.assetIds;
+      const { items } = catalog.listAssetPage({ assetIds, mergeRawPairs: false, workflow: false, limit: assetIds.length });
+      for (const window of BrowserWindow.getAllWindows()) window.webContents.send('catalog.changed.v1', items);
+    }
+    return tags;
   });
   ipcMain.handle('catalog.assets.companions.v1', async (_event, input: unknown) =>
     catalogCompanionPreviewSchema.parse(await fileOperations.previewCompanions(catalogCompanionPreviewInputSchema.parse(input)))
@@ -1277,6 +1293,12 @@ function registerIpc(databasePath: string): void {
     const page = catalog.listAssetPage({ assetIds: [...new Set(sources)], workflow: false, limit: sources.length });
     const byId = new Map(page.items.map((asset) => [asset.id, asset]));
     return sources.map((id) => byId.get(id) ?? null);
+  });
+  ipcMain.handle('catalog.preview-companion.v1', async (_event, input: unknown) => {
+    const assetId = validateImageId(input);
+    if (imageFiles.resolveTemporary(assetId)) return imageFiles.resolveTemporaryPreviewCompanion(assetId);
+    const companionId = catalog.listRawPairIds([assetId]).find((id) => id !== assetId);
+    return companionId ? catalog.listAssetPage({ assetIds: [companionId], workflow: false, limit: 1 }).items[0] ?? null : null;
   });
   ipcMain.handle('catalog.assets.move.v1', async (_event, input: unknown) => {
     const parsed = moveCatalogAssetsInputSchema.parse(input);
@@ -2468,7 +2490,7 @@ app.whenReady().then(async () => {
 
     try {
       if (url.searchParams.has('develop')) {
-        const file = await photoDevelopMedia?.getPublished(assetId, 'preview', url.searchParams.get('priority') === 'visible' ? 'visible' : 'background');
+        const file = await photoDevelopMedia?.getPublished(assetId, 'preview', url.searchParams.get('priority') === 'visible' ? 'visible' : 'background', url.searchParams.get('source') === 'displayed');
         if (file) {
           if (url.host === 'thumbnail' || url.host === 'temporary-thumbnail' || url.host === 'medium') {
             const version = await stat(file);

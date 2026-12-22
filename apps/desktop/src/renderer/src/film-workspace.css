@@ -7,10 +7,8 @@
 .film-composer header { width: 100%; }
 .film-composer header button { margin-left: auto; }
 .film-composer p, .film-text p { margin: 0; color: var(--muted); overflow-wrap: anywhere; }
-.film-composer label { display: grid; width: 100%; grid-template-columns: auto 1fr; align-items: baseline; gap: 6px; font-size: 12px; }
-.film-composer label span { color: var(--muted); }
 .film-composer textarea, .film-project-create input, .video-effects-controls select { color: inherit; background: var(--surface-1); border: 1px solid var(--border); border-radius: 5px; padding: 7px 9px; font: inherit; }
-.film-composer textarea { grid-column: 1 / -1; resize: vertical; min-height: 48px; width: 100%; }
+.film-composer textarea { resize: vertical; min-height: 48px; width: 100%; font-size: 12px; }
 .film-result, .film-project-row { border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2); display: grid; align-items: start; gap: 17px; padding: 13px; }
 .film-result { grid-template-columns: minmax(180px, 1.25fr) minmax(200px, 1fr); }
 .film-preview { aspect-ratio: 16 / 9; position: relative; overflow: hidden; background: #141416; border-radius: 6px; }

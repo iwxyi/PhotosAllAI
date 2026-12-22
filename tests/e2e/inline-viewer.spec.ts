@@ -1,7 +1,74 @@
 import path from 'node:path';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { _electron as electron, expect, test } from '@playwright/test';
+import { CatalogService } from '../../apps/desktop/src/main/catalog-service';
+
+test('keeps the previous full image through rapid taps and held navigation until the destination is decoded', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'photoallisai-viewer-repeat-'));
+  const source = path.join(root, 'photos');
+  const userData = path.join(root, 'user-data');
+  let app: Awaited<ReturnType<typeof electron.launch>> | undefined;
+  try {
+    await Promise.all([mkdir(source), mkdir(path.join(userData, 'library'), { recursive: true })]);
+    const fixture = path.resolve('apps/desktop/src/renderer/public/demo/portrait.jpg');
+    await Promise.all(Array.from({ length: 16 }, (_, index) => copyFile(fixture, path.join(source, `Photo ${index}.jpg`))));
+    const catalog = new CatalogService(path.join(userData, 'library', 'catalog.sqlite'));
+    try { await catalog.importFolders([source]); } finally { catalog.close(); }
+    app = await electron.launch({ args: [path.resolve('apps/desktop/out/main/index.js')], env: { ...process.env, PHOTOALLISAI_USER_DATA: userData } });
+    const page = await app.firstWindow();
+    const cards = page.locator('.catalog-card');
+    await expect(cards).toHaveCount(16);
+    const firstId = await cards.first().getAttribute('data-asset-id');
+    await page.evaluate((allowedId) => {
+      const decode = HTMLImageElement.prototype.decode;
+      const originalsReady = new Promise<void>((resolve) => window.addEventListener('test:release-originals', () => resolve(), { once: true }));
+      HTMLImageElement.prototype.decode = async function () {
+        if (this.src.includes('://original/') && new URL(this.src).pathname.slice(1) !== allowedId) {
+          if (this.fetchPriority === 'high') document.body.dataset.viewerOriginalRequested = this.src;
+          await originalsReady;
+        }
+        return decode.call(this);
+      };
+    }, firstId);
+    await cards.first().dblclick();
+    const viewer = page.getByRole('region', { name: '看图', exact: true });
+    const image = viewer.locator('.base-image');
+    await expect(image).toHaveClass(/is-ready/);
+    const initialSource = await image.getAttribute('src');
+    expect(initialSource).toContain('://original/');
+    const title = viewer.locator('.viewer-title span[title]');
+    const names = await viewer.locator('.thumb').evaluateAll((items) => items.map((item) => item.getAttribute('aria-label')));
+    expect(names.length).toBeGreaterThan(6);
+    await viewer.locator('.thumb.is-selected').focus();
+    await page.keyboard.press('ArrowRight');
+    await expect(title).toHaveText(names[1]!);
+    await expect(image).toHaveAttribute('src', initialSource!);
+    await expect(viewer.locator('.canvas-wrap')).toBeFocused();
+
+    await page.keyboard.press('ArrowRight');
+    await expect(title).toHaveText(names[2]!);
+    await expect(image).toHaveAttribute('src', initialSource!);
+    await page.keyboard.down('ArrowRight');
+    await expect(title).toHaveText(names[3]!);
+    // Simulate a focused element disappearing while the key is still down.
+    await viewer.locator('.canvas-wrap').evaluate((element) => element.blur());
+    for (let index = 4; index <= 6; index++) {
+      await page.keyboard.down('ArrowRight');
+      await expect(title).toHaveText(names[index]!);
+    }
+    const lastId = await viewer.locator('.thumb.is-selected').getAttribute('data-asset-id');
+    await expect(page.locator('body')).toHaveAttribute('data-viewer-original-requested', new RegExp(`://original/${lastId}\\?`));
+    await expect(image).toHaveAttribute('src', initialSource!);
+    await page.keyboard.up('ArrowRight');
+    await page.evaluate(() => window.dispatchEvent(new Event('test:release-originals')));
+    await expect(image).toHaveAttribute('src', new RegExp(`://original/${lastId}\\?`));
+    await expect(image).toHaveAttribute('alt', names[6]!);
+  } finally {
+    await app?.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 test('gallery keeps multiple selections for a batch drag', async () => {
   const directory = await mkdtemp(path.join(tmpdir(), 'photoallisai-catalog-multidrag-'));

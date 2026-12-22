@@ -18,6 +18,80 @@ const lightSliders = [
   { name: '黑色色阶', key: 'blacks', raw: -1 }
 ] as const;
 
+test('opens in browse mode and keeps RAW output only after editing', async () => {
+  test.skip(!realRaw || !realJpeg, 'Set the real RAW and JPEG fixture paths.');
+  test.setTimeout(45_000);
+  const directory = await mkdtemp(path.join(tmpdir(), 'photoallisai-develop-source-'));
+  const userData = path.join(directory, 'user-data');
+  const media = path.join(directory, 'media');
+  const rawName = `sample${path.extname(realRaw!)}`;
+  let app: Awaited<ReturnType<typeof electron.launch>> | undefined;
+  try {
+    await Promise.all([mkdir(path.join(userData, 'library'), { recursive: true }), mkdir(media)]);
+    await Promise.all([copyFile(realRaw!, path.join(media, rawName)), copyFile(realJpeg!, path.join(media, 'sample.jpg')), copyFile(realJpeg!, path.join(media, 'second.jpg'))]);
+    const databasePath = path.join(userData, 'library', 'catalog.sqlite');
+    const catalog = new CatalogService(databasePath);
+    let rawId: string;
+    let jpegId: string;
+    try {
+      await catalog.importFolders([media]);
+      const assets = catalog.listAssetPage({ mergeRawPairs: false, limit: 10 }).items;
+      rawId = assets.find((asset) => asset.fileName === rawName)!.id;
+      jpegId = assets.find((asset) => asset.fileName === 'sample.jpg')!.id;
+    } finally { catalog.close(); }
+    app = await electron.launch({ args: [path.resolve('apps/desktop/out/main/index.js')], env: { ...process.env, PHOTOALLISAI_USER_DATA: userData } });
+    const page = await app.firstWindow();
+    const card = page.getByRole('option', { name: /sample\.jpg/ });
+    await card.dblclick();
+    const viewer = page.getByRole('region', { name: '看图', exact: true });
+    const versions = viewer.locator('.version-switcher');
+    const source = viewer.locator('.base-image');
+    await expect(source).toHaveAttribute('src', new RegExp(`://original/${jpegId}\\?`));
+    const editor = page.getByRole('region', { name: '照片修图' });
+    const developTab = page.locator('.dock-tabbar').getByRole('button', { name: '修图', exact: true });
+    const detailsTab = page.locator('.dock-tabbar').getByRole('button', { name: '详情', exact: true });
+    const exposure = editor.getByRole('slider', { name: '曝光', exact: true });
+    await expect(editor).toBeHidden();
+    await expect(page.getByRole('button', { name: '编辑 RAW', exact: true })).toHaveCount(0);
+    await developTab.click();
+    await expect(viewer.locator('.developed-preview-image')).toBeVisible({ timeout: 20_000 });
+    await expect(versions).toHaveText('RAW');
+    await detailsTab.click();
+    await expect(source).toHaveAttribute('alt', 'sample.jpg');
+    await expect(source).toHaveAttribute('src', new RegExp(`://original/${jpegId}\\?`));
+    await expect(source).not.toHaveAttribute('src', /develop=/);
+
+    await versions.getByRole('button', { name: 'RAW', exact: true }).click();
+    await expect(source).toHaveAttribute('src', new RegExp(`://preview/${rawId}\\?`));
+    await viewer.locator('.canvas-wrap').press('d');
+    await expect(versions).toHaveText('RAW');
+    await exposure.press('ArrowRight');
+    await expect(editor.getByText('调整已自动保存')).toBeVisible();
+    await detailsTab.click();
+    await expect(versions.getByRole('button', { name: 'RAW', exact: true })).toBeVisible();
+    await expect(source).toHaveAttribute('src', /develop=/);
+    await expect(source).not.toHaveAttribute('src', /source=displayed/);
+    await viewer.locator('.canvas-wrap').press('ArrowRight');
+    await expect(source).toHaveAttribute('alt', 'second.jpg');
+    await expect(viewer.locator('.developed-preview-image')).toHaveCount(0);
+    await viewer.getByRole('button', { name: '关闭看图' }).click();
+
+    await page.evaluate(async () => window.desktopApi.saveAppSettings({ ...(await window.desktopApi.getAppSettings()), mergeRawPairs: false }));
+    await page.getByRole('option', { name: new RegExp(rawName, 'i') }).dblclick();
+    await expect(editor).toBeHidden();
+    await expect(versions.getByRole('button', { name: 'RAW', exact: true })).toBeVisible();
+    await versions.getByRole('button', { name: /原图|当前文件/ }).click();
+    await expect(source).toHaveAttribute('src', new RegExp(`://original/${jpegId}\\?`));
+    await versions.getByRole('button', { name: 'RAW', exact: true }).click();
+    await expect(source).toHaveAttribute('src', new RegExp(`://preview/${rawId}\\?`));
+    await versions.getByRole('button', { name: /原图|当前文件/ }).click();
+    await expect(source).toHaveAttribute('src', new RegExp(`://original/${jpegId}\\?`));
+  } finally {
+    await app?.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test('develops a real catalog RAW pair and exports a full-resolution edit', async () => {
   test.skip(!realRaw || !realJpeg, 'Set PHOTOALLISAI_DEVELOP_TEST_RAW and PHOTOALLISAI_DEVELOP_TEST_JPEG to a real camera pair.');
   test.setTimeout(120_000);
@@ -52,8 +126,7 @@ test('develops a real catalog RAW pair and exports a full-resolution edit', asyn
   try {
     const page = await app.firstWindow();
     const card = page.locator('.catalog-card').filter({ hasText: 'sample.jpg' });
-    await card.click();
-    await card.press('d');
+    await card.dblclick();
     const editor = page.getByRole('region', { name: '照片修图' });
     const viewer = page.getByRole('region', { name: '看图', exact: true });
     const nextPhoto = viewer.locator('.filmstrip').getByRole('option', { name: 'second.jpg', exact: true });
@@ -61,6 +134,7 @@ test('develops a real catalog RAW pair and exports a full-resolution edit', asyn
     await expect(nextPhoto).toBeVisible();
     const sourceLabel = viewer.locator('.version-switcher');
     const preview = viewer.locator('.developed-preview-image');
+    await page.locator('.dock-tabbar').getByRole('button', { name: '修图', exact: true }).click();
     const presetButton = viewer.getByRole('button', { name: '预设', exact: true });
     const presetPage = page.getByRole('dialog', { name: '照片预设' });
     const applyPreset = async (name: string) => {
@@ -320,15 +394,15 @@ test('develops a real catalog RAW pair and exports a full-resolution edit', asyn
     await firstPhoto.click();
     await expect(middle).toHaveAccessibleName('控制点 2，输入 128，输出 136');
     await expect(editor.getByText('正在显影…')).toBeHidden();
-    const editedRaw = await preview.getAttribute('src');
     await viewer.locator('.canvas-wrap').press('Backslash');
     await expect(preview).toHaveAttribute('src', rawDefault!);
     await page.locator('.dock-tabbar').getByRole('button', { name: '详情', exact: true }).click();
     await expect(editor).toBeHidden();
     await expect(viewer).toBeVisible();
-    await expect(sourceLabel).toHaveText('RAW');
-    await expect(preview).toHaveAttribute('src', editedRaw!);
-    await viewer.locator('.canvas-wrap').press('d');
+    await expect(sourceLabel.getByRole('button', { name: 'RAW', exact: true })).toBeVisible();
+    await expect(sourceLabel.getByRole('button', { name: /原图|当前文件/ })).toBeVisible();
+    await expect(viewer.locator('.base-image')).toHaveAttribute('src', /:\/\/original\//);
+    await page.locator('.dock-tabbar').getByRole('button', { name: '修图', exact: true }).click();
     await curveLabel.click();
     await hslLabel.click();
     await expect(editor.getByRole('slider', { name: '曝光' })).toHaveValue('0.1');
@@ -364,7 +438,8 @@ test('develops a real catalog RAW pair and exports a full-resolution edit', asyn
     await secondCard.click({ modifiers: ['ControlOrMeta'] });
     await expect(card).toHaveAttribute('aria-selected', 'true');
     await expect(secondCard).toHaveAttribute('aria-selected', 'true');
-    await secondCard.press('d');
+    await secondCard.press('Space');
+    await viewer.locator('.canvas-wrap').press('d');
     await expect(editor.getByRole('slider', { name: '色温' })).toHaveValue('0');
     await editor.getByRole('slider', { name: '色温' }).press('ArrowRight');
     await expect(nextPhoto.getByRole('img', { name: '已修图' })).toBeVisible();
@@ -425,6 +500,7 @@ test('autosaves and batches temporary photos without linking them to the catalog
     const page = await app.firstWindow();
     const viewer = page.getByRole('region', { name: '临时看图' });
     await expect(viewer).toBeVisible();
+    await expect(page.getByRole('slider', { name: '曝光', exact: true })).toBeHidden();
     await viewer.locator('.canvas-wrap').press('Shift+W');
     const photos = (name: string) => viewer.getByRole('option', { name, exact: true });
     const editor = page.getByRole('region', { name: '照片修图' });
@@ -481,6 +557,13 @@ test('autosaves and batches temporary photos without linking them to the catalog
     await expect(exposure).toHaveValue('0');
     await expect(photos('c.jpg').getByRole('img', { name: '已修图' })).toHaveCount(0);
 
+    await photos('c.CR3').click();
+    await expect(viewer.locator('.version-switcher')).toHaveText('RAW');
+    await page.locator('.dock-tabbar').getByRole('button', { name: '详情', exact: true }).click();
+    await expect(viewer.locator('.base-image')).toHaveAttribute('alt', 'c.jpg');
+    await viewer.locator('.canvas-wrap').press('d');
+    await expect(exposure).toHaveValue('0');
+
     await photos('a.jpg').click();
     await photos('b.jpg').click({ modifiers: ['Shift'] });
     await expect(photos('a.jpg')).toHaveAttribute('aria-selected', 'true');
@@ -526,6 +609,7 @@ test('autosaves and batches temporary photos without linking them to the catalog
 
     app = await launch(files[1]!);
     const reopened = await app.firstWindow();
+    await reopened.getByRole('region', { name: '临时看图' }).locator('.canvas-wrap').press('d');
     const restored = reopened.getByRole('region', { name: '照片修图' });
     await expect(restored.getByRole('slider', { name: '曝光', exact: true })).toHaveValue('0.1');
     await expect(restored.getByRole('slider', { name: '色温', exact: true })).toHaveValue('0.02');

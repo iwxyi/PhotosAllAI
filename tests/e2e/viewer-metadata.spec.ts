@@ -5,6 +5,136 @@ import { _electron as electron, expect, test } from '@playwright/test';
 import { CatalogService } from '../../apps/desktop/src/main/catalog-service';
 import { TaskService } from '../../apps/desktop/src/main/task-service';
 
+test('keeps Details in place while catalog selection loads new metadata', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'photo-inspector-selection-'));
+  const source = path.join(root, 'photos');
+  const userData = path.join(root, 'data');
+  const database = path.join(userData, 'library/catalog.sqlite');
+  let app: Awaited<ReturnType<typeof electron.launch>> | undefined;
+  try {
+    await Promise.all([mkdir(source), mkdir(path.dirname(database), { recursive: true })]);
+    const names = ['A.jpg', 'B.jpg'];
+    const fixtures = ['portrait.jpg', 'coast.jpg'];
+    await Promise.all(names.map((name, index) => copyFile(path.resolve('apps/desktop/src/renderer/public/demo', fixtures[index]!), path.join(source, name))));
+    const catalog = new CatalogService(database);
+    let assets: ReturnType<CatalogService['listAssets']>;
+    try {
+      await catalog.importFolders([source]);
+      assets = catalog.listAssets();
+    } finally { catalog.close(); }
+    app = await electron.launch({ args: [path.resolve('apps/desktop/out/main/index.js')], env: { ...process.env, PHOTOALLISAI_USER_DATA: userData } });
+    const page = await app.firstWindow();
+    await page.getByRole('option', { name: 'A.jpg', exact: true }).waitFor();
+    await app.evaluate(({ ipcMain }, files) => {
+      const state = globalThis as typeof globalThis & { releaseFixtureDetails?: () => void };
+      const pause = new Promise<void>((resolve) => { state.releaseFixtureDetails = resolve; });
+      ipcMain.removeHandler('image.details.v1');
+      ipcMain.handle('image.details.v1', async (_event, id: string) => {
+        const file = files.find((item) => item.id === id);
+        if (!file) throw new Error('Unknown fixture');
+        if (file.name === 'B.jpg') await pause;
+        return { path: file.path, sizeBytes: file.size, modifiedAt: file.modifiedAt, camera: file.name === 'A.jpg' ? '相机 A' : '相机 B' };
+      });
+    }, assets.map((asset) => ({ id: asset.id, name: asset.fileName, path: path.join(source, asset.fileName), size: asset.sizeBytes, modifiedAt: asset.modifiedAt })));
+    const tabs = page.locator('.dock-tabbar');
+    await tabs.getByRole('button', { name: 'AI', exact: true }).click();
+    await tabs.getByRole('button', { name: '详情', exact: true }).click();
+    const select = (name: string) => page.getByRole('option', { name, exact: true }).click();
+    await select('A.jpg');
+    const inspector = page.locator('.inspector-info');
+    const field = (label: string) => inspector.locator('.metadata-list > div').filter({ has: page.getByText(label, { exact: true }) }).locator('strong');
+    const shooting = inspector.locator('.metadata-shooting');
+    if (await shooting.getAttribute('open') === null) await shooting.getByText('拍摄信息', { exact: true }).click();
+    await expect(field('相机')).toHaveText('相机 A');
+    const tags = inspector.getByRole('region', { name: '用户标签' });
+    const originalTop = (await tags.boundingBox())!.y;
+
+    await select('B.jpg');
+    await expect(field('文件名')).toHaveText('B.jpg');
+    await expect(field('文件大小')).toHaveText(/\d/);
+    await expect(field('位置')).not.toHaveText(path.join(source, 'A.jpg'));
+    await expect(field('相机')).toBeEmpty();
+    await expect(field('镜头')).toBeEmpty();
+    expect((await tags.boundingBox())!.y).toBe(originalTop);
+    await app.evaluate(() => {
+      const state = globalThis as typeof globalThis & { releaseFixtureDetails?: () => void };
+      state.releaseFixtureDetails?.();
+    });
+    await expect(field('相机')).toHaveText('相机 B');
+    await expect(field('镜头')).toHaveText('—');
+    expect((await tags.boundingBox())!.y).toBe(originalTop);
+
+    await select('A.jpg');
+    await expect(field('相机')).toHaveText('相机 A', { timeout: 300 });
+  } finally {
+    await app?.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('adds new and existing tags from Details and removes them from only the current photo', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'photo-inspector-tags-'));
+  const source = path.join(root, 'photos');
+  const userData = path.join(root, 'data');
+  const database = path.join(userData, 'library/catalog.sqlite');
+  let app: Awaited<ReturnType<typeof electron.launch>> | undefined;
+  try {
+    await Promise.all([mkdir(source), mkdir(path.dirname(database), { recursive: true })]);
+    const fixture = path.resolve('apps/desktop/src/renderer/public/demo/portrait.jpg');
+    await Promise.all(['A.jpg', 'B.jpg'].map((name) => copyFile(fixture, path.join(source, name))));
+    const catalog = new CatalogService(database);
+    try {
+      await catalog.importFolders([source]);
+      const b = catalog.listAssets().find(({ fileName }) => fileName === 'B.jpg')!;
+      catalog.updateTags({ assetIds: [b.id], addTags: ['常用标签'] });
+    } finally { catalog.close(); }
+    app = await electron.launch({ args: [path.resolve('apps/desktop/out/main/index.js')], env: { ...process.env, PHOTOALLISAI_USER_DATA: userData } });
+    const page = await app.firstWindow();
+    await page.getByRole('option', { name: 'A.jpg', exact: true }).dblclick();
+    const viewer = page.getByRole('region', { name: '看图', exact: true });
+    await expect(viewer).toBeVisible();
+    const details = page.locator('.dock-tabbar').getByRole('button', { name: '详情', exact: true });
+    if (await details.getAttribute('aria-pressed') !== 'true') await details.click();
+    const tags = page.getByRole('region', { name: '用户标签' });
+    const addTag = tags.getByRole('button', { name: '添加标签', exact: true });
+    await expect(addTag).toHaveText('');
+    await addTag.click();
+    const newTag = tags.getByRole('textbox', { name: '搜索或新建标签' });
+    await expect(newTag).toBeFocused();
+    await newTag.fill('人像，夜景');
+    await expect(newTag).toHaveValue('人像，夜景');
+    await newTag.press('Enter');
+    await expect(tags.getByRole('button', { name: '移除标签 人像', exact: true })).toBeVisible();
+    await expect(tags.getByRole('button', { name: '移除标签 夜景', exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: /人像.*1/ })).toBeVisible();
+    await expect(newTag).toHaveValue('');
+    await newTag.fill('常用');
+    const choices = tags.getByRole('group', { name: '已有标签' });
+    await choices.getByRole('button', { name: '常用标签', exact: true }).click();
+    await expect(tags.getByRole('button', { name: '移除标签 常用标签' })).toBeVisible();
+    await expect(page.getByRole('button', { name: /常用标签.*2/ })).toBeVisible();
+    await tags.getByRole('button', { name: '移除标签 常用标签' }).click();
+    await expect(tags.getByRole('button', { name: '移除标签 常用标签' })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: /常用标签.*1/ })).toBeVisible();
+    await tags.getByRole('button', { name: '移除标签 夜景' }).click();
+    await expect(tags.getByRole('button', { name: '移除标签 夜景' })).toHaveCount(0);
+    await choices.getByRole('button', { name: '夜景', exact: true }).click();
+    await expect(tags.getByRole('button', { name: '移除标签 夜景' })).toBeVisible();
+    await newTag.press('Escape');
+    await expect(newTag).toHaveCount(0);
+    await expect(addTag).toBeFocused();
+    await expect(viewer).toBeVisible();
+    await viewer.locator('.canvas-wrap').press('ArrowRight');
+    await expect(tags.getByRole('button', { name: '移除标签 常用标签' })).toBeVisible();
+    await expect(tags.getByRole('button', { name: '移除标签 人像' })).toHaveCount(0);
+    await viewer.locator('.canvas-wrap').press('ArrowLeft');
+    await expect(tags.getByText('人像', { exact: true })).toBeVisible();
+  } finally {
+    await app?.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('viewer rating and color update immediately and persist after reopening', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'photo-viewer-metadata-'));
   const userData = path.join(root, 'data');

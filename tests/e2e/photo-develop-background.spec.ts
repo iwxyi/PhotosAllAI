@@ -53,11 +53,9 @@ Image.new('RGB', (48, 48), (209, 59, 25)).save(sys.argv[3])`, source, candidate,
         kind: 'nanobanana-compatible', enabled: true, apiKey: 'test-key'
       }), address.port);
       const card = page.locator('.catalog-card').filter({ hasText: 'photo.png' });
-      await card.click();
-      await card.press('d');
+      await card.dblclick();
       const viewer = page.getByRole('region', { name: '看图', exact: true });
       const canvas = viewer.locator('.canvas-wrap');
-      await expect(viewer.getByRole('img', { name: '修图预览' })).toBeVisible();
       await canvas.press('r');
       const crop = viewer.getByRole('img', { name: '裁剪画布' });
       await expect(crop).toBeVisible();

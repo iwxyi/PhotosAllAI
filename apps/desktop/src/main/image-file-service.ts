@@ -28,6 +28,21 @@ export class ImageFileService {
     return this.temporaryIndex?.resolve(id) ?? this.#temporary.get(id) ?? null;
   }
 
+  async resolveTemporaryPreviewCompanion(id: string): Promise<CatalogAsset | null> {
+    const raw = this.resolveTemporary(id);
+    if (!raw || identifyMediaFormat(raw)?.id !== 'raw') return null;
+    const directory = path.dirname(raw);
+    const stem = path.basename(raw, path.extname(raw)).toLowerCase();
+    const entries = await readdir(directory, { withFileTypes: true }).catch(() => []);
+    const matches = entries.filter((entry) => entry.isFile() && /\.jpe?g$/iu.test(entry.name)
+      && path.basename(entry.name, path.extname(entry.name)).toLowerCase() === stem);
+    if (matches.length !== 1 || this.resolveTemporary(id) !== raw) return null;
+    const file = path.join(directory, matches[0]!.name);
+    const companionId = [...this.#temporary].find(([, candidate]) => candidate === file)?.[0] ?? randomUUID();
+    this.#temporary.set(companionId, file);
+    return this.#temporaryAsset(companionId, file);
+  }
+
   async captureForGrouping(id: string): Promise<{ device: string; time: number } | null> {
     const file = this.resolve(id);
     if (!file) throw new Error('照片不可用');

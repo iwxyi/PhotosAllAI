@@ -1,8 +1,65 @@
 import path from 'node:path';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { _electron as electron, expect, test } from '@playwright/test';
 import { galleryInspectionScript } from '../../apps/desktop/src/main/gallery-inspection';
+import { CatalogService } from '../../apps/desktop/src/main/catalog-service';
+import type { CatalogAssetPage } from '@photoallisai/contracts';
+
+test('a cold folder adds photos to masonry only after their proportions are known', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'photo-masonry-cold-folder-'));
+  const photos = path.join(directory, 'Cold folder');
+  const library = path.join(directory, 'library');
+  const fixtures = path.resolve('apps/desktop/src/renderer/public/demo');
+  await Promise.all([mkdir(photos), mkdir(library)]);
+  await Promise.all(['portrait.jpg', 'coast.jpg'].map((name) => copyFile(path.join(fixtures, name), path.join(photos, name))));
+  const catalog = new CatalogService(path.join(library, 'catalog.sqlite'));
+  try {
+    await catalog.importFolders([photos]);
+    const coast = catalog.listAssetPage({ limit: 10 }).items.find((asset) => asset.fileName === 'coast.jpg')!;
+    catalog.saveDimensions(coast.id, 1800, 1197);
+  } finally { catalog.close(); }
+  const app = await electron.launch({ args: [path.resolve('apps/desktop/out/main/index.js')], env: { ...process.env, PHOTOALLISAI_USER_DATA: directory } });
+  try {
+    const page = await app.firstWindow();
+    await app.evaluate(({ ipcMain }) => {
+      type Handler = (...args: unknown[]) => Promise<unknown>;
+      const state = process as typeof process & { releaseDimensions?: () => void };
+      const gate = new Promise<void>((resolve) => { state.releaseDimensions = resolve; });
+      const handlers = (ipcMain as unknown as { _invokeHandlers: Map<string, Handler> })._invokeHandlers;
+      const pageChannel = 'catalog.assets.page.v1';
+      const detailsChannel = 'image.details.page.v1';
+      const readPage = handlers.get(pageChannel)!;
+      const readDetails = handlers.get(detailsChannel)!;
+      ipcMain.removeHandler(pageChannel);
+      ipcMain.removeHandler(detailsChannel);
+      ipcMain.handle(pageChannel, async (...args) => {
+        const result = await readPage(...args) as CatalogAssetPage;
+        return { ...result, items: result.items.map((item) => {
+          if (item.fileName !== 'portrait.jpg') return item;
+          const { width: _width, height: _height, ...unindexed } = item;
+          return unindexed;
+        }) };
+      });
+      ipcMain.handle(detailsChannel, async (...args) => { await gate; return readDetails(...args); });
+    });
+    await page.evaluate(() => localStorage.setItem('photoallisai.catalog-view-mode', 'masonry'));
+    await page.reload();
+    await page.getByRole('treeitem', { name: /^Cold folder/ }).click();
+    const gallery = page.locator('.catalog-masonry');
+    await expect(gallery.getByRole('option', { name: 'coast.jpg' })).toBeVisible();
+    await expect(gallery.getByRole('option', { name: 'portrait.jpg' })).toHaveCount(0);
+    await app.evaluate(() => (process as typeof process & { releaseDimensions?: () => void }).releaseDimensions?.());
+    const portrait = gallery.getByRole('option', { name: 'portrait.jpg' });
+    await expect(portrait).toBeVisible();
+    const frame = await portrait.locator('.catalog-card-image').boundingBox();
+    expect(frame!.width / frame!.height).toBeCloseTo(1800 / 2251, 1);
+  } finally {
+    await app.evaluate(() => (process as typeof process & { releaseDimensions?: () => void }).releaseDimensions?.()).catch(() => undefined);
+    await app.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
 
 test('group headings align with the first image row in both waterfall views', async () => {
   const directory = await mkdtemp(path.join(tmpdir(), 'photo-group-spacing-'));

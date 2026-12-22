@@ -1,5 +1,5 @@
 import { execFile as execFileCallback } from 'node:child_process';
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -9,7 +9,7 @@ import { _electron as electron, expect, test } from '@playwright/test';
 const execFile = promisify(execFileCallback);
 const requireDesktop = createRequire(path.resolve('apps/desktop/package.json'));
 
-test('plays temporary video and shows its duration after the folder is linked', async () => {
+test('navigates through videos and shows filmstrip duration in temporary and catalog viewers', async () => {
   test.setTimeout(90_000);
   const directory = await mkdtemp(path.join(tmpdir(), 'photoallisai-temporary-video-'));
   const sourceFolder = path.join(directory, 'source');
@@ -17,6 +17,8 @@ test('plays temporary video and shows its duration after the folder is linked', 
   const source = path.join(sourceFolder, 'clip.mp4');
   const ffmpeg = (requireDesktop('@ffmpeg-installer/ffmpeg') as { path: string }).path;
   await execFile(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=160x90:rate=15', '-t', '1', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', source], { timeout: 15_000 });
+  const image = path.resolve('apps/desktop/src/renderer/public/demo/portrait.jpg');
+  await Promise.all(['a.jpg', 'z.jpg'].map((name) => copyFile(image, path.join(sourceFolder, name))));
   const app = await electron.launch({ args: [path.resolve('apps/desktop/out/main/index.js'), source], env: { ...process.env, PHOTOALLISAI_USER_DATA: path.join(directory, 'user-data') } });
   try {
     const page = await app.firstWindow();
@@ -30,6 +32,20 @@ test('plays temporary video and shows its duration after the folder is linked', 
     await video.evaluate(async (element) => { await (element as HTMLVideoElement).play(); });
     await expect.poll(() => video.evaluate((element) => (element as HTMLVideoElement).currentTime)).toBeGreaterThan(0);
     expect(await page.evaluate(() => window.desktopApi.listCatalogFolders())).toEqual([]);
+    const temporaryBadge = viewer.getByRole('option', { name: 'clip.mp4', exact: true }).getByLabel('视频时长 0:01', { exact: true });
+    await expect(temporaryBadge).toBeVisible({ timeout: 15_000 });
+    expect(await temporaryBadge.evaluate((badge) => {
+      const card = badge.parentElement!.getBoundingClientRect();
+      const position = badge.getBoundingClientRect();
+      return card.right - position.right < 20 && card.bottom - position.bottom < 45;
+    })).toBe(true);
+    await viewer.getByRole('slider', { name: '播放进度' }).focus();
+    await page.keyboard.press('ArrowRight');
+    await expect(viewer.locator('.viewer-title')).toContainText('z.jpg');
+    await page.keyboard.press('ArrowLeft');
+    await expect(viewer.locator('.viewer-title')).toContainText('clip.mp4');
+    await page.keyboard.press('ArrowLeft');
+    await expect(viewer.locator('.viewer-title')).toContainText('a.jpg');
 
     await viewer.getByRole('button', { name: '关闭看图' }).click();
     await expect(viewer).toBeHidden();
@@ -55,9 +71,22 @@ test('plays temporary video and shows its duration after the folder is linked', 
     const thumbnail = card.locator('img.is-ready').first();
     await expect(thumbnail).toBeVisible();
     expect(await thumbnail.evaluate((image: HTMLImageElement) => image.naturalWidth)).toBeGreaterThan(0);
-    await card.dblclick();
-    const linkedVideo = page.getByRole('region', { name: '看图', exact: true }).locator('video');
+    await page.getByRole('option', { name: 'a.jpg', exact: true }).dblclick();
+    const linkedViewer = page.getByRole('region', { name: '看图', exact: true });
+    const linkedBadge = linkedViewer.getByRole('option', { name: 'clip.mp4', exact: true }).getByLabel('视频时长 0:01', { exact: true });
+    await expect(linkedBadge).toBeVisible();
+    await linkedViewer.locator('.canvas-wrap').focus();
+    await page.keyboard.press('ArrowRight');
+    const linkedVideo = linkedViewer.locator('video');
     await expect.poll(() => linkedVideo.evaluate((element) => (element as HTMLVideoElement).currentTime)).toBeGreaterThan(0);
+    await expect(linkedViewer.locator('.canvas-wrap')).toBeFocused();
+    await page.keyboard.press('ArrowRight');
+    await expect(linkedViewer.locator('.viewer-title')).toContainText('z.jpg');
+    await page.keyboard.press('ArrowLeft');
+    await expect(linkedViewer.locator('.viewer-title')).toContainText('clip.mp4');
+    await linkedViewer.getByRole('slider', { name: '音量' }).focus();
+    await page.keyboard.press('ArrowLeft');
+    await expect(linkedViewer.locator('.viewer-title')).toContainText('a.jpg');
   } finally {
     await app.close();
     await rm(directory, { recursive: true, force: true });

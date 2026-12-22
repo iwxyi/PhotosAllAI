@@ -246,12 +246,13 @@ export function registerPhotoDevelop(catalog: CatalogService, imageFiles: ImageF
     return (await cached.pairs).get(basename(file, extname(file)).toLowerCase());
   }
 
-  async function resolveTarget(assetId: string, preferredRawId?: string): Promise<Target | null> {
+  async function resolveTarget(assetId: string, preferredRawId?: string, exactSource = false): Promise<Target | null> {
     const temporary = imageFiles.resolveTemporary(assetId);
     if (temporary) {
       const canonical = await realpath(temporary).catch(() => null);
       if (!canonical || !(await stat(canonical).catch(() => null))?.isFile()) return null;
       const catalogId = catalog.findActiveAssetIdByPath(canonical);
+      if (exactSource) return buildTarget(assetId, canonical, catalogId ?? undefined);
       if (catalogId) {
         const target = await resolveTarget(catalogId);
         if (target?.raw) return { ...target, id: assetId };
@@ -264,6 +265,7 @@ export function registerPhotoDevelop(catalog: CatalogService, imageFiles: ImageF
     }
     const source = catalog.resolveAssetFile(assetId);
     if (!source) return null;
+    if (exactSource) return existsSync(source.path) ? buildTarget(assetId, source.path, assetId) : null;
     // A verified, available RAW companion is the edit source for the whole exposure.
     const rawId = preferredRawId ?? catalog.listRawSourceIds([assetId])[0] ?? assetId;
     const raw = rawId === assetId ? source : catalog.resolveAssetFile(rawId);
@@ -345,16 +347,17 @@ export function registerPhotoDevelop(catalog: CatalogService, imageFiles: ImageF
     return Promise.all([...new Set([...pendingSaves.keys(), ...writing.keys()])].map(flushSaves));
   }
 
-  async function getPublished(assetId: string, size: 'preview' | 'full', priority: PreviewPriority = 'visible'): Promise<string | null> {
+  async function getPublished(assetId: string, size: 'preview' | 'full', priority: PreviewPriority = 'visible', exactSource = false): Promise<string | null> {
     if (size === 'full') await flushAllSaves();
-    const target = await resolveTarget(assetId);
+    const target = await resolveTarget(assetId, undefined, exactSource);
     if (!target || !isPhotoDevelopEdited(target.adjustments)) return null;
     const version = await stat(target.path);
     const fullFile = publicationFile(target, 'full', version).file;
-    if (existsSync(fullFile)) rememberPublished(assetId, target, fullFile, version.ctimeMs);
-    else if (size === 'preview' && !scheduled.has(target.path) && !backgroundPublications.has(target.path)) schedulePublication(target);
+    if (existsSync(fullFile)) {
+      if (!exactSource) rememberPublished(assetId, target, fullFile, version.ctimeMs);
+    } else if (!exactSource && size === 'preview' && !scheduled.has(target.path) && !backgroundPublications.has(target.path)) schedulePublication(target);
     const file = await publish(target, size, priority);
-    if (size === 'full' && JSON.stringify(target.adjustments) === JSON.stringify(getEdits(target))) {
+    if (!exactSource && size === 'full' && JSON.stringify(target.adjustments) === JSON.stringify(getEdits(target))) {
       rememberPublished(assetId, target, file, version.ctimeMs);
     }
     return file;
@@ -554,7 +557,10 @@ export function registerPhotoDevelop(catalog: CatalogService, imageFiles: ImageF
         visibleTemporarySources.set(id, target.path);
         if (visibleTemporarySources.size > 512) visibleTemporarySources.delete(visibleTemporarySources.keys().next().value!);
       }
-      return isPhotoDevelopEdited(target?.adjustments ?? null) ? id : null;
+      if (isPhotoDevelopEdited(target?.adjustments ?? null)) return id;
+      if ((rawIds[index] ?? id) === id && !imageFiles.resolveTemporary(id)) return null;
+      const exact = await resolveTarget(id, undefined, true);
+      return isPhotoDevelopEdited(exact?.adjustments ?? null) ? id : null;
     }));
     return results.filter((id) => id !== null);
   });

@@ -3101,6 +3101,10 @@ export class CatalogService {
     return rows.map((row) => catalogTagSchema.parse({ id: row.id, name: row.name, assetCount: row.asset_count }));
   }
 
+  listTagChoices(): Pick<CatalogTag, 'id' | 'name'>[] {
+    return this.#database.prepare('SELECT id, name FROM tags ORDER BY name COLLATE NOCASE, id').all() as Pick<CatalogTag, 'id' | 'name'>[];
+  }
+
   deleteTag(rawTagId: string): void {
     const tagId = deleteCatalogTagInputSchema.parse(rawTagId);
     this.#database.exec('BEGIN IMMEDIATE');
@@ -3189,7 +3193,6 @@ export class CatalogService {
           DELETE FROM asset_tags
           WHERE asset_id IN (${assetPlaceholders}) AND tag_id IN (${tagPlaceholders})
         `).run(...assetIds, ...input.removeTagIds);
-        this.#database.prepare('DELETE FROM tags WHERE id NOT IN (SELECT DISTINCT tag_id FROM asset_tags)').run();
       }
       this.#database.exec('COMMIT');
     } catch (error) {

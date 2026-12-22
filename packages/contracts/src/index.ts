@@ -1744,6 +1744,7 @@ export interface DesktopApi {
   listCatalogAssetPage(input: ListCatalogAssetsInput, diagnosticId?: string, previewWorkflow?: boolean): Promise<CatalogAssetPage>;
   startCatalogGrouping(id: string, input: ListCatalogAssetsInput, mode: CatalogGroupingMode, gap: number): Promise<CatalogGroupingPage | null>;
   resolveCatalogRawSources(assetIds: string[]): Promise<Array<CatalogAsset | null>>;
+  resolveCatalogPreviewCompanion(assetId: string): Promise<CatalogAsset | null>;
   readCatalogGrouping(id: string, offset: number): Promise<CatalogGroupingPage | null>;
   catalogGroupingProgress(id: string): Promise<{ scanned: number; matching: boolean } | null>;
   cancelCatalogGrouping(id: string): Promise<void>;
@@ -1754,6 +1755,7 @@ export interface DesktopApi {
   onCatalogFolderNavigationChanged(listener: () => void): () => void;
   listCatalogFolderNavigation(input: { expandedIds: string[]; selectedFolderIds: string[] }): Promise<CatalogFolderNavigation>;
   listCatalogTags(): Promise<CatalogTag[]>;
+  listCatalogTagChoices(): Promise<Pick<CatalogTag, 'id' | 'name'>[]>;
   deleteCatalogTag(tagId: DeleteCatalogTagInput): Promise<void>;
   listCatalogAlbums(): Promise<CatalogAlbum[]>;
   listCatalogSmartCollections(): Promise<CatalogSmartCollection[]>;

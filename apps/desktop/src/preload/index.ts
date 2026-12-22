@@ -121,6 +121,7 @@ const api: DesktopApi = {
   reportCatalogTiming: (sample) => ipcRenderer.send('catalog.performance.v1', sample),
   startCatalogGrouping: (id, input, mode, gap) => ipcRenderer.invoke('catalog.grouping.start.v1', id, input, mode, gap),
   resolveCatalogRawSources: (assetIds) => ipcRenderer.invoke('catalog.raw-sources.v1', assetIds),
+  resolveCatalogPreviewCompanion: (assetId) => ipcRenderer.invoke('catalog.preview-companion.v1', assetId),
   readCatalogGrouping: (id, offset) => ipcRenderer.invoke('catalog.grouping.page.v1', id, offset),
   catalogGroupingProgress: (id) => ipcRenderer.invoke('catalog.grouping.progress.v1', id),
   cancelCatalogGrouping: (id) => ipcRenderer.invoke('catalog.grouping.cancel.v1', id),
@@ -144,6 +145,8 @@ const api: DesktopApi = {
     ipcRenderer.invoke('catalog.folders.navigation.v1', input) as ReturnType<DesktopApi['listCatalogFolderNavigation']>,
   listCatalogTags: () =>
     ipcRenderer.invoke('catalog.tags.list.v1') as ReturnType<DesktopApi['listCatalogTags']>,
+  listCatalogTagChoices: () =>
+    ipcRenderer.invoke('catalog.tags.choices.v1') as ReturnType<DesktopApi['listCatalogTagChoices']>,
   deleteCatalogTag: (tagId) =>
     ipcRenderer.invoke('catalog.tags.delete.v1', tagId) as ReturnType<DesktopApi['deleteCatalogTag']>,
   listCatalogAlbums: () =>
