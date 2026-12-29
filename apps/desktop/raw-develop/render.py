@@ -17,6 +17,7 @@ from skimage.color import hsv2rgb, lab2rgb, rgb2hsv, rgb2lab
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 from detail import apply_detail
+from film import render_film
 from geometry import Framing
 from masks import MaskRaster, SCENE_LABELS, available_regions, scene_prediction, semantic_prediction, semantic_regions
 
@@ -26,6 +27,7 @@ PARAMS = np.array(CALIBRATION['parameters'], dtype=np.float32)
 CURVE = PchipInterpolator(CALIBRATION['curve_nodes'], np.r_[0, PARAMS[:6], 100])
 CHROMA = PARAMS[6:].reshape(4, 2)
 WEIGHTS = np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
+RAW_EXPOSURE_OFFSET = 0.65
 LENS_DB = lf.Database(paths=[str(ROOT / 'canon-rf.xml')], load_bundled=False, load_common=False)
 PREVIEW_EDGE = 1500
 DRAFT_EDGE = 900
@@ -384,6 +386,9 @@ def render(linear, request, prediction=None, scene=None):
     gains = 2**np.array([edit['exposure'] + .32 * warmth + .12 * tint,
                          edit['exposure'] - .13 * tint,
                          edit['exposure'] - .32 * warmth + .12 * tint], dtype=np.float32)
+    film = edit.get('film')
+    print_rgb = (render_film(linear, film, request.get('filmDirectory'), gains, RAW_EXPOSURE_OFFSET if raw else 0)
+                 if film else None)
     curve = lighting_curve(edit)
     curve_luts = request.get('curveLuts')
     hsl = hsl_offsets(edit.get('hsl'))
@@ -405,7 +410,8 @@ def render(linear, request, prediction=None, scene=None):
     diagnostic = request.get('diagnostic')
     frame = np.empty(linear.shape, dtype=np.uint8)
     for start in range(0, len(linear), 256):
-        band = np.maximum(linear[start:start + 256] * gains, 0)
+        band = (np.maximum(linear[start:start + 256] * gains, 0) if print_rgb is None
+                else srgb_to_linear(print_rgb[start:start + 256].astype(np.float32) / 65535))
         local_tone = []
         if masks or overlay is not None:
             local_ev = np.zeros(band.shape[:2], dtype=np.float32)
@@ -429,8 +435,8 @@ def render(linear, request, prediction=None, scene=None):
                 if local_wb is not None:
                     ev = ev + local_wb
                 band *= np.exp2(np.clip(ev, -8, 8))
-        if raw:
-            band *= 2**0.65
+        if raw and print_rgb is None:
+            band *= 2**RAW_EXPOSURE_OFFSET
             band = band / (1 + .55 * band)
         if curve is not None:
             band = apply_lighting(band, curve)
@@ -438,7 +444,7 @@ def render(linear, request, prediction=None, scene=None):
             if tone is not None:
                 band += weight * (apply_lighting(band, tone) - band)
         rgb = np.clip(linear_to_srgb(band), 0, 1)
-        if tuned:
+        if tuned and print_rgb is None:
             rgb = camera_grade(rgb)
         for weight, _, saturation in local_tone:
             if saturation:

@@ -209,6 +209,15 @@ export async function exportVideoEdit(input: VideoEditInput, resolve: (assetId: 
       }
     }
     const preparedImages = new Map<string, string>();
+    if (segments.some(({ look }) => look === 'portra400')) {
+      const { videoFilmLut } = await import('./video-film');
+      const { size, rgb } = await videoFilmLut();
+      const lines = [`LUT_3D_SIZE ${size}`];
+      for (let i = 0; i < rgb.length; i += 3) {
+        lines.push(`${rgb[i]! / 65535} ${rgb[i + 1]! / 65535} ${rgb[i + 2]! / 65535}`);
+      }
+      await writeFile(path.join(temporaryDirectory, 'portra400.cube'), lines.join('\n') + '\n');
+    }
     const finalPartFlags = only ? fastStart : [];
     const encodeTimeOnly = timeOnly && (lossless || (first.width % 2 === 0 && first.height % 2 === 0
       && (only || sources.size === 1 && first.hasAudio)));
@@ -218,6 +227,7 @@ export async function exportVideoEdit(input: VideoEditInput, resolve: (assetId: 
       const { duration } = timing;
       const { video: videoSpeed, audio: audioRetime } = retimeFilters(timing);
       const audioSpeed = source.hasAudio && audioRetime ? ['-af', audioRetime] : [];
+      const filmFilter = segment.look === 'portra400' ? ',lut3d=file=portra400.cube:interp=trilinear' : '';
       const effects: string[] = [];
       if (segment.lut) {
         const lut = resource?.('lut', segment.lut.id);
@@ -227,7 +237,7 @@ export async function exportVideoEdit(input: VideoEditInput, resolve: (assetId: 
         effects.push(`lut3d=file=${localName}`);
       }
       const presets = { original: '', soft: 'eq=contrast=0.91:brightness=0.025:saturation=0.83',
-        vivid: 'eq=contrast=1.08:saturation=1.30', mono: 'hue=s=0', warm: 'colorbalance=rs=0.035:bs=-0.045' };
+        vivid: 'eq=contrast=1.08:saturation=1.30', mono: 'hue=s=0', warm: 'colorbalance=rs=0.035:bs=-0.045', portra400: '' };
       const look = presets[segment.look ?? 'original'];
       if (look) effects.push(look);
       if (segment.color) effects.push(`eq=brightness=${segment.color.brightness}:contrast=${segment.color.contrast}:saturation=${segment.color.saturation}`);
@@ -283,9 +293,15 @@ export async function exportVideoEdit(input: VideoEditInput, resolve: (assetId: 
         const args = ['-hide_banner', '-loglevel', 'error', '-nostdin', ...inputArgs];
         if (source.isImage) args.push('-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000');
         if (artwork) args.push('-i', artwork);
-        const frame = `${videoSpeed}crop=${width}:${height}:${x}:${y}${transform.scale === 1 ? '' : `,scale=${outputWidth}:${outputHeight}:flags=lanczos`},setsar=1${repeatFrame}${videoEffects}`;
+        const frame = `${videoSpeed}crop=${width}:${height}:${x}:${y}${transform.scale === 1 ? '' : `,scale=${outputWidth}:${outputHeight}:flags=lanczos`},setsar=1${filmFilter}${repeatFrame}${videoEffects}`;
         args.push('-t', String(duration), '-map', artwork ? '[vout]' : '0:v:0', '-map', source.isImage ? '1:a:0' : '0:a:0?', ...audioSpeed,
           ...(artwork ? ['-filter_complex', `[0:v]${frame}[base];${overlay(source.isImage ? 2 : 1)}`] : ['-vf', frame]));
+        if (filmFilter && !source.isImage && !videoSpeed) {
+          // Keep the source's presentation times, including video/audio start offsets.
+          args.push('-vsync', 'vfr');
+          // The bundled MOV muxer can miscalculate duration when it regenerates a camera timecode track with VFR.
+          if (!lossless) args.push('-write_tmcd', '0');
+        }
         args.push(...(lossless ? [...losslessVideoArgs, ...(source.pixelFormat ? ['-pix_fmt', source.pixelFormat] : [])] : compatibleVideoArgs),
           '-c:a', lossless ? 'pcm_s24le' : 'aac', ...(lossless ? [] : ['-b:a', '192k']), '-map_metadata', '0', ...finalPartFlags, '-y', part);
         await run(ffmpeg, args, temporaryDirectory);
@@ -305,7 +321,7 @@ export async function exportVideoEdit(input: VideoEditInput, resolve: (assetId: 
       if (artwork) args.push('-i', artwork);
       const outputFilter = artwork ? `[base];${overlay(source.hasAudio ? 1 : 2)}` : '[vout]';
       args.push('-t', String(duration), '-map', '[vout]', '-map', source.hasAudio ? '0:a:0' : '1:a:0', ...audioSpeed,
-        '-filter_complex', `color=c=black:s=${targetWidth}x${targetHeight}:r=30:d=${imagePath ? 1 : duration}[bg];[0:v:0]${videoSpeed || 'setpts=PTS-STARTPTS,'}crop=${width}:${height}:${x}:${y},scale=${outputWidth}:${outputHeight}:flags=lanczos[fg];[bg][fg]overlay=${outputX}:${outputY}:shortest=1:format=auto,setsar=1,format=${lossless ? 'yuv444p' : 'yuv420p'}${repeatFrame}${videoEffects}${outputFilter}`,
+        '-filter_complex', `color=c=black:s=${targetWidth}x${targetHeight}:r=30:d=${imagePath ? 1 : duration}[bg];[0:v:0]${videoSpeed || 'setpts=PTS-STARTPTS,'}crop=${width}:${height}:${x}:${y},scale=${outputWidth}:${outputHeight}:flags=lanczos${filmFilter}[fg];[bg][fg]overlay=${outputX}:${outputY}:shortest=1:format=auto,setsar=1,format=${lossless ? 'yuv444p' : 'yuv420p'}${repeatFrame}${videoEffects}${outputFilter}`,
         ...(lossless ? [...losslessVideoArgs, '-pix_fmt', 'yuv444p'] : compatibleVideoArgs),
         '-c:a', lossless ? 'pcm_s24le' : 'aac', ...(lossless ? [] : ['-b:a', '192k', '-ar', '48000', '-ac', '2']),
         '-map_metadata', '0', ...finalPartFlags, '-y', part);

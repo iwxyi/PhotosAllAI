@@ -40,6 +40,8 @@ const api: DesktopApi = {
   getAutoFilmProgress: () => ipcRenderer.invoke('video.projects.auto-progress'),
   importVideoProjectResource: (kind) => ipcRenderer.invoke('video.projects.resource', kind),
   exportVideoEdit: (input) => ipcRenderer.invoke('video.edit.export.v1', input) as ReturnType<DesktopApi['exportVideoEdit']>,
+  videoFilmAvailable: () => ipcRenderer.invoke('video.edit.film-available.v1'),
+  videoFilmLut: () => ipcRenderer.invoke('video.edit.film-lut.v1'),
   restoreVideoEdit: (input) => ipcRenderer.invoke('video.edit.restore.v1', input) as ReturnType<DesktopApi['restoreVideoEdit']>,
   getCacheActivity: () => ipcRenderer.invoke('cache.activity.v1') as ReturnType<DesktopApi['getCacheActivity']>,
   cancelPreviewRequest: (requestId) => ipcRenderer.send('image.preview.cancel.v1', requestId),
@@ -173,6 +175,16 @@ const api: DesktopApi = {
   chooseLightroomTarget: () => ipcRenderer.invoke('lightroom.target.choose.v1') as ReturnType<DesktopApi['chooseLightroomTarget']>,
   previewLightroomImport: (input) => ipcRenderer.invoke('lightroom.import.preview.v1', input) as ReturnType<DesktopApi['previewLightroomImport']>,
   applyLightroomImport: (token) => ipcRenderer.invoke('lightroom.import.apply.v1', token) as ReturnType<DesktopApi['applyLightroomImport']>,
+  listCatalogSocialLinks: (assetIds) =>
+    ipcRenderer.invoke('catalog.social-links.list.v1', assetIds) as ReturnType<DesktopApi['listCatalogSocialLinks']>,
+  onCatalogSocialLinksChanged: (listener) => {
+    const channel = 'catalog.social-links.changed.v1';
+    const handler = () => listener();
+    ipcRenderer.on(channel, handler);
+    return () => ipcRenderer.removeListener(channel, handler);
+  },
+  updateCatalogSocialLink: (input) =>
+    ipcRenderer.invoke('catalog.social-links.update.v1', input) as ReturnType<DesktopApi['updateCatalogSocialLink']>,
   updateCatalogTags: (input) =>
     ipcRenderer.invoke('catalog.tags.update.v1', input) as ReturnType<DesktopApi['updateCatalogTags']>,
   moveCatalogAssets: (input) =>

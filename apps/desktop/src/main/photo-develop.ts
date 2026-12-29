@@ -15,6 +15,7 @@ import { identifyMediaFormat } from './media-format-registry';
 import { DEFAULT_COLOR, DEFAULT_DETAIL, DEFAULT_PHOTO_DEVELOP, effectivePhotoDevelop, isPhotoDevelopEdited } from '../shared/photo-develop-settings';
 import { renderPhotoArtwork } from './artwork-render';
 import { compileCurveLuts } from '../shared/photo-develop-curve';
+import { rawDevelopInterpreter, rawDevelopScript, spektraLabDirectory } from './raw-develop-runtime';
 
 const workerResult = z.object({
   width: z.number().int().positive(), height: z.number().int().positive(), optics: z.boolean(),
@@ -49,12 +50,9 @@ export type PreparedPhotoDevelopBackground = {
 };
 
 function newDevelopWorker(owner = -1, sources: Target[] = []) {
-  const binary = process.platform === 'win32' ? join('Scripts', 'python.exe') : join('bin', 'python');
-  const interpreter = process.env.PHOTOALLISAI_RAW_PYTHON
-    ?? [join(app.getPath('userData'), 'raw-develop', binary), resolve(__dirname, '../../../../.cache/raw-develop', binary)].find(existsSync);
+  const interpreter = rawDevelopInterpreter();
   if (!interpreter) throw new Error('修图引擎尚未安装。请先配置 RAW 显影环境。');
-  const script = app.isPackaged ? join(process.resourcesPath, 'raw-develop', 'render.py') : resolve(__dirname, '../../raw-develop/render.py');
-  return new DevelopSession(owner, sources, interpreter, script);
+  return new DevelopSession(owner, sources, interpreter, rawDevelopScript('render.py'));
 }
 
 export async function preparePhotoDevelopBackground(
@@ -521,7 +519,7 @@ export function registerPhotoDevelop(catalog: CatalogService, imageFiles: ImageF
     }
     const sources = session.sources.map(({ id, fileName, format, raw, adjustments }) => ({ id, fileName, format, raw, adjustments }));
     return { sessionId: session.id, sources, semanticAvailable: existsSync(session.semanticModel), sceneAvailable: existsSync(session.sceneModel),
-      backgroundAvailable: Boolean(catalog.resolveAssetFile(assetId)) };
+      backgroundAvailable: Boolean(catalog.resolveAssetFile(assetId)), filmAvailable: session.filmAvailable };
   });
 
   const editContext = (ownerId: number, request: PhotoDevelopRequest) => {
@@ -905,6 +903,10 @@ class DevelopSession {
     return process.env.PHOTOALLISAI_SCENE_MODEL ?? resolve(dirname(this.interpreter), '../models/segformer-b0-ade.onnx');
   }
 
+  get filmAvailable(): boolean {
+    return Boolean(spektraLabDirectory(this.interpreter));
+  }
+
   enqueue<T>(work: () => Promise<T>): Promise<T> {
     const pending = this.#tail.catch(() => undefined).then(() => {
       if (this.closed) throw new Error('修图会话已关闭。');
@@ -948,7 +950,8 @@ class DevelopSession {
     try {
       const adjustments = effectivePhotoDevelop(input.adjustments);
       const curveLuts = compileCurveLuts(adjustments.curves);
-      worker.stdin.write(`${JSON.stringify({ ...input, adjustments, curveLuts, semanticModel: this.semanticModel, sceneModel: this.sceneModel })}\n`);
+      worker.stdin.write(`${JSON.stringify({ ...input, adjustments, curveLuts, semanticModel: this.semanticModel,
+        sceneModel: this.sceneModel, filmDirectory: adjustments.film ? spektraLabDirectory(this.interpreter) : undefined })}\n`);
       const response = await this.#lines!.next();
       if (response.done) throw new Error(`显影引擎不可用或超时。${this.#workerError ? ` ${this.#workerError}` : ''}`);
       const parsed: unknown = JSON.parse(response.value);

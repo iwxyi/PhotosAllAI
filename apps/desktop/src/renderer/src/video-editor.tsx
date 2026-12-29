@@ -6,9 +6,10 @@ import { videoClipTiming, videoOutputToSource, videoPlaybackRateAt, videoProject
 import type { VideoProject, VideoProjectTimeline } from '@photoallisai/contracts';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ArrowDownToLine, ArrowLeft, ArrowLeftToLine, ArrowRight, ArrowRightToLine, ArrowUpToLine, Check, ChevronDown, Copy, Crop, LoaderCircle, Magnet, Move, Pause, Pencil, Play, Redo2, Scan, Scissors, Trash2, Undo2, Volume2, VolumeX } from 'lucide-react';
-import type { VideoEditInput } from '@photoallisai/contracts';
+import type { VideoEditInput, VideoFilmLut } from '@photoallisai/contracts';
 import { mediaTypeForFormat, videoEditInputSchema } from '@photoallisai/contracts';
 import { droppedAssetIds, hasAssetDrag } from './asset-drag-session';
+import { VideoFilmPreview } from './video-film-preview';
 
 type VideoAsset = { id: string; fileName: string; format: string; modifiedAt?: number; sizeBytes?: number; thumbnailUrl?: string; previewUrl?: string };
 type CropArea = VideoEditInput['segments'][number]['crop'];
@@ -130,6 +131,8 @@ export function VideoEditor({ project, clipDock, artworkDock, onSaved, onClose, 
   const [busy, setBusy] = useState(false);
   const exporting = useRef(false);
   const [message, setMessage] = useState('');
+  const [filmAvailable, setFilmAvailable] = useState(false);
+  const [filmLut, setFilmLut] = useState<VideoFilmLut>();
   const [playhead, setPlayhead] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [history, setHistory] = useState<EditSnapshot[]>([]);
@@ -982,8 +985,26 @@ export function VideoEditor({ project, clipDock, artworkDock, onSaved, onClose, 
   const neutral = { brightness: 0, contrast: 1, saturation: 1 };
   const color = selected?.color ?? neutral;
   const look = selected?.look ?? 'original';
+  const showEncoding = !automaticNoCanvas || clips.some((clip) => clip.look === 'portra400');
   const filmLook = { original: '', soft: 'contrast(.91) brightness(1.025) saturate(.83)', vivid: 'contrast(1.08) saturate(1.30)',
-    mono: 'grayscale(1)', warm: 'sepia(.16) saturate(1.08)' }[look];
+    mono: 'grayscale(1)', warm: 'sepia(.16) saturate(1.08)', portra400: '' }[look];
+  useEffect(() => {
+    let active = true;
+    void window.desktopApi.videoFilmAvailable().then((value) => {
+      if (active) setFilmAvailable(value);
+    }, () => undefined);
+    return () => { active = false; };
+  }, []);
+  useEffect(() => {
+    if (look !== 'portra400' || filmLut) return;
+    let active = true;
+    void window.desktopApi.videoFilmLut().then((value) => {
+      if (active) setFilmLut(value);
+    }, (error: Error) => {
+      if (active) setMessage(error.message);
+    });
+    return () => { active = false; };
+  }, [look, filmLut]);
   const selectedSpeed = selected?.speed ?? 1;
   const fade = Math.min(.25, (selectedTiming?.duration ?? 0) / 3);
   const localPlayhead = selected && selectedTiming ? videoSourceToOutput(selectedTiming, playhead - selected.start) : 0;
@@ -1159,9 +1180,9 @@ export function VideoEditor({ project, clipDock, artworkDock, onSaved, onClose, 
           <button type="button" role="menuitemradio" aria-checked={mode === 'new'} onClick={() => { setMode('new'); setExportMenuOpen(false); }}><Check size={14} aria-hidden="true" className={mode === 'new' ? '' : 'is-hidden'} />新增视频</button>
           <button type="button" role="menuitemradio" aria-checked={mode === 'replace'} disabled={!canReplace} title={!canReplace ? '仅单一 MP4、MOV 或 M4V 来源可替换' : '符合条件时直接复制码流，原文件会备份'} onClick={() => { setEncoding('h264'); setMode('replace'); setExportMenuOpen(false); }}><Check size={14} aria-hidden="true" className={mode === 'replace' ? '' : 'is-hidden'} />替换原视频</button>
           <div className="video-editor-export-menu-divider" />
-          {!automaticNoCanvas && <><button type="button" role="menuitemradio" aria-checked={encoding === 'h264'} onClick={() => { setEncoding('h264'); setExportMenuOpen(false); }}><Check size={14} aria-hidden="true" className={encoding === 'h264' ? '' : 'is-hidden'} />兼容模式 · MP4</button>
+          {showEncoding && <><button type="button" role="menuitemradio" aria-checked={encoding === 'h264'} onClick={() => { setEncoding('h264'); setExportMenuOpen(false); }}><Check size={14} aria-hidden="true" className={encoding === 'h264' ? '' : 'is-hidden'} />兼容模式 · MP4</button>
           <button type="button" role="menuitemradio" aria-checked={encoding === 'ffv1'} onClick={() => { setEncoding('ffv1'); setMode('new'); setExportMenuOpen(false); }}><Check size={14} aria-hidden="true" className={encoding === 'ffv1' ? '' : 'is-hidden'} />无损导出 · MKV</button></>}
-          <span>{mode === 'replace' ? '替换会重新编码，原文件自动备份' : automaticNoCanvas ? '按原尺寸无损导出' : encoding === 'ffv1' ? '可直接提取时保留原编码；其余画面使用无损编码' : canCopyOriginal ? '原编码直拷' : 'H.264 有损压缩'}</span>
+          <span>{mode === 'replace' ? '替换会重新编码，原文件自动备份' : !showEncoding ? '按原尺寸无损导出' : encoding === 'ffv1' ? '可直接提取时保留原编码；其余画面使用无损编码' : canCopyOriginal ? '原编码直拷' : 'H.264 有损压缩'}</span>
         </div>}
       </div>
     </header>
@@ -1196,6 +1217,7 @@ export function VideoEditor({ project, clipDock, artworkDock, onSaved, onClose, 
           </>}
           <label>滤镜 <select aria-label="滤镜" value={look} onChange={(event) => editSelected((clip) => ({ ...clip, look: event.target.value as Clip['look'] }))}>
             <option value="original">原色</option><option value="soft">清淡</option><option value="vivid">鲜艳</option><option value="mono">黑白</option><option value="warm">暖调</option>
+            {(filmAvailable && !selectedIsImage || look === 'portra400') && <option value="portra400" disabled={!filmAvailable}>Portra 400 · Endura</option>}
           </select></label>
           {([{ key: 'brightness', label: '亮度', min: -.35, max: .35 }, { key: 'contrast', label: '对比度', min: .5, max: 1.5 }, { key: 'saturation', label: '饱和度', min: 0, max: 2 }] as const).map((field) =>
             <label key={field.key}>{field.label}<input aria-label={field.label} type="range" min={field.min} max={field.max} step=".01" value={color[field.key]}
@@ -1233,7 +1255,10 @@ export function VideoEditor({ project, clipDock, artworkDock, onSaved, onClose, 
       }} />, artworkDock)}
     <section className={`video-editor-preview${cropMode || transformMode ? ' is-crop-mode' : ''}`}><div className="video-editor-preview-stage" ref={previewStageRef}><div className="video-editor-frame" ref={frameRef} style={{ width: previewWidth, height: previewHeight, aspectRatio: previewRatio }}>
       {selectedAsset && <div className={`video-editor-content${transformMode && !cropMode ? ' is-transforming' : ''}`} style={{ left: `${cropBox.left * 100}%`, top: `${cropBox.top * 100}%`, width: `${cropBox.width * 100}%`, height: `${cropBox.height * 100}%` }} onPointerDown={(event) => { if (transformMode && !cropMode && !(event.target instanceof Element && event.target.closest('button'))) dragTransform(event, 'move'); }}>
-        {selectedIsImage ? <img className="video-editor-still" src={selectedAsset.previewUrl ?? `photoasset://preview/${selectedAsset.id}`} alt={selectedAsset.fileName} style={{ ...previewVideoStyle, filter: previewFilter }} draggable={false} /> : <video ref={videoRef} key={selectedAsset.id} data-asset-id={selectedAsset.id} src={sourceUrl(selectedAsset)} style={{ visibility: selectedInfo ? 'visible' : 'hidden', ...previewVideoStyle, filter: previewFilter }} playsInline preload="auto" onTimeUpdate={(event) => { if (event.currentTarget.dataset.assetId !== selected?.assetId || activeTrimClip.current === selected?.key) return; const value = event.currentTarget.currentTime; setPlayhead(value); if (selected?.end && value >= selected.end - .02) { const next = clips[clips.findIndex((clip) => clip.key === selected.key) + 1]; if (next && !event.currentTarget.paused) { pendingSeekRef.current = { clipKey: next.key, time: next.start }; setSelectedKey(next.key); if (next.kind === 'image') { setPlayhead(next.start); setPlaying(true); } else window.requestAnimationFrame(() => { if (videoRef.current) { videoRef.current.currentTime = next.start; void videoRef.current.play().catch(() => setPlaying(false)); } }); } else { event.currentTarget.pause(); setPlaying(false); } } }} onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} />}
+        {selectedIsImage ? <img className="video-editor-still" src={selectedAsset.previewUrl ?? `photoasset://preview/${selectedAsset.id}`} alt={selectedAsset.fileName} style={{ ...previewVideoStyle, filter: previewFilter }} draggable={false} /> : <video ref={videoRef} key={selectedAsset.id} data-asset-id={selectedAsset.id} crossOrigin="anonymous" src={sourceUrl(selectedAsset)} style={{ visibility: selectedInfo ? 'visible' : 'hidden', ...previewVideoStyle, filter: previewFilter }} playsInline preload="auto" onTimeUpdate={(event) => { if (event.currentTarget.dataset.assetId !== selected?.assetId || activeTrimClip.current === selected?.key) return; const value = event.currentTarget.currentTime; setPlayhead(value); if (selected?.end && value >= selected.end - .02) { const next = clips[clips.findIndex((clip) => clip.key === selected.key) + 1]; if (next && !event.currentTarget.paused) { pendingSeekRef.current = { clipKey: next.key, time: next.start }; setSelectedKey(next.key); if (next.kind === 'image') { setPlayhead(next.start); setPlaying(true); } else window.requestAnimationFrame(() => { if (videoRef.current) { videoRef.current.currentTime = next.start; void videoRef.current.play().catch(() => setPlaying(false)); } }); } else { event.currentTarget.pause(); setPlaying(false); } } }} onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} />}
+        {look === 'portra400' && filmLut && !selectedIsImage && selectedInfo && <VideoFilmPreview
+          key={selectedAsset.id} videoRef={videoRef} lut={filmLut} style={{ ...previewVideoStyle, filter: previewFilter }}
+          onError={setMessage} />}
       </div>}
       {fadeOpacity > 0 && <div className="video-editor-preview-fade" style={{ backgroundColor: fadeColor, opacity: fadeOpacity }} aria-hidden="true" />}
       {!cropMode && <ArtworkCanvas {...artworkActions} onDeselect={() => setSelectedArtworkId(null)} width={previewWidth} height={previewHeight}

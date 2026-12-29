@@ -76,13 +76,16 @@ describe('temporary image browsing', () => {
     await expect(service.details(session.selectedId)).resolves.toMatchObject({ width: 40, height: 60 });
   });
 
-  it('rejects empty directories, unsupported files, and empty requests', async () => {
+  it('opens explicit non-media files without preview and rejects empty requests', async () => {
     const { directory, service } = await setup();
-    await expect(service.open([])).rejects.toThrow('请选择图片文件');
+    await expect(service.open([])).rejects.toThrow('请选择文件');
     await expect(service.open([directory])).rejects.toThrow('没有可查看的图片');
     const text = path.join(directory, 'notes.txt');
     await writeFile(text, 'not an image');
-    await expect(service.open([text])).rejects.toThrow('不支持的图片格式');
+    const session = await service.open([text]);
+    expect(session.items).toEqual([expect.objectContaining({ fileName: 'notes.txt', previewUrl: '', thumbnailUrl: '' })]);
+    await expect(service.details(session.selectedId)).resolves.toMatchObject({ sizeBytes: 12, path: await realpath(text) });
+    await expect(service.open([directory])).rejects.toThrow('没有可查看的图片');
   });
 
   it('opens a large directory without requiring metadata reads for every sibling', async () => {

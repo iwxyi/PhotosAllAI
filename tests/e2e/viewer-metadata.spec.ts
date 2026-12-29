@@ -1,4 +1,4 @@
-import { copyFile, mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { _electron as electron, expect, test } from '@playwright/test';
@@ -250,6 +250,179 @@ test('color mats stay consistent across library views, batch queue and filtered 
     expect(errors).toEqual([]);
   } finally {
     await app.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('saves and edits photo social links from Details, including mixed selections', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'photo-inspector-social-links-'));
+  const source = path.join(root, 'photos');
+  const userData = path.join(root, 'data');
+  const database = path.join(userData, 'library/catalog.sqlite');
+  let app: Awaited<ReturnType<typeof electron.launch>> | undefined;
+  try {
+    await Promise.all([mkdir(source), mkdir(path.dirname(database), { recursive: true })]);
+    const fixture = path.resolve('apps/desktop/src/renderer/public/demo/portrait.jpg');
+    await Promise.all(['A.jpg', 'B.jpg'].map((name) => copyFile(fixture, path.join(source, name))));
+    const catalog = new CatalogService(database);
+    let assetIds: string[];
+    try {
+      await catalog.importFolders([source]);
+      assetIds = catalog.listAssets().sort((left, right) => left.fileName.localeCompare(right.fileName)).map(({ id }) => id);
+    } finally { catalog.close(); }
+
+    app = await electron.launch({ args: [path.resolve('apps/desktop/out/main/index.js')], env: { ...process.env, PHOTOALLISAI_USER_DATA: userData } });
+    const page = await app.firstWindow();
+    const photo = (name: string) => page.getByRole('option', { name, exact: true });
+    await photo('A.jpg').click();
+    const tab = page.locator('.dock-tabbar').getByRole('button', { name: '详情', exact: true });
+    if (await tab.getAttribute('aria-pressed') !== 'true') await tab.click();
+
+    const section = page.getByRole('region', { name: '社媒链接' });
+    const add = section.getByRole('button', { name: '添加社媒链接' });
+    const platform = () => section.getByRole('textbox', { name: '平台名称' });
+    const url = () => section.getByRole('textbox', { name: '发布链接' });
+    const stored = () => page.evaluate((ids) => window.desktopApi.listCatalogSocialLinks(ids), assetIds);
+    await expect(platform()).toHaveCount(0);
+    await add.click();
+    await platform().fill('小红书');
+    await url().fill('https://example.com/a');
+    await url().blur();
+    await expect.poll(async () => (await stored()).links).toEqual([
+      { platform: '小红书', url: 'https://example.com/a', assetIds: [assetIds[0]] }
+    ]);
+
+    await photo('B.jpg').click({ modifiers: ['Shift'] });
+    const partial = section.getByRole('group', { name: '部分文件的链接' });
+    await expect(partial.getByRole('textbox', { name: '发布链接' })).toHaveValue('https://example.com/a');
+    await add.click();
+    const platformChoices = section.getByRole('button', { name: '选择已有平台' }).first();
+    await platformChoices.click();
+    await section.getByRole('group', { name: '已有平台' }).getByRole('button', { name: '小红书' }).click();
+    await url().first().fill('https://example.com/shared');
+    await url().first().blur();
+    await expect.poll(async () => (await stored()).links.find((link) => link.url.endsWith('/shared'))?.assetIds.length).toBe(2);
+    await expect(url().first()).toHaveValue('https://example.com/shared');
+    await url().first().fill('https://example.com/shared-edited');
+    await url().first().blur();
+    await expect.poll(async () => (await stored()).links.find((link) => link.url.endsWith('/shared-edited'))?.assetIds.length).toBe(2);
+    await page.getByRole('button', { name: '配置图库工具栏', exact: true }).click();
+    await page.getByRole('button', { name: '菜单中按社媒分组', exact: true }).click();
+    await page.keyboard.press('Escape');
+    const groups = page.locator('.catalog-group-heading');
+    await expect(groups).toHaveCount(2);
+    await expect(groups.filter({ hasText: 'https://example.com/shared-edited' })).toContainText('2 张');
+
+    const partialUrl = partial.getByRole('textbox', { name: '发布链接' });
+    await partialUrl.fill('https://example.com/edited');
+    await partialUrl.blur();
+    await expect.poll(async () => (await stored()).links.find((link) => link.url.endsWith('/edited'))?.assetIds).toEqual([assetIds[0]]);
+    await expect(groups.filter({ hasText: 'https://example.com/edited' })).toContainText('1 张');
+    await partial.getByRole('button', { name: '删除社媒链接' }).click();
+    await expect(partial).toHaveCount(0);
+    await expect(groups.filter({ hasText: 'https://example.com/edited' })).toHaveCount(0);
+    await section.getByRole('button', { name: '删除社媒链接' }).click();
+    await expect(url()).toHaveCount(0);
+    await expect.poll(stored).toEqual({ platforms: ['小红书'], links: [] });
+    await expect(groups.first()).toContainText('无社媒链接');
+
+    await page.evaluate(([first, second]) => Promise.all([
+      window.desktopApi.updateCatalogSocialLink({
+        assetIds: [first!, second!], next: { platform: '小红书', url: 'https://example.com/group-1' }
+      }),
+      window.desktopApi.updateCatalogSocialLink({
+        assetIds: [first!], next: { platform: '小红书', url: 'https://example.com/group-2' }
+      })
+    ]), assetIds);
+    await expect(groups).toHaveCount(2);
+    const catalogView = page.locator('.catalog-grid, .catalog-list-view');
+    const firstGroup = () => catalogView.locator('[data-card-key*="/group-1"]');
+    const secondGroup = () => catalogView.locator('[data-card-key*="/group-2"]');
+    const firstCopy = () => firstGroup().filter({ hasText: 'A.jpg' });
+    const secondCopy = () => secondGroup().filter({ hasText: 'A.jpg' });
+    await page.getByRole('button', { name: '配置图库工具栏', exact: true }).click();
+    await page.getByRole('checkbox', { name: '视图', exact: true }).check();
+    await page.keyboard.press('Escape');
+    for (const name of ['网格视图', '等高瀑布流', '瀑布流视图', '列表视图']) {
+      await page.getByRole('button', { name, exact: true }).click();
+      await expect(firstGroup()).toHaveCount(2);
+      await expect(secondGroup()).toHaveCount(1);
+      const firstBounds = await firstCopy().boundingBox();
+      const secondBounds = await secondCopy().boundingBox();
+      expect(secondBounds!.y).toBeGreaterThan(firstBounds!.y);
+    }
+    await firstGroup().first().click();
+    await secondCopy().click({ modifiers: ['Shift'] });
+    await expect(catalogView.locator('[role="option"][aria-selected="true"]')).toHaveCount(3);
+    await expect(add).toHaveAttribute('title', '添加到所选 2 个文件');
+
+    await secondCopy().press('Enter');
+    const viewer = page.getByRole('region', { name: '看图', exact: true });
+    const strip = viewer.locator('.filmstrip');
+    await expect(strip.getByRole('option')).toHaveCount(1);
+    await expect(strip.getByRole('option', { name: 'A.jpg', exact: true })).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(viewer).toHaveCount(0);
+
+    await page.getByRole('button', { name: '瀑布流视图', exact: true }).click();
+    await firstCopy().dblclick();
+    await expect(strip.getByRole('option')).toHaveCount(2);
+    await expect(strip.getByRole('option', { name: 'B.jpg', exact: true })).toBeVisible();
+  } finally {
+    await app?.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('edits social links on explicitly opened files without previews and keeps them after reopening', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'file-inspector-social-links-'));
+  const notes = path.join(root, 'notes.txt');
+  const extensionless = path.join(root, 'README');
+  const appPath = path.resolve('apps/desktop/out/main/index.js');
+  let app: Awaited<ReturnType<typeof electron.launch>> | undefined;
+  try {
+    await Promise.all([writeFile(notes, 'notes'), writeFile(extensionless, 'document')]);
+    app = await electron.launch({ args: [appPath], env: { ...process.env, PHOTOALLISAI_USER_DATA: path.join(root, 'data') } });
+    const page = await app.firstWindow();
+    const open = async (files: string[]) => {
+      await app!.evaluate(({ dialog, Menu, BrowserWindow }, selected) => {
+        dialog.showOpenDialog = async () => ({ canceled: false, filePaths: selected, bookmarks: [] });
+        const item = Menu.getApplicationMenu()?.items.flatMap((entry) => entry.submenu?.items ?? [])
+          .find((entry) => /打开文件|Open Files/u.test(entry.label));
+        if (!item) throw new Error('Missing Open Files command');
+        item.click(item, BrowserWindow.getFocusedWindow() ?? undefined, {} as Parameters<typeof item.click>[2]);
+      }, files);
+    };
+    await open([notes, extensionless]);
+    const viewer = page.getByRole('region', { name: '临时看图', exact: true });
+    await expect(viewer.getByText('此文件无法预览')).toBeVisible();
+    await expect(viewer.locator('.viewer-title')).toContainText('notes.txt');
+    const tab = page.locator('.dock-tabbar').getByRole('button', { name: '详情', exact: true });
+    if (await tab.getAttribute('aria-pressed') !== 'true') await tab.click();
+    const section = page.getByRole('region', { name: '社媒链接' });
+    await viewer.getByRole('option', { name: 'README', exact: true }).click({ modifiers: ['Shift'] });
+    const add = section.getByRole('button', { name: '添加社媒链接' });
+    await expect(add).toHaveAttribute('title', '添加到所选 2 个文件');
+    await add.click();
+    await section.getByRole('textbox', { name: '平台名称' }).fill('微博');
+    const url = section.getByRole('textbox', { name: '发布链接' });
+    await url.fill('https://example.com/post');
+    await url.blur();
+    await expect(section.locator('.social-link-entry')).toHaveAttribute('aria-busy', 'false');
+
+    const firstIds = await viewer.getByRole('option').evaluateAll((elements) => elements.map((element) => element.getAttribute('data-asset-id')));
+    await viewer.getByRole('button', { name: '关闭看图' }).click();
+    await open([extensionless]);
+    await expect(viewer.locator('.viewer-title')).toContainText('README');
+    await expect(url).toHaveValue('https://example.com/post');
+    const reopened = viewer.getByRole('option', { name: 'README', exact: true });
+    expect(firstIds).not.toContain(await reopened.getAttribute('data-asset-id'));
+    await viewer.getByRole('button', { name: '关闭看图' }).click();
+    await open([notes]);
+    await expect(viewer.locator('.viewer-title')).toContainText('notes.txt');
+    await expect(url).toHaveValue('https://example.com/post');
+  } finally {
+    await app?.close();
     await rm(root, { recursive: true, force: true });
   }
 });

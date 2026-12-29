@@ -10,7 +10,7 @@ import { DevelopSlider } from './photo-develop-slider';
 import { DevelopDetail } from './photo-develop-detail';
 import { DevelopBackground } from './photo-develop-background';
 import { developShortcut, type DevelopOpenShortcut } from './photo-develop-shortcuts';
-import { DEFAULT_PHOTO_DEVELOP as DEFAULTS, DEFAULT_COLOR, DEFAULT_GEOMETRY, DEFAULT_DETAIL, hasGeometry, resetPhotoDevelopGroup, withoutPhotoDevelopGroup } from '../../shared/photo-develop-settings';
+import { DEFAULT_PHOTO_DEVELOP as DEFAULTS, DEFAULT_COLOR, DEFAULT_GEOMETRY, DEFAULT_DETAIL, DEFAULT_FILM, hasGeometry, resetPhotoDevelopGroup, withoutPhotoDevelopGroup } from '../../shared/photo-develop-settings';
 import './photo-develop.css';
 
 const LIGHT_SLIDERS = [
@@ -558,6 +558,35 @@ function DevelopSourcePanel({ assetId, selectedIds, neighborId, presetsOpen, onC
           </span></legend>
           {slider('temperature', '色温', -1, 1, 0.02, 100)}
           {slider('tint', '色调', -1, 1, 0.02, 100)}
+        </fieldset>}
+        {source && (session?.filmAvailable || edit.film) && <fieldset className="develop-group develop-film"
+          aria-label="胶片模拟" disabled={finishing}>
+          <legend><span className="develop-group-heading">
+            <span onClick={(event) => altReset(event, 'film')}>胶片模拟</span>
+            {edit.film && groupControls('film', '胶片模拟')}
+          </span></legend>
+          <label><span>胶卷</span><select value={edit.film?.stock ?? ''} disabled={!session?.filmAvailable && !edit.film}
+            onChange={({ currentTarget: { value } }) => update({ film: value && session?.filmAvailable
+              ? { ...(edit.film ?? DEFAULT_FILM), stock: value as typeof DEFAULT_FILM.stock } : undefined })}>
+            <option value="">关闭</option>
+            <option value="kodak_portra_400" disabled={!session?.filmAvailable}>Kodak Portra 400</option>
+            <option value="kodak_ektar_100" disabled={!session?.filmAvailable}>Kodak Ektar 100</option>
+          </select></label>
+          {edit.film && <fieldset className="develop-film-options" disabled={!session?.filmAvailable}>
+            <label><span>相纸</span><select value={edit.film.paper}
+              onChange={({ currentTarget: { value } }) => {
+                if (edit.film) update({ film: { ...edit.film, paper: value as typeof DEFAULT_FILM.paper } });
+              }}>
+              <option value="kodak_portra_endura">Kodak Portra Endura</option>
+              <option value="kodak_ektacolor_edge">Kodak Ektacolor Edge</option>
+            </select></label>
+            <div>{(['grain', 'halation'] as const).map((key) => <label key={key}>
+              <input type="checkbox" checked={edit.film?.[key]} onChange={({ currentTarget: { checked } }) => {
+                if (edit.film) update({ film: { ...edit.film, [key]: checked } });
+              }} />
+              {key === 'grain' ? '颗粒' : '光晕'}
+            </label>)}</div>
+          </fieldset>}
         </fieldset>}
         {source && <fieldset className="develop-group" aria-label="基础色彩" disabled={finishing}>
           <legend><span className="develop-group-heading">

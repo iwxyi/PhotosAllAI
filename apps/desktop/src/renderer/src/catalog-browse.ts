@@ -1,10 +1,11 @@
-import { mediaTypeForFormat, type CatalogFolder, type CatalogGroupingMode, type FileDetails } from '@photoallisai/contracts';
+import { mediaTypeForFormat, type CatalogFolder, type CatalogGroupingMode, type FileDetails, type SocialLink } from '@photoallisai/contracts';
 import type { Photo } from './mock-data';
 
 export const browseDimensions = {
   firstLetter: { label: '首字母', section: 'file' },
   format: { label: '格式', section: 'file' },
   mediaType: { label: '媒体类型', section: 'file' },
+  social: { label: '社媒', section: 'file' },
   year: { label: '年份', section: 'file' },
   month: { label: '月份', section: 'file' },
   date: { label: '日期', section: 'file' },
@@ -75,6 +76,30 @@ function ratioPart(photo: Photo, details?: FileDetails | null): GroupPart {
   return { key: label, label, sort: width / height };
 }
 
+const noSocialLink: GroupPart = { key: '', label: '无社媒链接', sort: '', missing: true };
+
+function socialGroupParts(photos: Photo[], linksByAsset: ReadonlyMap<string, SocialLink[]>): Map<string, GroupPart[]> {
+  const urlsByPhoto = new Map<string, Set<string>>();
+  const platformsByUrl = new Map<string, Set<string>>();
+  for (const photo of photos) {
+    const urls = new Set<string>();
+    for (const id of new Set([photo.id, ...(photo.workflow?.members.map(({ asset }) => asset.id) ?? [])])) {
+      for (const { url, platform } of linksByAsset.get(id) ?? []) {
+        urls.add(url);
+        const platforms = platformsByUrl.get(url);
+        if (platforms) platforms.add(platform);
+        else platformsByUrl.set(url, new Set([platform]));
+      }
+    }
+    if (urls.size) urlsByPhoto.set(photo.id, urls);
+  }
+  const parts = new Map([...platformsByUrl].map(([url, platforms]) => {
+    const label = `${[...platforms].sort().join(' / ')}：${url}`;
+    return [url, { key: url, label, sort: label }] as const;
+  }));
+  return new Map([...urlsByPhoto].map(([id, urls]) => [id, [...urls].map((url) => parts.get(url)!)]));
+}
+
 function groupPart(photo: Photo, dimension: BrowseDimension, folders: Map<string, CatalogFolder>, details?: FileDetails | null, folderLabel?: (id: string) => string): GroupPart {
   const datePart = (value: number | undefined, precision: 'year' | 'month' | 'day', missing: string) => value === undefined || !Number.isFinite(value) ? unknown(missing) : part(localDateKey(value, precision));
   const shot = details?.takenAt ? new Date(details.takenAt).getTime() : NaN;
@@ -85,6 +110,7 @@ function groupPart(photo: Photo, dimension: BrowseDimension, folders: Map<string
       return part(key);
     }
     case 'format': return part(photo.format.toUpperCase());
+    case 'social': return noSocialLink;
     case 'mediaType': return mediaTypeForFormat(photo.format) === 'video' ? part('video', '视频') : part('image', '图片');
     case 'year': return datePart(photo.modifiedAt, 'year', '年份');
     case 'month': return datePart(photo.modifiedAt, 'month', '月份');
@@ -122,7 +148,7 @@ function groupPart(photo: Photo, dimension: BrowseDimension, folders: Map<string
   }
 }
 
-export function groupCatalogPhotos(photos: Photo[], dimensions: BrowseDimension[], folders: CatalogFolder[], order: BrowseFilters['groupOrder'] = {}, metadata: Record<string, FileDetails | null> = {}, selectedFolderIds: string[] = []): { key: string; title: string; items: Photo[] }[] {
+export function groupCatalogPhotos(photos: Photo[], dimensions: BrowseDimension[], folders: CatalogFolder[], order: BrowseFilters['groupOrder'] = {}, metadata: Record<string, FileDetails | null> = {}, selectedFolderIds: string[] = [], socialLinks: ReadonlyMap<string, SocialLink[]> = new Map()): { key: string; title: string; items: Photo[] }[] {
   if (!dimensions.length) return [{ key: 'all', title: '', items: photos }];
   const folderMap = new Map(folders.map((folder) => [folder.id, folder]));
   const ancestorIds = (id: string): string[] => {
@@ -157,12 +183,13 @@ export function groupCatalogPhotos(photos: Photo[], dimensions: BrowseDimension[
   const orderForDimension = dimensions.map((dimension) =>
     (order[dimension] ?? defaultGroupOrder(dimension)) === 'asc' ? 1 : -1);
   const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+  const socialIndex = dimensions.indexOf('social');
+  const socialParts = socialIndex >= 0 ? socialGroupParts(photos, socialLinks) : undefined;
   const groups = new Map<string, { key: string; title: string; items: Photo[]; parts: GroupPart[] }>();
-  for (const photo of photos) {
-    const parts = dimensions.map((dimension) => groupPart(photo, dimension, folderMap, metadata[photo.id], folderLabel));
+  const append = (photo: Photo, parts: GroupPart[]) => {
     const key = JSON.stringify(parts.map((value) => value.key));
     const existing = groups.get(key);
-    if (existing) { existing.items.push(photo); continue; }
+    if (existing) { existing.items.push(photo); return; }
     const title = parts.map((value, index) => {
       if (value.missing) return value.label;
       const dimension = dimensions[index]!;
@@ -176,6 +203,19 @@ export function groupCatalogPhotos(photos: Photo[], dimensions: BrowseDimension[
       return value.label;
     }).join(' · ');
     groups.set(key, { key, title, items: [photo], parts });
+  };
+  for (const photo of photos) {
+    const parts = dimensions.map((dimension) => groupPart(photo, dimension, folderMap, metadata[photo.id], folderLabel));
+    const links = socialParts?.get(photo.id);
+    if (!links) {
+      append(photo, parts);
+      continue;
+    }
+    for (const link of links) {
+      const linkedParts = parts.slice();
+      linkedParts[socialIndex] = link;
+      append(photo, linkedParts);
+    }
   }
   return [...groups.values()].sort((left, right) => {
     for (let index = 0; index < dimensions.length; index++) {

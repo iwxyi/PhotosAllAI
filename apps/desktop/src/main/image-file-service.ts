@@ -8,7 +8,7 @@ import type { CatalogAsset, FileDetails, QuickViewSession } from '@photoallisai/
 import type { CatalogService } from './catalog-service';
 import { identifyMediaFormat, isSupportedBrowseMedia } from './media-format-registry';
 import { exifOrientation, swapsDimensions } from './exif-orientation';
-import type { TemporaryMediaIndex } from './temporary-media-index';
+import { temporaryPreviewUrls, type TemporaryMediaIndex } from './temporary-media-index';
 
 export { isDirectPreviewImage } from './media-format-registry';
 
@@ -106,11 +106,11 @@ export class ImageFileService {
   }
 
   async open(paths: string[], onProgress?: (session: QuickViewSession) => void): Promise<QuickViewSession> {
-    if (!paths.length) throw new Error('请选择图片文件');
+    if (!paths.length) throw new Error('请选择文件');
     const selectedPath = await realpath(paths[0]!);
     const selectedStat = await stat(selectedPath);
     const directory = selectedStat.isDirectory() ? selectedPath : path.dirname(selectedPath);
-    if (!selectedStat.isDirectory() && !isSupportedBrowseMedia(selectedPath)) throw new Error('不支持的图片格式');
+    if (!selectedStat.isDirectory() && !selectedStat.isFile()) throw new Error('所选文件不可用');
     const explicit = paths.length > 1;
     if (selectedStat.isDirectory() && onProgress) {
       const handle = await opendir(directory);
@@ -138,7 +138,7 @@ export class ImageFileService {
       setImmediate(() => { void this.#discoverEntries(handle, directory, first, id, sessionId, generation, onProgress); });
       return { items: [this.#temporaryAsset(id, first)], selectedId: id, directory, sessionId, complete: false, ...(this.temporaryIndex ? { indexed: true, totalCount: 1 } : {}) };
     }
-    if (!explicit && selectedStat.isFile() && onProgress) {
+    if (!explicit && selectedStat.isFile() && isSupportedBrowseMedia(selectedPath) && onProgress) {
       const sessionId = randomUUID();
       const generation = ++this.#openGeneration;
       const id = randomUUID();
@@ -150,7 +150,8 @@ export class ImageFileService {
       setImmediate(() => { void this.#discoverSiblings(directory, selectedPath, id, sessionId, generation, onProgress); });
       return { items: [item], selectedId: id, directory, sessionId, complete: false, ...(this.temporaryIndex ? { indexed: true, totalCount: 1 } : {}) };
     }
-    const candidates = explicit ? paths : (await readdir(directory, { withFileTypes: true }))
+    const singleOtherFile = !explicit && selectedStat.isFile() && !isSupportedBrowseMedia(selectedPath);
+    const candidates = explicit ? [...paths] : singleOtherFile ? [selectedPath] : (await readdir(directory, { withFileTypes: true }))
       .filter((entry) => entry.isFile() && isSupportedBrowseMedia(entry.name)).map((entry) => path.join(directory, entry.name));
     candidates.sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
     const items: CatalogAsset[] = [];
@@ -164,15 +165,12 @@ export class ImageFileService {
       if (!candidate) continue;
       if (seen.has(candidate)) continue;
       seen.add(candidate);
-      if (!isSupportedBrowseMedia(candidate)) continue;
       const metadata = explicit || candidate === selectedPath ? await stat(candidate).catch(() => null) : null;
       if (explicit && !metadata?.isFile()) continue;
       const id = randomUUID();
       grants.set(id, candidate);
       if (candidate === selectedPath) selectedId = id;
-      items.push({ id, folderId: '', fileName: path.basename(candidate), format: path.extname(candidate).slice(1).toUpperCase(),
-        sizeBytes: metadata?.size ?? 0, modifiedAt: metadata?.mtimeMs ?? 0, rating: 0, labelColor: null, flag: 'unflagged', favorite: false, offline: false, tags: [],
-        thumbnailUrl: `photoasset://temporary-thumbnail/${id}`, previewUrl: `photoasset://temporary/${id}` });
+      items.push(this.#temporaryAsset(id, candidate, metadata ?? undefined));
     }
     if (!items.length) throw new Error('所选位置没有可查看的图片');
     ++this.#openGeneration;
@@ -193,7 +191,7 @@ export class ImageFileService {
   #temporaryAsset(id: string, file: string, metadata?: { size: number; mtimeMs: number }): CatalogAsset {
     return { id, folderId: '', fileName: path.basename(file), format: path.extname(file).slice(1).toUpperCase(),
       sizeBytes: metadata?.size ?? 0, modifiedAt: metadata?.mtimeMs ?? 0, rating: 0, labelColor: null, flag: 'unflagged', favorite: false, offline: false, tags: [],
-      thumbnailUrl: `photoasset://temporary-thumbnail/${id}`, previewUrl: `photoasset://temporary/${id}` };
+      ...temporaryPreviewUrls(id, file) };
   }
 
   async #discoverSiblings(directory: string, selectedPath: string, selectedId: string, sessionId: string, generation: number, onProgress: (session: QuickViewSession) => void): Promise<void> {
@@ -249,7 +247,9 @@ export class ImageFileService {
     const cached = this.#detailsCache.get(file);
     if (!force && cached?.sizeBytes === metadata.size && cached.modifiedAt === metadata.mtimeMs) return { ...cached.details };
     const result: FileDetails = { path: file, sizeBytes: metadata.size, modifiedAt: metadata.mtimeMs };
-    if (identifyMediaFormat(file)?.kind === 'video') {
+    const format = identifyMediaFormat(file);
+    if (!format) return result;
+    if (format.kind === 'video') {
       try {
         this.#exiftool ??= new ExifTool({ maxProcs: 2 });
         // MP4/MOV dimensions can live after the media payload; -fast2 only scans

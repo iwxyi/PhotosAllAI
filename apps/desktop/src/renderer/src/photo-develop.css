@@ -132,7 +132,7 @@
 .develop-background-form textarea { box-sizing: border-box; width: 100%; resize: vertical; }
 .develop-crop-panel { display: grid; gap: 7px; }
 .develop-crop-panel > label:first-of-type { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
-.develop-crop-panel select {
+.develop-crop-panel select, .develop-film select {
   padding: 4px 6px;
   border: 1px solid var(--line-strong);
   border-radius: 5px;
@@ -140,7 +140,11 @@
   color: var(--text);
   font: inherit;
 }
-.develop-crop-panel option { background: var(--surface-2); color: var(--text); }
+.develop-crop-panel option, .develop-film option { background: var(--surface-2); color: var(--text); }
+.develop-film > label, .develop-film-options > label { display: grid; grid-template-columns: auto 1fr; align-items: center; gap: 8px; }
+.develop-film-options { display: grid; gap: 6px; border: 0; padding: 0; margin: 6px 0 0; min-width: 0; }
+.develop-film-options > div { display: flex; gap: 12px; }
+.develop-film-options > div > label { display: flex; align-items: center; gap: 4px; }
 .develop-crop-overlay { position: absolute; inset: 0; z-index: 3; width: 100%; height: 100%; touch-action: none; cursor: crosshair; }
 .develop-crop-frame { fill: transparent; stroke: white; cursor: move; vector-effect: non-scaling-stroke; }
 .develop-crop-grid { fill: none; stroke: white; opacity: .68; pointer-events: none; vector-effect: non-scaling-stroke; }

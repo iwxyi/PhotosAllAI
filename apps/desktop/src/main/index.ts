@@ -98,6 +98,8 @@ import {
   refreshCatalogCacheInputSchema,
   lightroomImportOptionsSchema,
   updateCatalogTagsInputSchema,
+  socialLinkAssetIdsSchema,
+  updateSocialLinkInputSchema,
   unregisterCatalogFolderInputSchema,
   unregisterCatalogFolderReportSchema,
   undoFileOperationInputSchema,
@@ -115,6 +117,7 @@ import type { AppSettings, GenerationResult, MenuCommand, MenuState, QuickViewSe
 
 import { CatalogService } from './catalog-service';
 import { exportVideoEdit, restoreVideoBackup } from './video-edit-service';
+import { videoFilmAvailable, videoFilmLut } from './video-film';
 import { LightroomImportService } from './lightroom-import-service';
 import { isDirectPreviewImage, ImageFileService } from './image-file-service';
 import { TemporaryMediaIndex } from './temporary-media-index';
@@ -285,7 +288,7 @@ function validateImageId(id: unknown): string {
 }
 
 function reportOpenFailure(error: unknown): void {
-  dialog.showErrorBox('无法打开图片', error instanceof Error ? error.message : String(error));
+  dialog.showErrorBox('无法打开文件', error instanceof Error ? error.message : String(error));
 }
 
 async function openImagePaths(paths: string[], notify = true): Promise<QuickViewSession> {
@@ -327,7 +330,9 @@ async function openImagePaths(paths: string[], notify = true): Promise<QuickView
 }
 
 async function openImageDialog(notify = true): Promise<QuickViewSession | null> {
-  const selection = await dialog.showOpenDialog({ title: appLocale === 'en-US' ? 'Open Images' : '打开图片', properties: ['openFile', 'multiSelections'], filters: [{ name: 'Images', extensions: ['jpg', 'jpeg', 'png', 'webp', 'gif', 'avif', 'bmp', 'ico', 'heic', 'heif', 'tif', 'tiff', 'dng', 'cr2', 'cr3', 'nef', 'nrw', 'arw', 'raf', 'rw2', 'orf', 'pef'] }] });
+  const selection = await dialog.showOpenDialog({
+    title: appLocale === 'en-US' ? 'Open Files' : '打开文件', properties: ['openFile', 'multiSelections']
+  });
   return selection.canceled ? null : openImagePaths(selection.filePaths, notify);
 }
 
@@ -343,7 +348,7 @@ function buildApplicationMenu(): void {
     ...(process.platform === 'darwin' ? [{ role: 'appMenu' as const }] : []),
     {
       label: text.file, submenu: [
-        { label: appLocale === 'en-US' ? 'Open Images…' : '打开图片…', accelerator: 'CmdOrCtrl+O', click: () => { void openImageDialog().catch(reportOpenFailure); } },
+        { label: appLocale === 'en-US' ? 'Open Files…' : '打开文件…', accelerator: 'CmdOrCtrl+O', click: () => { void openImageDialog().catch(reportOpenFailure); } },
         commandItem(text.openLibrary, 'open-library', { accelerator: 'CmdOrCtrl+Shift+L' }),
         commandItem(text.addFolder, 'import-folders', { accelerator: 'CmdOrCtrl+Shift+O' }),
         commandItem(text.closeWorkspace, 'close-workspace', { enabled: menuState.activeTab !== 'library', accelerator: 'CmdOrCtrl+W' }),
@@ -448,7 +453,7 @@ protocol.registerSchemesAsPrivileged([
   },
   {
     scheme: 'photovideo',
-    privileges: { standard: true, secure: true, stream: true, supportFetchAPI: true }
+    privileges: { standard: true, secure: true, stream: true, supportFetchAPI: true, corsEnabled: true }
   }
 ]);
 
@@ -960,6 +965,8 @@ function registerIpc(databasePath: string): void {
     if (backupToken && assetId && exportResult.backupPath) videoEditBackups.set(backupToken, { assetId, path: destination, backupPath: exportResult.backupPath });
     return { path: destination, assetId, backupToken };
   };
+  ipcMain.handle('video.edit.film-available.v1', () => videoFilmAvailable());
+  ipcMain.handle('video.edit.film-lut.v1', () => videoFilmLut());
   ipcMain.handle('video.edit.export.v1', async (event, input: unknown) => {
     const senderId = event.sender.id;
     if (shuttingDown || videoProjects.moving || videoExportWindows.has(senderId)) throw new Error('当前无法开始新的视频导出');
@@ -1271,6 +1278,13 @@ function registerIpc(databasePath: string): void {
     const result = lightroomImport.apply(token);
     if (result.updated) for (const window of BrowserWindow.getAllWindows()) window.webContents.send('catalog.changed.v1');
     return result;
+  });
+  ipcMain.handle('catalog.social-links.list.v1', (_event, input: unknown) =>
+    catalog.listSocialLinks(socialLinkAssetIdsSchema.parse(input), (id) => imageFiles.resolveTemporary(id)));
+  ipcMain.handle('catalog.social-links.update.v1', (_event, input: unknown) => {
+    const saved = catalog.updateSocialLink(updateSocialLinkInputSchema.parse(input), (id) => imageFiles.resolveTemporary(id));
+    for (const window of BrowserWindow.getAllWindows()) window.webContents.send('catalog.social-links.changed.v1');
+    return saved;
   });
   ipcMain.handle('catalog.tags.update.v1', async (_event, input: unknown) => {
     const parsed = updateCatalogTagsInputSchema.parse(input);
@@ -1618,8 +1632,9 @@ function registerIpc(databasePath: string): void {
   ipcMain.handle('catalog.folder.trash.v1', async (_event, input: unknown) => {
     const folderId = String(input);
     if (!/^[a-f0-9]{32}$/u.test(folderId)) throw new Error('INVALID_FOLDER_ID');
-    await withCatalogEdit(catalogFolderPaths([folderId]), () => catalog.trashFolder(folderId, (folderPath) => shell.trashItem(folderPath)));
+    const result = await withCatalogEdit(catalogFolderPaths([folderId]), () => catalog.trashFolder(folderId, (folderPath) => shell.trashItem(folderPath)));
     catalogWatcher.watchFolders(catalog.listFolderPaths());
+    return result;
   });
   ipcMain.handle('catalog.asset.reveal.v1', (_event, input: unknown) => {
     const assetId = String(input);
@@ -2555,6 +2570,12 @@ app.whenReady().then(async () => {
         '.jpg': 'image/jpeg', '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4', '.wav': 'audio/wav', '.ogg': 'audio/ogg', '.aac': 'audio/aac' };
       const contentType = contentTypes[extension] ?? 'video/mp4';
       const headers = new Headers({ 'Accept-Ranges': 'bytes', 'Content-Type': contentType });
+      const origin = request.headers.get('origin');
+      const rendererUrl = process.env.ELECTRON_RENDERER_URL;
+      if (origin && url.host === 'asset' && (origin === 'null' || rendererUrl && origin === new URL(rendererUrl).origin)) {
+        headers.set('Access-Control-Allow-Origin', origin);
+        headers.set('Vary', 'Origin');
+      }
       const range = request.headers.get('range');
       if (range) {
         const match = /^bytes=(\d*)-(\d*)$/u.exec(range.trim());

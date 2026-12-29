@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { measureCatalogSync, recordCatalogSync } from './catalog-sync-measurement';
 import { createReadStream, type Stats } from 'node:fs';
-import { mkdir, opendir, realpath, rename, rmdir, stat } from 'node:fs/promises';
+import { lstat, mkdir, opendir, realpath, rename, rmdir, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
@@ -51,6 +51,11 @@ import {
   type UpdateCatalogMetadataInput,
   type UpdateCatalogTagsInput,
   updateCatalogTagsInputSchema,
+  socialLinkAssetIdsSchema,
+  updateSocialLinkInputSchema,
+  type CatalogSocialLinks,
+  type SocialLink,
+  type UpdateSocialLinkInput,
   updateCatalogMetadataInputSchema
 } from '@photoallisai/contracts';
 
@@ -637,6 +642,22 @@ export class CatalogService {
     }
     this.#ensureCreatedDirectories();
     this.#database.exec(`
+      CREATE TABLE IF NOT EXISTS catalog_social_platforms (
+        platform_key TEXT PRIMARY KEY,
+        name TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS catalog_asset_social_links (
+        asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+        platform_key TEXT NOT NULL REFERENCES catalog_social_platforms(platform_key),
+        url TEXT NOT NULL,
+        PRIMARY KEY (asset_id, platform_key, url)
+      ) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS temporary_social_links (
+        source_path TEXT NOT NULL,
+        platform_key TEXT NOT NULL REFERENCES catalog_social_platforms(platform_key),
+        url TEXT NOT NULL,
+        PRIMARY KEY (source_path, platform_key, url)
+      ) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS photo_develop_edits (
         asset_id TEXT PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
         adjustments_json TEXT NOT NULL
@@ -2102,9 +2123,9 @@ export class CatalogService {
     return unregisterCatalogFolderReportSchema.parse({ folderId, assetCount });
   }
 
-  async trashFolder(folderId: string, trashItem: (folderPath: string) => Promise<void>): Promise<void> {
+  async trashFolder(folderId: string, trashItem: (folderPath: string) => Promise<void>): Promise<'trashed' | 'missing'> {
     const directory = this.#resolveDirectory(folderId);
-    if (!directory) throw new Error('CATALOG_FOLDER_NOT_FOUND');
+    if (!directory) return 'missing';
     const folderPath = path.join(directory.rootPath, directory.relativePath);
     const range = directoryAssetRange(folderPath);
     if (this.#tableExists('tasks')) {
@@ -2127,8 +2148,20 @@ export class CatalogService {
       `).get(directory.rootId, directory.rootId);
       if (activeOperation) throw new Error('FOLDER_HAS_ACTIVE_FILE_OPERATIONS');
     }
-    await trashItem(folderPath);
-    const now = Date.now();
+    const exists = () => lstat(folderPath).then(() => true, (error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return false;
+      throw error;
+    });
+    let trashedAt: number | null = null;
+    if (await exists()) {
+      try {
+        await trashItem(folderPath);
+        trashedAt = Date.now();
+      } catch (error) {
+        if (await exists()) throw error;
+      }
+    }
+    const now = trashedAt ?? Date.now();
     this.#database.exec('BEGIN IMMEDIATE');
     try {
       const version = this.#folderTreeVersion();
@@ -2137,13 +2170,13 @@ export class CatalogService {
         this.#database.prepare(`
           UPDATE assets INDEXED BY assets_count_path_idx SET removed_at = ?, trashed_at = ?
           WHERE folder_id = ? AND removed_at IS NULL AND path >= ? AND path < ?
-        `).run(now, now, directory.rootId, ...range);
+        `).run(now, trashedAt, directory.rootId, ...range);
         this.#database.prepare(`
           DELETE FROM created_directories WHERE root_id = ? AND (path = ? OR (path >= ? AND path < ?))
         `).run(directory.rootId, folderPath, ...range);
       } else {
         this.#database.prepare('UPDATE assets SET removed_at = ?, trashed_at = ? WHERE folder_id = ? AND removed_at IS NULL')
-          .run(now, now, directory.rootId);
+          .run(now, trashedAt, directory.rootId);
         this.#database.prepare('UPDATE folders SET removed_at = ? WHERE id = ? AND removed_at IS NULL')
           .run(now, directory.rootId);
       }
@@ -2153,6 +2186,7 @@ export class CatalogService {
       this.#database.exec('ROLLBACK');
       throw error;
     }
+    return trashedAt === null ? 'missing' : 'trashed';
   }
 
   async relinkFolder(folderId: string, requestedPath: string): Promise<RelinkCatalogFolderOperationResult> {
@@ -3200,6 +3234,91 @@ export class CatalogService {
       throw error;
     }
     return this.listTags(mergeRawPairs);
+  }
+
+  #socialLinkTargets(assetIds: string[], resolveTemporary?: (id: string) => string | null): Array<{ id: string; assetId: string | null; sourcePath: string }> {
+    const requested = [...new Set(assetIds)].map((id) => ({ id, sourcePath: resolveTemporary?.(id) ?? null }));
+    const targets = this.#database.prepare(`
+      WITH requested AS (
+        SELECT json_extract(value, '$.id') AS id, json_extract(value, '$.sourcePath') AS source_path
+        FROM json_each(?)
+      )
+      SELECT requested.id, COALESCE(direct.id, linked.id) AS assetId,
+        COALESCE(direct.path, requested.source_path) AS sourcePath
+      FROM requested
+      LEFT JOIN assets direct ON direct.id = requested.id AND direct.removed_at IS NULL
+      LEFT JOIN assets linked ON linked.path = requested.source_path AND linked.removed_at IS NULL
+      WHERE direct.id IS NOT NULL OR requested.source_path IS NOT NULL
+    `).all(JSON.stringify(requested)) as Array<{ id: string; assetId: string | null; sourcePath: string }>;
+    if (targets.length !== requested.length) throw new Error('CATALOG_ASSET_SET_MISMATCH');
+    return targets;
+  }
+
+  listSocialLinks(input: string[], resolveTemporary?: (id: string) => string | null): CatalogSocialLinks {
+    const targets = this.#socialLinkTargets(socialLinkAssetIdsSchema.parse(input), resolveTemporary);
+    const platforms = this.#database.prepare('SELECT name FROM catalog_social_platforms ORDER BY name COLLATE NOCASE')
+      .all() as Array<{ name: string }>;
+    const rows = this.#database.prepare(`
+      WITH targets AS (
+        SELECT json_extract(value, '$.id') AS id, json_extract(value, '$.assetId') AS asset_id,
+          json_extract(value, '$.sourcePath') AS source_path FROM json_each(?)
+      ),
+      selected_links AS (
+        SELECT targets.id, links.platform_key, links.url
+        FROM targets JOIN catalog_asset_social_links links ON links.asset_id = targets.asset_id
+        UNION
+        SELECT targets.id, links.platform_key, links.url
+        FROM targets JOIN temporary_social_links links ON links.source_path = targets.source_path
+      )
+      SELECT platforms.name AS platform, links.url, json_group_array(links.id) AS assetIds
+      FROM selected_links links JOIN catalog_social_platforms platforms ON platforms.platform_key = links.platform_key
+      GROUP BY links.platform_key, links.url
+      ORDER BY platforms.name COLLATE NOCASE, links.url
+    `).all(JSON.stringify(targets)) as Array<SocialLink & { assetIds: string }>;
+    return { platforms: platforms.map(({ name }) => name), links: rows.map((row) => ({ ...row, assetIds: JSON.parse(row.assetIds) as string[] })) };
+  }
+
+  updateSocialLink(rawInput: UpdateSocialLinkInput, resolveTemporary?: (id: string) => string | null): SocialLink | null {
+    const { assetIds, previous, next } = updateSocialLinkInputSchema.parse(rawInput);
+    const platformKey = (platform: string) => platform.normalize('NFKC').trim().toLowerCase();
+    this.#database.exec('BEGIN IMMEDIATE');
+    try {
+      const targets = this.#socialLinkTargets(assetIds, resolveTemporary);
+      if (previous) {
+        const key = platformKey(previous.platform);
+        const removeCatalog = this.#database.prepare('DELETE FROM catalog_asset_social_links WHERE asset_id = ? AND platform_key = ? AND url = ?');
+        const removeTemporary = this.#database.prepare('DELETE FROM temporary_social_links WHERE source_path = ? AND platform_key = ? AND url = ?');
+        const visited = new Set<string>();
+        for (const { assetId, sourcePath } of targets) {
+          const identity = assetId ?? sourcePath;
+          if (visited.has(identity)) continue;
+          visited.add(identity);
+          const removedCatalog = removeCatalog.run(assetId, key, previous.url).changes;
+          const removedTemporary = removeTemporary.run(sourcePath, key, previous.url).changes;
+          if (next && !removedCatalog && !removedTemporary) throw new Error('CATALOG_SOCIAL_LINK_CHANGED');
+        }
+      }
+
+      let saved: SocialLink | null = null;
+      if (next) {
+        const key = platformKey(next.platform);
+        this.#database.prepare('INSERT OR IGNORE INTO catalog_social_platforms (platform_key, name) VALUES (?, ?)')
+          .run(key, next.platform);
+        const insertCatalog = this.#database.prepare('INSERT OR IGNORE INTO catalog_asset_social_links (asset_id, platform_key, url) VALUES (?, ?, ?)');
+        const insertTemporary = this.#database.prepare('INSERT OR IGNORE INTO temporary_social_links (source_path, platform_key, url) VALUES (?, ?, ?)');
+        for (const { assetId, sourcePath } of targets) {
+          if (assetId) insertCatalog.run(assetId, key, next.url);
+          else insertTemporary.run(sourcePath, key, next.url);
+        }
+        const platform = this.#database.prepare('SELECT name FROM catalog_social_platforms WHERE platform_key = ?').get(key) as { name: string };
+        saved = { platform: platform.name, url: next.url };
+      }
+      this.#database.exec('COMMIT');
+      return saved;
+    } catch (error) {
+      this.#database.exec('ROLLBACK');
+      throw error;
+    }
   }
 
   async importFolders(folderPaths: readonly string[], seenPaths?: Set<string>, onProgress?: (processed: number, imported: number, folderId: string, changed: boolean) => void, scope?: { rootId: string; control?: FolderScanControl; onChanged?: () => void; onDirectory?: (path: string, empty: boolean) => void }): Promise<number> {

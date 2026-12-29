@@ -15,6 +15,26 @@ Select a photo in the catalog and press **D** to open the viewer and its **修�
 
 The prototype profile was calibrated on six Canon EOS R6 Mark II CR3 files. Other RAW files use the decoder's color transform and a generic tone curve if LibRaw supports them. The included Lensfun data covers the five tested RF lenses.
 
+## Optional SpektraLab film simulation on macOS
+
+Use the engine from the [SpektraLab 2.5.0 source release](https://github.com/JamesQiu2005/SpektraLab/tree/spektralab-v2.5.0).
+Build the shared library with its `engine/build.sh dylib` script and use the
+matching `EngineResources` directory from the official 2.5.0 macOS app.
+Place `libspektralab_engine.dylib` and `EngineResources/` in
+`.cache/raw-develop/spektralab/`, or set `PHOTOALLISAI_SPEKTRALAB` to
+the directory containing them. The default directory for any installation is
+`spektralab/` under the RAW Python environment.
+
+Reopen Develop and select a film in **胶片模拟**. Select a paper and toggle
+grain or halation if desired. Exposure and white balance feed the simulation.
+Curves, HSL, local adjustments and cropping operate on the resulting print.
+Preview and full-resolution export both use the saved settings.
+
+The engine and profiles are installed separately from PhotosAllAI.
+SpektraLab's engine is GPL-3.0-or-later. See the
+[SpektraLab license notices](https://github.com/JamesQiu2005/SpektraLab/tree/spektralab-v2.5.0/license)
+for the engine and bundled profile licenses.
+
 ## Lens data attribution
 
 `canon-rf.xml` includes Lensfun calibration data by the [Lensfun contributors](https://github.com/lensfun/lensfun/graphs/contributors) under [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/). It is derived from [the Canon mirrorless database at f6becae](https://github.com/lensfun/lensfun/blob/f6becae1fff2016dd4efeaef9373b4d43b995a4c/data/db/mil-canon.xml), converted with Lensfun's v2-to-v1 converter and filtered to the EOS R6 Mark II and five Canon RF lenses. This derived XML is distributed under CC BY-SA 3.0.

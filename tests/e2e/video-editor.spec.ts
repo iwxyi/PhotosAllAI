@@ -1,9 +1,95 @@
-import { mkdtemp, mkdir, rm } from 'node:fs/promises';
+import { copyFile, mkdtemp, mkdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { _electron as electron, expect, test } from '@playwright/test';
 import { CatalogService } from '../../apps/desktop/src/main/catalog-service';
+
+test('previews and exports SpektraLab color on a video with audio', async () => {
+  const fixture = process.env.PHOTOALLISAI_VIDEO_FILM_TEST_MP4;
+  test.skip(process.platform !== 'darwin' || !fixture || !process.env.PHOTOALLISAI_SPEKTRALAB,
+    'Set the local SpektraLab engine directory and an SDR MP4 with audio.');
+  test.setTimeout(90_000);
+  const directory = await mkdtemp(path.join(tmpdir(), 'photoallisai-video-film-'));
+  const userData = path.join(directory, 'user-data');
+  const media = path.join(directory, 'media');
+  const output = process.env.PHOTOALLISAI_VIDEO_FILM_TEST_OUTPUT ?? path.join(directory, 'film.mp4');
+  let app: Awaited<ReturnType<typeof electron.launch>> | undefined;
+  try {
+    await Promise.all([mkdir(path.join(userData, 'library'), { recursive: true }), mkdir(media)]);
+    await copyFile(fixture!, path.join(media, 'sample.mp4'));
+    const catalog = new CatalogService(path.join(userData, 'library', 'catalog.sqlite'));
+    try { await catalog.importFolders([media]); }
+    finally { catalog.close(); }
+    app = await electron.launch({ args: [path.resolve('apps/desktop/out/main/index.js')],
+      env: { ...process.env, PHOTOALLISAI_USER_DATA: userData } });
+    const page = await app.firstWindow();
+    await page.locator('.catalog-card').filter({ hasText: 'sample.mp4' }).dblclick();
+    await page.keyboard.press('D');
+    const editor = page.getByRole('main', { name: '视频编辑' });
+    const video = editor.locator('.video-editor-frame video');
+    await expect(video).toHaveJSProperty('readyState', 4, { timeout: 20_000 });
+    await page.locator('.dock-tabbar').getByRole('button', { name: '剪辑', exact: true }).click();
+    const filter = page.getByRole('complementary', { name: '剪辑' }).getByRole('combobox', { name: '滤镜' });
+    const frame = editor.locator('.video-editor-frame');
+    const original = await frame.screenshot();
+    const startPreview = performance.now();
+    await filter.selectOption('portra400');
+    await expect(editor.locator('.video-editor-film-preview')).toBeVisible({ timeout: 10_000 });
+    const firstPreviewMs = performance.now() - startPreview;
+    expect((await frame.screenshot()).equals(original)).toBe(false);
+    await expect.poll(async () => (await page.evaluate(() => window.desktopApi.listVideoProjects()))[0]?.timeline.clips[0]?.look)
+      .toBe('portra400');
+    await editor.getByRole('button', { name: '播放', exact: true }).click();
+    const playback = await video.evaluate((element: HTMLVideoElement) => new Promise<{ elapsed: number; frames: number; draws: number }>((resolve) => {
+      const canvas = element.parentElement!.querySelector('canvas')!;
+      const gl = canvas.getContext('webgl2')!;
+      const originalDraw = gl.drawArrays;
+      let draws = 0;
+      gl.drawArrays = (...args) => { originalDraw.call(gl, ...args); draws++; };
+      const before = element.getVideoPlaybackQuality();
+      const start = element.currentTime;
+      window.setTimeout(() => {
+        const after = element.getVideoPlaybackQuality();
+        gl.drawArrays = originalDraw;
+        resolve({ elapsed: element.currentTime - start, draws,
+          frames: after.totalVideoFrames - before.totalVideoFrames - after.droppedVideoFrames + before.droppedVideoFrames });
+      }, 1400);
+    }));
+    expect(playback.elapsed).toBeGreaterThan(.7);
+    expect(playback.frames).toBeGreaterThan(12);
+    expect(playback.draws).toBeGreaterThan(12);
+    await video.evaluate((element: HTMLVideoElement) => element.pause());
+    await app.evaluate(({ dialog }, filePath) => { dialog.showSaveDialog = async () => ({ canceled: false, filePath }); }, output);
+    await editor.getByRole('button', { name: '导出选项' }).click();
+    await editor.getByRole('menuitemradio', { name: '兼容模式 · MP4' }).click();
+    const startExport = performance.now();
+    await editor.getByRole('button', { name: '导出', exact: true }).click();
+    await expect(editor.locator('.video-editor-status')).toHaveText(`导出完成：${output}`, { timeout: 60_000 });
+    const exportMs = performance.now() - startExport;
+    const ffprobe = (createRequire(path.resolve('apps/desktop/package.json'))('ffprobe-static') as { path: string }).path;
+    const { execFile } = await import('node:child_process');
+    const { promisify } = await import('node:util');
+    const readStreams = async (file: string) => {
+      const info = await promisify(execFile)(ffprobe, ['-v', 'error', '-show_entries',
+        'stream=codec_type,start_time,duration,width,height', '-of', 'json', file]);
+      return JSON.parse(info.stdout).streams as Array<{ codec_type: string; start_time: string; duration: string }>;
+    };
+    const [streams, sourceStreams] = await Promise.all([readStreams(output), readStreams(fixture!)]);
+    const picture = streams.find(({ codec_type }) => codec_type === 'video')!;
+    const sound = streams.find(({ codec_type }) => codec_type === 'audio')!;
+    expect(picture).toBeDefined();
+    expect(sound).toBeDefined();
+    const originalOffset = Number(sourceStreams.find(({ codec_type }) => codec_type === 'video')?.start_time)
+      - Number(sourceStreams.find(({ codec_type }) => codec_type === 'audio')?.start_time);
+    expect(Math.abs(Number(picture.start_time) - Number(sound.start_time) - originalOffset)).toBeLessThan(.012);
+    expect(Math.abs(Number(picture.duration) - Number(sound.duration))).toBeLessThan(.06);
+    console.log(JSON.stringify({ firstPreviewMs, playback, exportMs, streams }));
+  } finally {
+    await app?.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
 
 test('opens the video editor from the viewer and lays out appended clips on the edit timeline', async () => {
   const directory = await mkdtemp(path.join(tmpdir(), 'photoallisai-video-editor-'));

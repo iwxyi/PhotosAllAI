@@ -18,6 +18,74 @@ const lightSliders = [
   { name: '黑色色阶', key: 'blacks', raw: -1 }
 ] as const;
 
+test('previews, saves and exports optional SpektraLab film on a real RAW', async () => {
+  test.skip(process.platform !== 'darwin' || !realRaw || !process.env.PHOTOALLISAI_SPEKTRALAB,
+    'Set a real RAW path and the local SpektraLab engine directory on macOS.');
+  test.setTimeout(60_000);
+  const directory = await mkdtemp(path.join(tmpdir(), 'photoallisai-develop-film-'));
+  const userData = path.join(directory, 'user-data');
+  const media = path.join(directory, 'media');
+  const rawName = `sample${path.extname(realRaw!)}`;
+  const raw = path.join(media, rawName);
+  const output = process.env.PHOTOALLISAI_DEVELOP_TEST_OUTPUT ?? path.join(directory, 'film.jpg');
+  let app: Awaited<ReturnType<typeof electron.launch>> | undefined;
+  try {
+    await Promise.all([mkdir(path.join(userData, 'library'), { recursive: true }), mkdir(media)]);
+    await copyFile(realRaw!, raw);
+    const original = createHash('sha256').update(await readFile(raw)).digest('hex');
+    const catalog = new CatalogService(path.join(userData, 'library', 'catalog.sqlite'));
+    let assetId: string;
+    try {
+      await catalog.importFolders([media]);
+      assetId = catalog.listAssetPage({ limit: 10 }).items[0]!.id;
+    } finally { catalog.close(); }
+    app = await electron.launch({ args: [path.resolve('apps/desktop/out/main/index.js')], env: { ...process.env, PHOTOALLISAI_USER_DATA: userData } });
+    const page = await app.firstWindow();
+    await page.getByRole('option', { name: new RegExp(rawName, 'i') }).dblclick();
+    await page.locator('.dock-tabbar').getByRole('button', { name: '修图', exact: true }).click();
+    const editor = page.getByRole('region', { name: '照片修图' });
+    const preview = page.getByRole('region', { name: '看图', exact: true }).locator('.developed-preview-image').first();
+    const film = editor.getByRole('group', { name: '胶片模拟', exact: true });
+    const stock = film.getByRole('combobox', { name: '胶卷' });
+    const previewHash = async () => createHash('sha256').update(await preview.getAttribute('src') ?? '').digest('hex');
+    await expect(preview).toBeVisible({ timeout: 15_000 });
+    await expect.poll(() => preview.evaluate((image: HTMLImageElement) => Math.max(image.naturalWidth, image.naturalHeight)))
+      .toBe(1500);
+    const digital = await previewHash();
+    await stock.selectOption('kodak_portra_400');
+    await expect(film.getByRole('combobox', { name: '相纸' })).toHaveValue('kodak_portra_endura');
+    await film.getByRole('checkbox', { name: '颗粒' }).uncheck();
+    await expect(editor.getByText('调整已自动保存')).toBeVisible({ timeout: 15_000 });
+    await expect.poll(previewHash).not.toBe(digital);
+    const developed = await previewHash();
+    await film.getByRole('combobox', { name: '相纸' }).selectOption('kodak_ektacolor_edge');
+    await expect(editor.getByText('调整已自动保存')).toBeVisible({ timeout: 15_000 });
+    await expect.poll(previewHash).not.toBe(developed);
+    await film.getByRole('combobox', { name: '相纸' }).selectOption('kodak_portra_endura');
+    await expect(editor.getByText('调整已自动保存')).toBeVisible({ timeout: 15_000 });
+    await app.evaluate(({ dialog }, filePath) => {
+      dialog.showSaveDialog = async () => ({ canceled: false, filePath, bookmark: '' });
+    }, output);
+    const exported = await page.evaluate((id) => window.desktopApi.exportPhotoDevelop({ assetIds: [id] }), assetId);
+    expect(exported).toEqual({ paths: [output], failed: 0 });
+    const { imageSizeFromFile } = createRequire(path.resolve('apps/desktop/package.json'))('image-size/fromFile') as typeof ImageSizeFromFile;
+    const { width, height } = await imageSizeFromFile(output);
+    expect(Math.max(width!, height!)).toBeGreaterThan(1500);
+    await page.locator('.dock-tabbar').getByRole('button', { name: '详情', exact: true }).click();
+    await expect(editor).toBeHidden();
+    await page.locator('.dock-tabbar').getByRole('button', { name: '修图', exact: true }).click();
+    await expect(stock).toHaveValue('kodak_portra_400');
+    await expect(film.getByRole('checkbox', { name: '颗粒' })).not.toBeChecked();
+    await stock.selectOption('');
+    await expect(editor.getByText('调整已自动保存')).toBeVisible({ timeout: 15_000 });
+    await expect.poll(previewHash).toBe(digital);
+    expect(createHash('sha256').update(await readFile(raw)).digest('hex')).toBe(original);
+  } finally {
+    await app?.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test('opens in browse mode and keeps RAW output only after editing', async () => {
   test.skip(!realRaw || !realJpeg, 'Set the real RAW and JPEG fixture paths.');
   test.setTimeout(45_000);

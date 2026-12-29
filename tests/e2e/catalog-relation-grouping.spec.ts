@@ -67,6 +67,7 @@ test('gallery groups the paired capture once and switches between bursts and sim
       await page.getByRole('checkbox', { name: `分组:${label === '媒体类型' ? '媒体' : label}`, exact: true }).check();
     }
     await page.getByRole('checkbox', { name: '排序', exact: true }).check();
+    await page.getByRole('checkbox', { name: '视图', exact: true }).check();
     await expect(page.getByRole('button', { name: '拖动排序分组:相似图', exact: true })).toBeVisible();
     await page.keyboard.press('Escape');
     await button('相似图').click();
@@ -86,6 +87,32 @@ test('gallery groups the paired capture once and switches between bursts and sim
     await expect(button('文件夹')).toHaveAttribute('aria-pressed', 'false');
     await expect(button('媒体类型')).toHaveAttribute('aria-pressed', 'false');
     await expect(headings).toHaveText([/连拍 1.*2 张/, /连拍 2.*2 张/, /非连拍.*1 张/]);
+    for (const view of ['瀑布流视图', '网格视图', '列表视图', '等高瀑布流']) {
+      await page.getByRole('button', { name: view, exact: true }).click();
+      const galleryView = page.locator('.catalog-grid, .catalog-list-view');
+      const toggles = galleryView.locator('.catalog-group-heading button');
+      const cards = galleryView.locator('[data-asset-id]');
+      await expect(cards).toHaveCount(5);
+      for (const toggle of await toggles.all()) await toggle.click();
+      await expect(cards).toHaveCount(0);
+      await expect(toggles).toHaveCount(3);
+      await expect(toggles.first()).toHaveAttribute('aria-expanded', 'false');
+      await expect(toggles.first()).toHaveText(/连拍 1.*2 张/);
+      for (const toggle of await toggles.all()) await toggle.click();
+      await expect(cards).toHaveCount(5);
+    }
+    await headings.first().getByRole('button').click();
+    await expect(gallery.locator('.catalog-card')).toHaveCount(3);
+    await gallery.locator('.catalog-card').first().dblclick();
+    const viewer = page.getByRole('region', { name: '看图', exact: true });
+    await expect(viewer).toBeVisible();
+    const strip = viewer.locator('.filmstrip');
+    await expect(strip.getByRole('option')).toHaveCount(5);
+    await expect(strip.locator('.filmstrip-group-divider')).toHaveCount(2);
+    await expect(page.getByText(/已复制.*当前显示的文件/)).toHaveCount(0);
+    await page.keyboard.press('Escape');
+    await expect(viewer).toHaveCount(0);
+    await expect(headings.first().getByRole('button')).toHaveAttribute('aria-expanded', 'false');
     await button('连拍').click();
     await expect(headings).toHaveCount(0);
     await expect(gallery.locator('.catalog-card')).toHaveCount(5);

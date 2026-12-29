@@ -87,6 +87,19 @@ test('navigates through videos and shows filmstrip duration in temporary and cat
     await linkedViewer.getByRole('slider', { name: '音量' }).focus();
     await page.keyboard.press('ArrowLeft');
     await expect(linkedViewer.locator('.viewer-title')).toContainText('a.jpg');
+    await page.keyboard.press('ArrowRight');
+    await expect(linkedVideo).toBeVisible();
+    const details = page.locator('.dock-tabbar').getByRole('button', { name: '详情', exact: true });
+    if (await details.getAttribute('aria-pressed') !== 'true') await details.click();
+    const social = page.getByRole('region', { name: '社媒链接' });
+    await social.getByRole('button', { name: '添加社媒链接' }).click();
+    await social.getByRole('textbox', { name: '平台名称' }).fill('抖音');
+    const url = social.getByRole('textbox', { name: '发布链接' });
+    await url.fill('https://example.com/video');
+    await url.blur();
+    const videoId = await linkedViewer.getByRole('option', { name: 'clip.mp4', exact: true }).getAttribute('data-asset-id');
+    await expect.poll(() => page.evaluate((id) => window.desktopApi.listCatalogSocialLinks([id!]), videoId))
+      .toMatchObject({ links: [{ platform: '抖音', url: 'https://example.com/video' }] });
   } finally {
     await app.close();
     await rm(directory, { recursive: true, force: true });

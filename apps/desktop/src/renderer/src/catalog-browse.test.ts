@@ -15,6 +15,19 @@ describe('catalog browsing', () => {
     const mixed = [items[0]!, { ...items[1]!, format: 'MOV', fileName: 'clip.mov' }, { ...items[2]!, format: 'WEBM', fileName: 'clip.webm' }];
     expect(groupCatalogPhotos(mixed, ['mediaType'], folders).map((group) => [group.title, group.items.length])).toEqual([['图片', 1], ['视频', 2]]);
   });
+  it('groups each exact social URL and includes files in every linked group', () => {
+    const fixtures = [...items, ...['4', '5'].map((id) => ({ ...items[0]!, id }))];
+    const main = { platform: '小红书', url: 'https://example.com/post/1' };
+    const other = { platform: '小红书', url: 'https://example.com/post/2' };
+    const standalone = { platform: '小红书', url: 'https://example.com/post/3' };
+    const links = new Map([['1', [main]], ['2', [main, other]], ['3', [other]], ['4', [standalone]]]);
+    const groups = groupCatalogPhotos(fixtures, ['social'], folders, {}, {}, [], links);
+    expect(groups.map((group) => group.items.map(({ id }) => id))).toEqual([['1', '2'], ['2', '3'], ['4'], ['5']]);
+    expect(groups[0]?.title).toContain(main.url);
+    expect(groups[1]?.title).toContain(other.url);
+    expect(groups[2]?.title).toContain(standalone.url);
+    expect(groups[3]?.title).toBe('无社媒链接');
+  });
   it('uses local dates and preserves every enabled dimension without merging same-name folders', () => {
     expect(localDateKey(day)).toBe('2026-01-15');
     const groups = groupCatalogPhotos(items, ['date', 'month', 'folder'], folders);

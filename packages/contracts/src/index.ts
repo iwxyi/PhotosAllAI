@@ -193,6 +193,7 @@ export const workspaceTabSchema = z.union([
 export type WorkspaceTab = z.infer<typeof workspaceTabSchema>;
 
 export const videoLookSchema = z.enum(['original', 'soft', 'vivid', 'mono', 'warm']);
+export type VideoFilmLut = { size: number; rgb: Uint16Array };
 export const videoColorSchema = z.object({
   brightness: z.number().min(-.35).max(.35),
   contrast: z.number().min(.5).max(1.5),
@@ -210,7 +211,7 @@ export const videoSegmentSchema = z.object({
     crop: z.object({ x: z.number().min(0).max(1), y: z.number().min(0).max(1), width: z.number().positive().max(1), height: z.number().positive().max(1) }),
     transform: z.object({ scale: z.number().min(.05).max(8), x: z.number().min(-10).max(10), y: z.number().min(-10).max(10) }).optional(),
     color: videoColorSchema.optional(),
-    look: videoLookSchema.optional(),
+    look: videoLookSchema.or(z.literal('portra400')).optional(),
     lut: z.object({ id: z.string().uuid(), name: z.string() }).optional(),
     transition: videoTransitionSchema.optional(),
     artwork: artworkLayersSchema.optional()
@@ -839,6 +840,20 @@ export const updateCatalogTagsInputSchema = z.object({
   message: 'At least one tag operation is required'
 });
 export type UpdateCatalogTagsInput = z.input<typeof updateCatalogTagsInputSchema>;
+
+export const socialLinkSchema = z.object({
+  platform: z.string().trim().min(1).max(100),
+  url: z.string().trim().max(8192).refine((url) => /^https?:\/\//iu.test(url) && URL.canParse(url))
+});
+export const socialLinkAssetIdsSchema = z.array(z.string().min(1)).min(1);
+export const updateSocialLinkInputSchema = z.object({
+  assetIds: socialLinkAssetIdsSchema,
+  previous: socialLinkSchema.optional(),
+  next: socialLinkSchema.optional()
+}).refine(({ previous, next }) => Boolean(previous || next));
+export type SocialLink = z.infer<typeof socialLinkSchema>;
+export type UpdateSocialLinkInput = z.input<typeof updateSocialLinkInputSchema>;
+export type CatalogSocialLinks = { platforms: string[]; links: Array<SocialLink & { assetIds: string[] }> };
 
 export const catalogSnapshotSchema = z.object({
   importedCount: z.number().int().nonnegative()
@@ -1562,7 +1577,7 @@ const photoDevelopCurveSchema = z.array(z.object({
 const photoDevelopColorOffset = z.number().int().min(-100).max(100);
 const photoDevelopHslSchema = z.object({ hue: photoDevelopColorOffset, saturation: photoDevelopColorOffset, lightness: photoDevelopColorOffset });
 export const photoDevelopMaxMasks = 16;
-export const photoDevelopGroups = ['light', 'whiteBalance', 'color', 'curves', 'hsl', 'detail'] as const;
+export const photoDevelopGroups = ['light', 'whiteBalance', 'film', 'color', 'curves', 'hsl', 'detail'] as const;
 export type PhotoDevelopGroup = typeof photoDevelopGroups[number];
 const photoDevelopPointSchema = z.object({ x: z.number().min(0).max(1), y: z.number().min(0).max(1) });
 export const photoDevelopMaxMaskComponents = 128;
@@ -1637,6 +1652,12 @@ export const photoDevelopAdjustmentsSchema = z.object({
   color: z.object({ vibrance: photoDevelopColorOffset, saturation: photoDevelopColorOffset }).optional(),
   geometry: photoDevelopGeometrySchema.optional(),
   detail: photoDevelopDetailSchema.optional(),
+  film: z.object({
+    stock: z.enum(['kodak_portra_400', 'kodak_ektar_100']),
+    paper: z.enum(['kodak_portra_endura', 'kodak_ektacolor_edge']),
+    grain: z.boolean(),
+    halation: z.boolean()
+  }).optional(),
   artwork: artworkLayersSchema.optional(),
   bypassed: z.partialRecord(z.enum(photoDevelopGroups), z.literal(true)).default({}),
   masks: z.array(photoDevelopMaskSchema).max(photoDevelopMaxMasks).refine(
@@ -1677,7 +1698,7 @@ export type PhotoDevelopFrame = {
 export type PhotoDevelopPreview = { url: string; width: number; height: number; optics: boolean; frame?: PhotoDevelopFrame; maskUrl?: string; maskWarning?: string; maskRegions?: PhotoDevelopSemanticRegion[] };
 
 export interface DesktopApi {
-  openPhotoDevelop(assetId: string): Promise<{ sessionId: string; sources: PhotoDevelopSource[]; semanticAvailable: boolean; sceneAvailable: boolean; backgroundAvailable: boolean }>;
+  openPhotoDevelop(assetId: string): Promise<{ sessionId: string; sources: PhotoDevelopSource[]; semanticAvailable: boolean; sceneAvailable: boolean; backgroundAvailable: boolean; filmAvailable: boolean }>;
   getPhotoArtwork(assetId: string): Promise<ArtworkLayer[]>;
   savePhotoArtwork(request: { assetId: string; layers: ArtworkLayer[] }): Promise<void>;
   savePhotoDevelop(request: PhotoDevelopSave): Promise<void>;
@@ -1692,6 +1713,8 @@ export interface DesktopApi {
   onPhotoDevelopChanged(listener: (assetIds: string[], refresh: boolean) => void): () => void;
   closePhotoDevelop(sessionId: string): Promise<void>;
   exportVideoEdit(input: VideoEditInput): Promise<VideoEditResult | null>;
+  videoFilmAvailable(): Promise<boolean>;
+  videoFilmLut(): Promise<VideoFilmLut>;
   listVideoProjects(): Promise<VideoProject[]>;
   listVideoHighlights(assetId: string): Promise<VideoHighlight[]>;
   editVideoHighlight(input: VideoHighlightEdit): Promise<VideoHighlight[]>;
@@ -1772,6 +1795,9 @@ export interface DesktopApi {
   previewLightroomImport(input: { token: string } & LightroomImportOptions): Promise<LightroomImportPreview>;
   applyLightroomImport(token: string): Promise<{ updated: number; skipped: number }>;
   updateCatalogTags(input: UpdateCatalogTagsInput): Promise<CatalogTag[]>;
+  listCatalogSocialLinks(assetIds: string[]): Promise<CatalogSocialLinks>;
+  onCatalogSocialLinksChanged(listener: () => void): () => void;
+  updateCatalogSocialLink(input: UpdateSocialLinkInput): Promise<SocialLink | null>;
   moveCatalogAssets(input: MoveCatalogAssetsInput): Promise<MoveCatalogAssetsReport>;
   copyCatalogAssets(input: CopyCatalogAssetsInput): Promise<CopyCatalogAssetsReport>;
   actOnDisplayedFile(item: CopyDisplayedFilesInput['items'][number], action: 'open' | 'reveal' | 'copy-path'): Promise<void>;
@@ -1801,7 +1827,7 @@ export interface DesktopApi {
   setActiveCatalogFolders(folderIds: string[]): void;
   revealCatalogFolder(folderId: string): Promise<boolean>;
   unregisterCatalogFolder(input: UnregisterCatalogFolderInput): Promise<UnregisterCatalogFolderReport>;
-  trashCatalogFolder(folderId: string): Promise<void>;
+  trashCatalogFolder(folderId: string): Promise<'trashed' | 'missing'>;
   revealCatalogAsset(assetId: string): Promise<boolean>;
   getFileDetails(assetId: string): Promise<FileDetails>;
   getCatalogVideoDuration(assetId: string): Promise<number | null>;

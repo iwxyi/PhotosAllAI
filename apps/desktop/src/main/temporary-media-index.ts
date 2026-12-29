@@ -1,6 +1,13 @@
 import path from 'node:path';
 import type { CatalogAsset } from '@photoallisai/contracts';
 import { naturalSortKey } from '@photoallisai/domain';
+import { isSupportedBrowseMedia } from './media-format-registry';
+
+export function temporaryPreviewUrls(id: string, file: string): Pick<CatalogAsset, 'thumbnailUrl' | 'previewUrl'> {
+  return isSupportedBrowseMedia(file)
+    ? { thumbnailUrl: `photoasset://temporary-thumbnail/${id}`, previewUrl: `photoasset://temporary/${id}` }
+    : { thumbnailUrl: '', previewUrl: '' };
+}
 
 type Entry = { id: string; file?: string; fileName: string; sortKey: string | undefined; sizeBytes: number; modifiedAt: number };
 
@@ -116,7 +123,7 @@ export class TemporaryMediaIndex {
       id: entry.id, folderId: '', fileName: entry.fileName, format: path.extname(entry.fileName).slice(1).toUpperCase(),
       sizeBytes: entry.sizeBytes, modifiedAt: entry.modifiedAt, rating: 0, labelColor: null,
       flag: 'unflagged', favorite: false, offline: false, tags: [],
-      thumbnailUrl: `photoasset://temporary-thumbnail/${entry.id}`, previewUrl: `photoasset://temporary/${entry.id}`
+      ...temporaryPreviewUrls(entry.id, entry.fileName)
     })) };
   }
 

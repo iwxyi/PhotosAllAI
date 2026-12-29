@@ -113,3 +113,16 @@ test('unregisters a source folder without touching files and restores its catalo
     album: { value: 1 }
   });
 });
+
+test('deletes a stale folder from the sidebar after it disappears from disk', async () => {
+  const sourceRow = page.getByRole('treeitem', { name: /source/ });
+  await expect(sourceRow).toBeVisible();
+  await rm(sourceDirectory, { recursive: true });
+  await sourceRow.click({ button: 'right' });
+  await page.getByRole('menuitem', { name: '删除文件夹…' }).click();
+  const dialog = page.getByRole('alertdialog', { name: '删除「source」？' });
+  await dialog.getByRole('button', { name: '移到回收站' }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(sourceRow).toHaveCount(0);
+  await expect(page.getByRole('status').filter({ hasText: '已从图库移除 1 个磁盘上已不存在的文件夹' })).toBeVisible();
+});

@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { CatalogService, isSupportedImage } from './catalog-service';
 import { defaultWorkspaceSession } from './workspace-service';
@@ -230,6 +230,62 @@ describe('catalog image discovery', () => {
       expect(catalog.listFolders().map((item) => item.name)).toEqual(['photos', 'B']);
       expect(catalog.listAssetPage({}).items.map((item) => item.fileName)).toEqual(['two.jpg']);
     } finally { catalog.close(); }
+  });
+  it('stores links for video and temporary files and resolves links when a source joins the catalog', async () => {
+    const directory = await createTemporaryDirectory();
+    const source = path.join(directory, 'media');
+    await mkdir(source);
+    const image = path.join(source, 'still.jpg');
+    const video = path.join(source, 'clip.mp4');
+    const document = path.join(source, 'notes');
+    await Promise.all([image, video, document].map((file) => writeFile(file, 'fixture')));
+    const catalog = new CatalogService(path.join(directory, 'catalog.sqlite'));
+    try {
+      const paths: Record<string, string> = { still: await realpath(image), notes: await realpath(document) };
+      const resolve = (id: string) => paths[id] ?? null;
+      const shared = { platform: '微博', url: 'https://example.com/shared' };
+      catalog.updateSocialLink({ assetIds: ['still', 'notes'], next: shared }, resolve);
+      await catalog.importFolders([source]);
+      const assets = catalog.listAssets();
+      const stillId = assets.find((asset) => asset.fileName === 'still.jpg')!.id;
+      const videoId = assets.find((asset) => asset.fileName === 'clip.mp4')!.id;
+      expect(catalog.listSocialLinks([stillId]).links).toEqual([{ ...shared, assetIds: [stillId] }]);
+      catalog.updateSocialLink({ assetIds: [videoId], next: shared });
+      expect(catalog.listSocialLinks([stillId, videoId, 'notes'], resolve).links[0]?.assetIds.sort()).toEqual([stillId, videoId, 'notes'].sort());
+
+      const edited = { ...shared, url: 'https://example.com/edited' };
+      catalog.updateSocialLink({ assetIds: [stillId, videoId], previous: shared, next: edited });
+      expect(catalog.listSocialLinks(['still'], resolve).links).toEqual([{ ...edited, assetIds: ['still'] }]);
+      expect(catalog.listSocialLinks(['notes'], resolve).links).toEqual([{ ...shared, assetIds: ['notes'] }]);
+      expect(() => catalog.updateSocialLink({ assetIds: [videoId, 'notes'], previous: edited, next: shared }, resolve))
+        .toThrow('CATALOG_SOCIAL_LINK_CHANGED');
+      expect(catalog.listSocialLinks([videoId]).links).toEqual([{ ...edited, assetIds: [videoId] }]);
+    } finally { catalog.close(); }
+  });
+
+  it.each(['root', 'child'])('removes a missing %s folder without calling the system trash', async (kind) => {
+    const root = await createTemporaryDirectory();
+    const source = path.join(root, 'photos');
+    await mkdir(path.join(source, 'deleted'), { recursive: true });
+    await writeFile(path.join(source, 'deleted', 'one.jpg'), 'fixture');
+    await writeFile(path.join(source, 'keep.jpg'), 'fixture');
+    const database = path.join(root, 'catalog.sqlite');
+    const catalog = new CatalogService(database);
+    try {
+      await catalog.importFolders([source]);
+      const folder = catalog.listFolders().find((item) => item.name === (kind === 'root' ? 'photos' : 'deleted'))!;
+      await rm(kind === 'root' ? source : path.join(source, 'deleted'), { recursive: true });
+      const trash = vi.fn(async () => { throw new Error('The system cannot trash a missing path'); });
+      expect(await catalog.trashFolder(folder.id, trash)).toBe('missing');
+      expect(await catalog.trashFolder(folder.id, trash)).toBe('missing');
+      expect(trash).not.toHaveBeenCalled();
+      expect(catalog.listFolders().map((item) => item.name)).toEqual(kind === 'root' ? [] : ['photos']);
+      expect(catalog.listAssetPage({}).items.map((asset) => asset.fileName)).toEqual(kind === 'root' ? [] : ['keep.jpg']);
+    } finally { catalog.close(); }
+    const reopened = new CatalogService(database);
+    try {
+      expect(reopened.listFolders().map((item) => item.name)).toEqual(kind === 'root' ? [] : ['photos']);
+    } finally { reopened.close(); }
   });
   it('persists empty child folders, resolves name collisions and tracks renames and moves', async () => {
     const root = await createTemporaryDirectory();
