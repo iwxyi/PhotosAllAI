@@ -9,6 +9,7 @@ import { videoClipTiming, videoOutputToSource, videoSourceToOutput } from '@phot
 import { promisify } from 'node:util';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { exportVideoEdit, restoreVideoBackup } from './video-edit-service';
+import { readFilmVideo } from './auto-film-media';
 import { VideoProjects } from './video-projects';
 import { renderPhotoArtwork } from './artwork-render';
 import type { ArtworkLayer } from '@photoallisai/contracts';
@@ -58,6 +59,15 @@ describe('video edit export', () => {
     await run(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=180x320:rate=15:duration=2', '-c:v', 'libx264', portrait]);
   }, 30_000);
   afterAll(async () => { if (directory) await rm(directory, { recursive: true, force: true }); });
+
+  it('includes a delayed video stream’s last frame in the default source timeline', async () => {
+    const delayed = path.join(directory, 'delayed-picture.mp4');
+    await run(ffmpeg, ['-v', 'error', '-itsoffset', '0.033', '-i', first, '-i', first,
+      '-map', '0:v:0', '-map', '1:a:0', '-c', 'copy', delayed]);
+    const timing = await readFilmVideo(delayed);
+    expect(timing.audioOffset).toBeLessThan(0);
+    expect(timing.timelineEnd).toBeCloseTo(timing.duration - timing.audioOffset, 5);
+  });
 
   it('renders the same sticker artwork on a standalone photo and on a video or still segment', async () => {
     const id = '3abad342-bfb0-4c15-af34-6211f1aaf730';

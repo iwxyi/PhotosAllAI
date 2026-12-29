@@ -995,7 +995,7 @@ function registerIpc(databasePath: string): void {
     if (!source || mediaTypeForFormat(extname(source.path)) !== 'video') throw new Error('找不到原视频');
     const timeline = draft ?? {
       ratio: 'original' as const,
-      clips: [{ key: randomUUID(), assetId, start: 0, end: (await readFilmVideo(source.path)).duration, crop: { x: 0, y: 0, width: 1, height: 1 } }]
+      clips: [{ key: randomUUID(), assetId, start: 0, end: (await readFilmVideo(source.path)).timelineEnd, crop: { x: 0, y: 0, width: 1, height: 1 } }]
     };
     await videoProjects.ready();
     if (shuttingDown) throw new Error('应用正在退出');

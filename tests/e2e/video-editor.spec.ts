@@ -5,6 +5,26 @@ import path from 'node:path';
 import { _electron as electron, expect, test } from '@playwright/test';
 import { CatalogService } from '../../apps/desktop/src/main/catalog-service';
 
+async function videoTimestamps(file: string): Promise<number[]> {
+  const ffprobe = (createRequire(path.resolve('apps/desktop/package.json'))('ffprobe-static') as { path: string }).path;
+  const { execFile } = await import('node:child_process');
+  const { promisify } = await import('node:util');
+  const { stdout } = await promisify(execFile)(ffprobe, ['-v', 'error', '-select_streams', 'v:0',
+    '-show_packets', '-show_entries', 'packet=pts_time,flags:format=start_time', '-of', 'json', file]);
+  const { packets, format } = JSON.parse(stdout) as {
+    packets: Array<{ pts_time: string; flags: string }>; format: { start_time?: string };
+  };
+  const start = Number(format.start_time ?? '0');
+  return packets
+    .filter(({ flags }) => !flags.includes('D'))
+    .map(({ pts_time }) => Number(pts_time) - start).sort((a, b) => a - b);
+}
+
+function expectVideoTimestamps(actual: number[], expected: number[]) {
+  expect(actual).toHaveLength(expected.length);
+  expect(Math.max(...actual.map((time, index) => Math.abs(time - expected[index]!)))).toBeLessThan(.001);
+}
+
 test('previews and exports SpektraLab color on a video with audio', async () => {
   const fixture = process.env.PHOTOALLISAI_VIDEO_FILM_TEST_MP4;
   test.skip(process.platform !== 'darwin' || !fixture || !process.env.PHOTOALLISAI_SPEKTRALAB,
@@ -80,11 +100,60 @@ test('previews and exports SpektraLab color on a video with audio', async () => 
     const sound = streams.find(({ codec_type }) => codec_type === 'audio')!;
     expect(picture).toBeDefined();
     expect(sound).toBeDefined();
-    const originalOffset = Number(sourceStreams.find(({ codec_type }) => codec_type === 'video')?.start_time)
-      - Number(sourceStreams.find(({ codec_type }) => codec_type === 'audio')?.start_time);
+    const sourcePicture = sourceStreams.find(({ codec_type }) => codec_type === 'video')!;
+    const originalOffset = Number(sourcePicture.start_time) - Number(sourceStreams.find(({ codec_type }) => codec_type === 'audio')?.start_time);
     expect(Math.abs(Number(picture.start_time) - Number(sound.start_time) - originalOffset)).toBeLessThan(.012);
+    expectVideoTimestamps(await videoTimestamps(output), await videoTimestamps(fixture!));
+    expect(Math.abs(Number(picture.duration) - Number(sourcePicture.duration))).toBeLessThan(.002);
     expect(Math.abs(Number(picture.duration) - Number(sound.duration))).toBeLessThan(.06);
     console.log(JSON.stringify({ firstPreviewMs, playback, exportMs, streams }));
+  } finally {
+    await app?.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('retains the source frame clock in VFR film trims and joins', async () => {
+  const vfr = process.env.PHOTOALLISAI_VIDEO_FILM_TEST_VFR;
+  const second = process.env.PHOTOALLISAI_VIDEO_FILM_TEST_SECOND;
+  test.skip(process.platform !== 'darwin' || !vfr || !second || !process.env.PHOTOALLISAI_SPEKTRALAB,
+    'Set two real SDR MP4 fixtures with audio, the first with variable frame intervals.');
+  test.setTimeout(90_000);
+  const directory = await mkdtemp(path.join(tmpdir(), 'photoallisai-video-film-cuts-'));
+  const userData = path.join(directory, 'user-data');
+  const media = path.join(directory, 'media');
+  const outputs = process.env.PHOTOALLISAI_VIDEO_FILM_TEST_CUTS ?? directory;
+  let app: Awaited<ReturnType<typeof electron.launch>> | undefined;
+  try {
+    await Promise.all([mkdir(path.join(userData, 'library'), { recursive: true }), mkdir(media)]);
+    await Promise.all([copyFile(vfr!, path.join(media, 'vfr.mp4')), copyFile(second!, path.join(media, 'second.mp4'))]);
+    const catalog = new CatalogService(path.join(userData, 'library', 'catalog.sqlite'));
+    let ids: Record<string, string>;
+    try {
+      await catalog.importFolders([media]);
+      ids = Object.fromEntries(catalog.listAssetPage({ limit: 10 }).items.map(({ id, fileName }) => [fileName, id]));
+    } finally { catalog.close(); }
+    app = await electron.launch({ args: [path.resolve('apps/desktop/out/main/index.js')],
+      env: { ...process.env, PHOTOALLISAI_USER_DATA: userData } });
+    const page = await app.firstWindow();
+    const [a, b] = await Promise.all([videoTimestamps(vfr!), videoTimestamps(second!)]);
+    expect(new Set(a.slice(1).map((pts, i) => Math.round((pts - a[i]!) * 1000))).size).toBeGreaterThan(2);
+    const crop = { x: 0, y: 0, width: 1, height: 1 };
+    const firstCut = { assetId: ids['vfr.mp4']!, start: .713, end: 2.437, crop, look: 'portra400' as const };
+    const secondCut = { assetId: ids['second.mp4']!, start: .487, end: 2.191, crop, look: 'portra400' as const };
+    const exportClip = async (name: string, segments: typeof firstCut[]) => {
+      const destination = path.join(outputs, name + '.mp4');
+      await app!.evaluate(({ dialog }, filePath) => { dialog.showSaveDialog = async () => ({ canceled: false, filePath }); }, destination);
+      const result = await page.evaluate((segments) => window.desktopApi.exportVideoEdit({ mode: 'new', encoding: 'h264', segments }), segments);
+      expect(result?.path).toBe(destination);
+      return videoTimestamps(destination);
+    };
+    const expectedCut = (times: number[], clip: typeof firstCut, offset = 0) => times
+      .filter((time) => time >= clip.start && time < clip.end).map((time) => time - clip.start + offset);
+    const part = expectedCut(a, firstCut);
+    expectVideoTimestamps(await exportClip('trim', [firstCut]), part);
+    expectVideoTimestamps(await exportClip('joined', [firstCut, secondCut]),
+      [...part, ...expectedCut(b, secondCut, firstCut.end - firstCut.start)]);
   } finally {
     await app?.close();
     await rm(directory, { recursive: true, force: true });

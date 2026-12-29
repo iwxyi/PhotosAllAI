@@ -12,21 +12,26 @@ export async function runFilmMedia(binary: 'ffmpeg' | 'ffprobe', args: string[],
   return stdout;
 }
 
-export async function readFilmVideo(path: string, signal?: AbortSignal): Promise<{ duration: number; hasAudio: boolean; audioOffset: number; displayRotation: number | null }> {
+export async function readFilmVideo(path: string, signal?: AbortSignal): Promise<{ duration: number; timelineEnd: number; hasAudio: boolean; audioOffset: number; displayRotation: number | null }> {
   const data = await runFilmMedia('ffprobe', ['-v', 'error', '-show_streams', '-show_format', '-of', 'json', path], signal);
   const parsed = z.object({
     streams: z.array(z.object({ codec_type: z.string(), duration: z.string().optional(), start_time: z.string().optional(),
       tags: z.object({ rotate: z.coerce.number().optional() }).optional(),
       side_data_list: z.array(z.object({ rotation: z.number().optional() })).optional() })),
-    format: z.object({ duration: z.string().optional() })
+    format: z.object({ duration: z.string().optional(), start_time: z.string().optional() })
   }).parse(JSON.parse(data.toString()));
   const video = parsed.streams.find((stream) => stream.codec_type === 'video');
   if (!video) throw new Error('素材没有视频流');
   const audio = parsed.streams.find((stream) => stream.codec_type === 'audio');
   const offset = Number(audio?.start_time ?? 0) - Number(video.start_time ?? 0);
   const rotation = video.side_data_list?.find((entry) => entry.rotation !== undefined)?.rotation ?? video.tags?.rotate ?? null;
+  const duration = z.number().positive().parse(Number(video.duration ?? parsed.format.duration));
+  const leadIn = Number(video.start_time) - Number(parsed.format.start_time);
+  // The editor uses container-relative seek times. A delayed video track's
+  // duration excludes the lead-in, while its final frame still follows it.
+  const timelineEnd = video.duration && Number.isFinite(leadIn) ? duration + Math.max(0, leadIn) : duration;
   return {
-    duration: z.number().positive().parse(Number(video.duration ?? parsed.format.duration)),
+    duration, timelineEnd,
     hasAudio: Boolean(audio), audioOffset: Number.isFinite(offset) ? offset : 0, displayRotation: rotation
   };
 }

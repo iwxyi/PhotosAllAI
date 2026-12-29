@@ -174,6 +174,16 @@ export async function exportVideoEdit(input: VideoEditInput, resolve: (assetId: 
   const fastStart = lossless ? [] : ['-movflags', '+faststart'];
   const directory = path.dirname(destination);
   const only = segments.length === 1 ? firstSegment : undefined;
+  const usesFilm = segments.some(({ look }) => look === 'portra400');
+  const preserveFilmTiming = usesFilm && segments.every((segment) =>
+    !sources.get(segment.assetId)!.isImage && (segment.speed ?? 1) === 1);
+  const joinFilmParts = preserveFilmTiming && !only;
+  const partExtension = joinFilmParts && !lossless ? '.mov' : extension;
+  const filmTimeBase = ['-vsync', 'vfr', '-enc_time_base', '1:1000000',
+    // Avoid B-frame reordering across cuts and an inflated final sample in the bundled MOV muxer.
+    ...(lossless ? [] : ['-bf', '0'])];
+  const filmMp4Timing = ['-video_track_timescale', '1000000', '-write_tmcd', '0'];
+  const joinedFilmAudio = ['-af', 'aresample=48000:async=1:first_pts=0,apad', '-ar', '48000', '-ac', '2'];
   const untouchedMp4 = !hasEffects && !lossless && input.mode === 'new' && only && path.extname(first.path).toLowerCase() === '.mp4'
     && only.start === 0 && only.end >= first.duration - .05
     && Math.abs(canvasAspect - first.width / first.height) < .001
@@ -209,7 +219,7 @@ export async function exportVideoEdit(input: VideoEditInput, resolve: (assetId: 
       }
     }
     const preparedImages = new Map<string, string>();
-    if (segments.some(({ look }) => look === 'portra400')) {
+    if (usesFilm) {
       const { videoFilmLut } = await import('./video-film');
       const { size, rgb } = await videoFilmLut();
       const lines = [`LUT_3D_SIZE ${size}`];
@@ -258,7 +268,7 @@ export async function exportVideoEdit(input: VideoEditInput, resolve: (assetId: 
       const inputArgs = imagePath ? ['-framerate', '30', '-i', imagePath] : ['-ss', String(segment.start), '-i', source.path];
       // Decode and transform a still once, then repeat the resulting frame at the project frame rate.
       const repeatFrame = imagePath ? ',loop=loop=-1:size=1:start=0,setpts=N/(30*TB)' : '';
-      const part = path.join(temporaryDirectory, `part-${index}${extension}`);
+      const part = path.join(temporaryDirectory, `part-${index}${partExtension}`);
       if (streamCopy) {
         await run(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-nostdin', ...inputArgs,
           '-t', String(segment.end - segment.start), '-map', '0:v:0', '-map', '0:a:0?',
@@ -296,11 +306,11 @@ export async function exportVideoEdit(input: VideoEditInput, resolve: (assetId: 
         const frame = `${videoSpeed}crop=${width}:${height}:${x}:${y}${transform.scale === 1 ? '' : `,scale=${outputWidth}:${outputHeight}:flags=lanczos`},setsar=1${filmFilter}${repeatFrame}${videoEffects}`;
         args.push('-t', String(duration), '-map', artwork ? '[vout]' : '0:v:0', '-map', source.isImage ? '1:a:0' : '0:a:0?', ...audioSpeed,
           ...(artwork ? ['-filter_complex', `[0:v]${frame}[base];${overlay(source.isImage ? 2 : 1)}`] : ['-vf', frame]));
-        if (filmFilter && !source.isImage && !videoSpeed) {
+        if (preserveFilmTiming) {
           // Keep the source's presentation times, including video/audio start offsets.
-          args.push('-vsync', 'vfr');
+          args.push(...filmTimeBase);
           // The bundled MOV muxer can miscalculate duration when it regenerates a camera timecode track with VFR.
-          if (!lossless) args.push('-write_tmcd', '0');
+          if (!lossless) args.push(...filmMp4Timing);
         }
         args.push(...(lossless ? [...losslessVideoArgs, ...(source.pixelFormat ? ['-pix_fmt', source.pixelFormat] : [])] : compatibleVideoArgs),
           '-c:a', lossless ? 'pcm_s24le' : 'aac', ...(lossless ? [] : ['-b:a', '192k']), '-map_metadata', '0', ...finalPartFlags, '-y', part);
@@ -320,10 +330,17 @@ export async function exportVideoEdit(input: VideoEditInput, resolve: (assetId: 
       if (!source.hasAudio) args.push('-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000');
       if (artwork) args.push('-i', artwork);
       const outputFilter = artwork ? `[base];${overlay(source.hasAudio ? 1 : 2)}` : '[vout]';
-      args.push('-t', String(duration), '-map', '[vout]', '-map', source.hasAudio ? '0:a:0' : '1:a:0', ...audioSpeed,
-        '-filter_complex', `color=c=black:s=${targetWidth}x${targetHeight}:r=30:d=${imagePath ? 1 : duration}[bg];[0:v:0]${videoSpeed || 'setpts=PTS-STARTPTS,'}crop=${width}:${height}:${x}:${y},scale=${outputWidth}:${outputHeight}:flags=lanczos${filmFilter}[fg];[bg][fg]overlay=${outputX}:${outputY}:shortest=1:format=auto,setsar=1,format=${lossless ? 'yuv444p' : 'yuv420p'}${repeatFrame}${videoEffects}${outputFilter}`,
+      const foreground = `crop=${width}:${height}:${x}:${y},scale=${outputWidth}:${outputHeight}:flags=lanczos${filmFilter}[fg]`;
+      // Use the decoded picture as the canvas clock so the overlay keeps every
+      // source frame and its PTS, including gaps in variable-rate footage.
+      const layers = preserveFilmTiming
+        ? `[0:v:0]split[clock][picture];[clock]scale=2:2,drawbox=c=black:t=fill,pad=${targetWidth}:${targetHeight}:0:0:black[bg];[picture]${foreground}`
+        : `color=c=black:s=${targetWidth}x${targetHeight}:r=30:d=${imagePath ? 1 : duration}[bg];[0:v:0]${videoSpeed || 'setpts=PTS-STARTPTS,'}${foreground}`;
+      args.push('-t', String(duration), '-map', '[vout]', '-map', source.hasAudio ? '0:a:0' : '1:a:0', ...(joinFilmParts ? joinedFilmAudio : audioSpeed),
+        '-filter_complex', `${layers};[bg][fg]overlay=${outputX}:${outputY}:shortest=1:format=auto,setsar=1,format=${lossless ? 'yuv444p' : 'yuv420p'}${repeatFrame}${videoEffects}${outputFilter}`,
+        ...(preserveFilmTiming ? [...filmTimeBase, ...(lossless ? [] : filmMp4Timing)] : []),
         ...(lossless ? [...losslessVideoArgs, '-pix_fmt', 'yuv444p'] : compatibleVideoArgs),
-        '-c:a', lossless ? 'pcm_s24le' : 'aac', ...(lossless ? [] : ['-b:a', '192k', '-ar', '48000', '-ac', '2']),
+        '-c:a', lossless || joinFilmParts ? 'pcm_s24le' : 'aac', ...(lossless || joinFilmParts ? [] : ['-b:a', '192k', '-ar', '48000', '-ac', '2']),
         '-map_metadata', '0', ...finalPartFlags, '-y', part);
       await run(ffmpeg, args, temporaryDirectory);
       parts.push(part);
@@ -332,9 +349,13 @@ export async function exportVideoEdit(input: VideoEditInput, resolve: (assetId: 
     let staged = singlePart ?? path.join(temporaryDirectory, `result${extension}`);
     if (!singlePart) {
       const list = path.join(temporaryDirectory, 'parts.txt');
-      await writeFile(list, parts.map((part) => `file '${path.basename(part)}'\n`).join(''));
+      // Give the concat demuxer timeline durations, and encode AAC once so
+      // per-clip codec priming cannot insert silence at each cut.
+      await writeFile(list, parts.map((part, index) => `file '${path.basename(part)}'\n`
+        + (joinFilmParts ? `duration ${segments[index]!.end - segments[index]!.start}\n` : '')).join(''));
       await run(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-nostdin', '-f', 'concat', '-safe', '0', '-i', list,
-        '-map', '0:v:0', '-map', '0:a:0?', '-c', 'copy', ...fastStart, '-y', staged]);
+        '-map', '0:v:0', '-map', '0:a:0?', '-c', 'copy',
+        ...(joinFilmParts && !lossless ? ['-c:a', 'aac', '-b:a', '192k', ...filmMp4Timing] : []), ...fastStart, '-y', staged]);
     }
     if (input.music) {
       const music = resource?.('music', input.music.id);
