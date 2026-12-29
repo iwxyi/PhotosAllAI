@@ -3706,6 +3706,7 @@ type UpdateInspectorTags = (update: InspectorTagUpdate) => Promise<void>;
 
 function InspectorUserTags({ photo, onUpdateTags }: { photo: Photo; onUpdateTags?: UpdateInspectorTags | undefined }): React.JSX.Element {
   const pickerId = useId();
+  const sectionRef = useRef<HTMLElement>(null);
   const toggleRef = useRef<HTMLButtonElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const [storedTags, setStoredTags] = useState<Photo['tags']>();
@@ -3751,12 +3752,20 @@ function InspectorUserTags({ photo, onUpdateTags }: { photo: Photo; onUpdateTags
   const names = splitTagNames(draft).filter((name) => !attached.has(nameKey(name)));
   const query = nameKey(draft);
   const matchingChoices = open ? choices.filter((tag) => !attached.has(nameKey(tag.name)) && nameKey(tag.name).includes(query)) : [];
-  const closePicker = () => {
+  const closePicker = useCallback((restoreFocus: boolean) => {
     setOpen(false);
     setDraft('');
     setError('');
-    toggleRef.current?.focus();
-  };
+    if (restoreFocus) toggleRef.current?.focus();
+  }, []);
+  useEffect(() => {
+    if (!open) return;
+    const dismissOutside = (event: PointerEvent) => {
+      if (event.button === 0 && event.target instanceof Node && !sectionRef.current?.contains(event.target)) closePicker(false);
+    };
+    document.addEventListener('pointerdown', dismissOutside, true);
+    return () => document.removeEventListener('pointerdown', dismissOutside, true);
+  }, [closePicker, open]);
   const changeTags = async (update: InspectorTagUpdate) => {
     if (busy || !onUpdateTags) return;
     setBusy(true);
@@ -3783,16 +3792,16 @@ function InspectorUserTags({ photo, onUpdateTags }: { photo: Photo; onUpdateTags
     }
     void changeTags({ addTags: names });
   };
-  return <section className="inspector-section inspector-user-tags" aria-label="用户标签" onKeyDown={(event) => {
+  return <section ref={sectionRef} className="inspector-section inspector-user-tags" aria-label="用户标签" onKeyDown={(event) => {
     if (open && event.key === 'Escape' && !event.nativeEvent.isComposing) {
       event.preventDefault();
       event.stopPropagation();
-      closePicker();
+      closePicker(true);
     }
   }}>
     <div className="inspector-heading"><span>用户标签</span>{editable && <button ref={toggleRef} className={`icon-button inspector-tag-toggle${open ? ' is-active' : ''}`} type="button"
       aria-label="添加标签" title={open ? '收起标签选择' : '添加标签'} aria-expanded={open} aria-controls={open ? pickerId : undefined}
-      onClick={() => { if (open) closePicker(); else setOpen(true); }}><Plus size={15} aria-hidden="true" /></button>}</div>
+      onClick={() => { if (open) closePicker(true); else setOpen(true); }}><Plus size={15} aria-hidden="true" /></button>}</div>
     {tags.length > 0 && <div className="metadata-tags">{tags.map((tag) => <span className="inspector-tag-chip" key={tag.id}>
       <strong title={tag.name}>{tag.name}</strong>
       {editable && <button type="button" aria-label={`移除标签 ${tag.name}`} title={`从此照片移除 ${tag.name}`} disabled={busy} onClick={() => void changeTags({ removeTagIds: [tag.id] })}><X size={11} aria-hidden="true" /></button>}
